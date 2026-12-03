@@ -1,0 +1,61 @@
+# Configuration
+
+The server reads its settings from environment variables with the prefix
+`HARMONY_`, optionally layered over a TOML file. Variables win over the file.
+`HARMONY_CONFIG` names the file; without it only variables are used.
+
+The configuration is validated at startup. Every problem is reported at once
+and the server exits with a non-zero status. Secrets such as the database
+password are never printed.
+
+## Options
+
+| Variable | TOML key | Default | Meaning |
+|---|---|---|---|
+| `HARMONY_CONFIG` | n/a | none | Path of a TOML file with the keys in this table. |
+| `HARMONY_LISTEN` | `listen` | `0.0.0.0:8080` | IP address and port to bind. Use `[::]:8080` for IPv6 (and usually IPv4 too, depending on the host's dual-stack setting). Core §5.5 requires software to handle both IP versions. |
+| `HARMONY_DOMAIN` | `domain` | `localhost` | The visible domain name: the domain that appears on the ID-Certs this server issues. A bare name such as `example.org`, without scheme, port or path. |
+| `HARMONY_PUBLIC_URL` | `public_url` | `https://<domain>` | Where clients reach this server (the "actual domain name" of core §5.2), as `http(s)://host[:port]` without a path. Set it when the server is hosted under a different name than `HARMONY_DOMAIN`. |
+| `HARMONY_DATABASE_URL` | `database_url` | required | PostgreSQL URL, `postgres://user:password@host:5432/db`. |
+| `HARMONY_WEB_DIR` | `web_dir` | `/usr/share/harmony/web` | Directory of the built web client. If it has no `index.html`, only the API is served. |
+| `HARMONY_OIDC_DISCOVERY_URL` | `oidc_discovery_url` | none | URL of the identity provider's OpenID configuration document (`.../.well-known/openid-configuration`). Core §5.2 requires it in `/.well-known/polyproto-core`; while unset, that route answers 503 `not_configured` and the server logs a warning. |
+| `HARMONY_LOG_FORMAT` | `log_format` | `text` | `text` or `json` (one object per line). |
+| `HARMONY_LOG_LEVEL` | `log_level` | `info` | A `tracing` filter: a level (`info`, `debug`) or per-module directives such as `harmony_server=debug,info`. |
+| `HARMONY_MAX_BODY_BYTES` | `max_body_bytes` | `1048576` | Largest request body, counted after decompression. Larger bodies get 413. |
+| `HARMONY_REQUEST_TIMEOUT_SECS` | `request_timeout_secs` | `30` | Time a request may take before it gets 408. |
+| `HARMONY_DATABASE_CONNECT_TIMEOUT_SECS` | `database_connect_timeout_secs` | `60` | How long startup waits for the database, retrying with backoff. |
+| `HARMONY_DATABASE_MAX_CONNECTIONS` | `database_max_connections` | `10` | Connection pool size. |
+
+Unknown keys in the TOML file are rejected, so typos are not silently ignored.
+The container health check (`harmony-server healthcheck`) reads only
+`HARMONY_LISTEN`.
+
+## Example file
+
+```toml
+domain = "example.org"
+public_url = "https://harmony.example.org"
+database_url = "postgres://harmony:secret@postgres:5432/harmony"
+oidc_discovery_url = "https://id.example.org/.well-known/openid-configuration"
+log_format = "json"
+log_level = "info"
+max_body_bytes = 1048576
+```
+
+## Logging
+
+Each request runs in a span carrying a request ID, which is also returned in
+the `X-Request-Id` response header. A client may send its own `X-Request-Id`
+(up to 64 characters of `A-Z a-z 0-9 - _`); anything else is replaced by a
+generated UUID. Logs contain the method, path, status and latency of a
+request, and never the query string, headers or bodies.
+
+## HTTP behaviour
+
+- Responses are compressed with zstd when the client sends
+  `Accept-Encoding: zstd`; uncompressed responses stay available. Request
+  bodies with `Content-Encoding: zstd` are accepted.
+- HTTP/1.1 and HTTP/2 (cleartext, prior knowledge) are served. TLS is expected
+  at a reverse proxy.
+- Errors on `/.p2/` and `/.well-known/` use `application/problem+json`, see
+  `docs/spec-notes.md`.

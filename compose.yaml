@@ -16,6 +16,7 @@ services:
     environment:
       HARMONY_DATABASE_URL: postgres://harmony:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/harmony
       HARMONY_DOMAIN: ${HARMONY_DOMAIN:-localhost}
+      HARMONY_PUBLIC_URL: ${HARMONY_PUBLIC_URL:-http://localhost:${HARMONY_PORT:-8080}}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
     depends_on:
       postgres:
