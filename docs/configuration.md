@@ -24,6 +24,13 @@ password are never printed.
 | `HARMONY_POCKET_ID_PUBLIC_URL` | `pocket_id_public_url` | the Pocket ID URL | Pocket ID's `APP_URL`: the URL browsers use, and the OIDC issuer. |
 | `HARMONY_INTERNAL_URL` | `internal_url` | `http://harmony:8080` | This server as Pocket ID reaches it (SCIM endpoint, back-channel logout). |
 | `ADMIN_EMAIL` | `admin_email` | none | Email of the first administrator, created in Pocket ID on the first run. |
+| `HARMONY_DATA_DIR` | `data_dir` | `/var/lib/harmony` | Directory for state that must survive restarts. Holds the home server identity key. In the container image it is a volume; compose mounts the named volume `harmony-data` there. |
+| `HARMONY_SERVER_KEY_FILE` | `server_key_file` | `<data dir>/server-key.pem` | File with the home server's Ed25519 identity key (PKCS #8 PEM). If it does not exist on the first start, a key is generated and written there with mode 0600. |
+| `HARMONY_SERVER_KEY` | `server_key` | none | The identity key as PKCS #8 PEM text, instead of a file (for example from a secret store). Wins over the file and is never written to disk. A secret, never logged. |
+| `HARMONY_SERVER_CERT_LIFETIME_DAYS` | `server_cert_lifetime_days` | `1825` | Lifetime of the home server's own ID-Cert (core §9.3 suggests 3 to 15 years). |
+| `HARMONY_SERVER_CERT_RENEW_BEFORE_DAYS` | `server_cert_renew_before_days` | `90` | The server certificate is renewed with the same key this long before it expires (checked at start and hourly). Must be less than the lifetime. |
+| `HARMONY_ACTOR_CERT_LIFETIME_DAYS` | `actor_cert_lifetime_days` | `30` | Lifetime of the ID-Certs issued to actor sessions (core §9.1 recommends at most 60 days). Never extends beyond the server certificate. |
+| `HARMONY_CACHE_TTL_SECS` | `cache_ttl_secs` | `3600` | Time to live of the cache validity information attached to served ID-Certs (core §9.6 recommends 1 to 12 hours; at most 43200). |
 | `HARMONY_LOG_FORMAT` | `log_format` | `text` | `text` or `json` (one object per line). |
 | `HARMONY_LOG_LEVEL` | `log_level` | `info` | A `tracing` filter: a level (`info`, `debug`) or per-module directives such as `harmony_server=debug,info`. |
 | `HARMONY_MAX_BODY_BYTES` | `max_body_bytes` | `1048576` | Largest request body, counted after decompression. Larger bodies get 413. |
@@ -67,3 +74,22 @@ request, and never the query string, headers or bodies.
   at a reverse proxy.
 - Errors on `/.p2/` and `/.well-known/` use `application/problem+json`, see
   `docs/spec-notes.md`.
+
+## Home server identity
+
+On the first start the server generates an Ed25519 identity key and a
+self-signed ID-Cert for `HARMONY_DOMAIN`. The key is written to
+`HARMONY_SERVER_KEY_FILE` (default `/var/lib/harmony/server-key.pem`, mode 0600,
+in the `harmony-data` volume of the compose stack); the certificate is stored in
+the database. Both are reused on every later start. The certificate is renewed
+with the same key shortly before it expires, and replaced if the domain or the
+key changes. The key is never logged or stored in the database.
+
+**Back the key file up.** Losing it means a new server certificate, and every
+actor session needs a new ID-Cert (core §9.3). Keep it private: anyone who has
+it can issue certificates in the name of the server. To manage the key
+yourself, set `HARMONY_SERVER_KEY` or point `HARMONY_SERVER_KEY_FILE` at your
+file; generate one with `openssl genpkey -algorithm ED25519`.
+
+The certificate is public at `GET /.p2/core/v1/idcert/server`, which is also
+where clients check a server reached through another domain (core §5.2).

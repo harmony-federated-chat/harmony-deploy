@@ -26,6 +26,10 @@ services:
       HARMONY_POCKET_ID_URL: http://pocket-id:1411
       HARMONY_INTERNAL_URL: http://harmony:8080
       HARMONY_POCKET_ID_API_KEY: ${POCKET_ID_API_KEY:?set POCKET_ID_API_KEY in .env}
+    volumes:
+      # The home server identity key (server-key.pem). Back it up: losing it
+      # means a new server certificate and new certificates for every session.
+      - harmony-data:/var/lib/harmony
     depends_on:
       postgres:
         condition: service_healthy
@@ -75,5 +79,6 @@ services:
       start_period: 15s
 
 volumes:
+  harmony-data:
   postgres-data:
   pocket-id-data:
