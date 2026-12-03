@@ -19,6 +19,11 @@ password are never printed.
 | `HARMONY_DATABASE_URL` | `database_url` | required | PostgreSQL URL, `postgres://user:password@host:5432/db`. |
 | `HARMONY_WEB_DIR` | `web_dir` | `/usr/share/harmony/web` | Directory of the built web client. If it has no `index.html`, only the API is served. |
 | `HARMONY_OIDC_DISCOVERY_URL` | `oidc_discovery_url` | none | URL of the identity provider's OpenID configuration document (`.../.well-known/openid-configuration`). Core §5.2 requires it in `/.well-known/polyproto-core`; while unset, that route answers 503 `not_configured` and the server logs a warning. |
+| `HARMONY_POCKET_ID_URL` | `pocket_id_url` | none | Pocket ID as reached by the server, `http://pocket-id:1411` in compose. Without it the identity provider setup is skipped. See [architecture.md](architecture.md#identity-provider-setup). |
+| `HARMONY_POCKET_ID_API_KEY` | `pocket_id_api_key` | required with the URL | Pocket ID's `STATIC_API_KEY`. A secret, never logged. |
+| `HARMONY_POCKET_ID_PUBLIC_URL` | `pocket_id_public_url` | the Pocket ID URL | Pocket ID's `APP_URL`: the URL browsers use, and the OIDC issuer. |
+| `HARMONY_INTERNAL_URL` | `internal_url` | `http://harmony:8080` | This server as Pocket ID reaches it (SCIM endpoint, back-channel logout). |
+| `ADMIN_EMAIL` | `admin_email` | none | Email of the first administrator, created in Pocket ID on the first run. |
 | `HARMONY_LOG_FORMAT` | `log_format` | `text` | `text` or `json` (one object per line). |
 | `HARMONY_LOG_LEVEL` | `log_level` | `info` | A `tracing` filter: a level (`info`, `debug`) or per-module directives such as `harmony_server=debug,info`. |
 | `HARMONY_MAX_BODY_BYTES` | `max_body_bytes` | `1048576` | Largest request body, counted after decompression. Larger bodies get 413. |
