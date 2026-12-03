@@ -16,9 +16,20 @@ services:
     environment:
       HARMONY_DATABASE_URL: postgres://harmony:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/harmony
       HARMONY_DOMAIN: ${HARMONY_DOMAIN:-localhost}
+      HARMONY_PUBLIC_URL: ${HARMONY_PUBLIC_URL:-http://localhost:${HARMONY_PORT:-8080}}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      # Pocket ID's public URL is its OIDC issuer; see docs/architecture.md.
+      HARMONY_POCKET_ID_PUBLIC_URL: ${POCKET_ID_APP_URL:-http://localhost:1411}
+      # Harmony reaches Pocket ID, and Pocket ID reaches Harmony, over the
+      # compose network.
+      HARMONY_OIDC_DISCOVERY_URL: ${POCKET_ID_APP_URL:-http://localhost:1411}/.well-known/openid-configuration
+      HARMONY_POCKET_ID_URL: http://pocket-id:1411
+      HARMONY_INTERNAL_URL: http://harmony:8080
+      HARMONY_POCKET_ID_API_KEY: ${POCKET_ID_API_KEY:?set POCKET_ID_API_KEY in .env}
     depends_on:
       postgres:
+        condition: service_healthy
+      pocket-id:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "harmony-server", "healthcheck"]
@@ -50,6 +61,8 @@ services:
     environment:
       APP_URL: ${POCKET_ID_APP_URL:-http://localhost:1411}
       ENCRYPTION_KEY: ${POCKET_ID_ENCRYPTION_KEY:?set POCKET_ID_ENCRYPTION_KEY in .env}
+      # Lets Harmony configure Pocket ID through its API on every start.
+      STATIC_API_KEY: ${POCKET_ID_API_KEY:?set POCKET_ID_API_KEY in .env}
       TRUST_PROXY: "false"
       ANALYTICS_DISABLED: "true"
     volumes:
