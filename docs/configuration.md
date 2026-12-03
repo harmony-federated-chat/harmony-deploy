@@ -31,6 +31,10 @@ password are never printed.
 | `HARMONY_SERVER_CERT_RENEW_BEFORE_DAYS` | `server_cert_renew_before_days` | `90` | The server certificate is renewed with the same key this long before it expires (checked at start and hourly). Must be less than the lifetime. |
 | `HARMONY_ACTOR_CERT_LIFETIME_DAYS` | `actor_cert_lifetime_days` | `30` | Lifetime of the ID-Certs issued to actor sessions (core §9.1 recommends at most 60 days). Never extends beyond the server certificate. |
 | `HARMONY_CACHE_TTL_SECS` | `cache_ttl_secs` | `3600` | Time to live of the cache validity information attached to served ID-Certs (core §9.6 recommends 1 to 12 hours; at most 43200). |
+| `HARMONY_FEDERATION_ALLOW` | `federation_allow` | empty | Comma-separated server domains (an array in the TOML file). If not empty, only actors of these servers may use this one. A server-wide allowlist; see "Federation" below. |
+| `HARMONY_FEDERATION_BLOCK` | `federation_block` | empty | Comma-separated server domains that may never federate with this server. Wins over `HARMONY_FEDERATION_ALLOW` and over every community's own policy. |
+| `HARMONY_FEDERATION_CA_FILE` | `federation_ca_file` | none | PEM file with extra root certificate(s) trusted for outbound HTTPS to other servers, next to the system roots. For a private CA such as the one of the federation test setup. The server refuses to start if the file cannot be read. |
+| `HARMONY_FEDERATION_RECHECK_SECS` | `federation_recheck_secs` | `21600` | How often the status of the ID-Cert of every foreign device with a session here is checked with its home server (harmony-chat §3.2 requires at least every 24 hours, so at most `86400`). |
 | `HARMONY_LOG_FORMAT` | `log_format` | `text` | `text` or `json` (one object per line). |
 | `HARMONY_LOG_LEVEL` | `log_level` | `info` | A `tracing` filter: a level (`info`, `debug`) or per-module directives such as `harmony_server=debug,info`. |
 | `HARMONY_MAX_BODY_BYTES` | `max_body_bytes` | `1048576` | Largest request body, counted after decompression. Larger bodies get 413. |
@@ -75,6 +79,36 @@ request, and never the query string, headers or bodies.
 - Errors on `/.p2/` and `/.well-known/` use `application/problem+json`, see
   `docs/spec-notes.md`.
 
+## Federation
+
+Servers federate without any setup: another server's actors can get a session
+here (a key trial, core §6.8), and this server finds their ID-Certs by the
+domain in their federation ID (the `.well-known` document of core §5.2, else the
+domain itself), always over HTTPS. The certificates are cached for as long as
+the cache validity information of the actor's home server says (its
+`HARMONY_CACHE_TTL_SECS`), and fetched again after that. A foreign session
+therefore ends at the latest one cache window after its certificate is revoked,
+or at once when the actor's notice of the invalidation reaches this server
+(`POST /.p2/core/v1/idcert/invalidate`).
+
+Both servers' clocks should be within a few seconds of each other: cache
+validity windows are judged in whole seconds.
+
+Who may take part is decided in two layers, and a block always wins:
+
+1. The server-wide lists, `HARMONY_FEDERATION_BLOCK` and
+   `HARMONY_FEDERATION_ALLOW`. A blocked server gets no sessions here, its
+   actors' certificates are not accepted for signed writes, and existing
+   sessions stop working. With an allowlist, only the listed servers (and this
+   server's own actors) are admitted. The default, both empty, is open
+   federation.
+2. The community's own `federation_policy` (`open`, `blocklist` or
+   `allowlist` of domains, set with `PATCH /communities/{id}`), checked when an
+   actor of another server previews or accepts an invite, joins or acts in the
+   community. Actors of this server are never limited by either layer.
+
+The lists take effect at the next start.
+
 ## Home server identity
 
 On the first start the server generates an Ed25519 identity key and a
@@ -90,6 +124,11 @@ actor session needs a new ID-Cert (core §9.3). Keep it private: anyone who has
 it can issue certificates in the name of the server. To manage the key
 yourself, set `HARMONY_SERVER_KEY` or point `HARMONY_SERVER_KEY_FILE` at your
 file; generate one with `openssl genpkey -algorithm ED25519`.
+
+When the certificate is replaced (renewed, or new because of a new key or
+domain), every connected client is sent the `SERVER_KEY_CHANGE` event (core
+§9.3, §10.7.8), and clients that connect later in the next 30 days are told when
+they identify.
 
 The certificate is public at `GET /.p2/core/v1/idcert/server`, which is also
 where clients check a server reached through another domain (core §5.2).
