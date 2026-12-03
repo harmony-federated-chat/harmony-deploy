@@ -1,0 +1,66 @@
+# SPDX-FileCopyrightText: 2026 Harmony contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Harmony deployment: server and web client, PostgreSQL and Pocket ID.
+# Works with `docker compose` and `podman compose`. Copy .env.example to .env first.
+
+services:
+  harmony:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: localhost/harmony-server:dev
+    restart: unless-stopped
+    ports:
+      - "${HARMONY_PORT:-8080}:8080"
+    environment:
+      HARMONY_DATABASE_URL: postgres://harmony:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/harmony
+      HARMONY_DOMAIN: ${HARMONY_DOMAIN:-localhost}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "harmony-server", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  postgres:
+    image: docker.io/library/postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: harmony
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: harmony
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U harmony -d harmony"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  pocket-id:
+    image: ghcr.io/pocket-id/pocket-id:v2
+    restart: unless-stopped
+    ports:
+      - "${POCKET_ID_PORT:-1411}:1411"
+    environment:
+      APP_URL: ${POCKET_ID_APP_URL:-http://localhost:1411}
+      ENCRYPTION_KEY: ${POCKET_ID_ENCRYPTION_KEY:?set POCKET_ID_ENCRYPTION_KEY in .env}
+      TRUST_PROXY: "false"
+      ANALYTICS_DISABLED: "true"
+    volumes:
+      - pocket-id-data:/app/data
+    healthcheck:
+      test: ["CMD", "/app/pocket-id", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+volumes:
+  postgres-data:
+  pocket-id-data:
