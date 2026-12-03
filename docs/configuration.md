@@ -30,6 +30,9 @@ password are never printed.
 | `HARMONY_REQUEST_TIMEOUT_SECS` | `request_timeout_secs` | `30` | Time a request may take before it gets 408. |
 | `HARMONY_DATABASE_CONNECT_TIMEOUT_SECS` | `database_connect_timeout_secs` | `60` | How long startup waits for the database, retrying with backoff. |
 | `HARMONY_DATABASE_MAX_CONNECTIONS` | `database_max_connections` | `10` | Connection pool size. |
+| `HARMONY_GATEWAY_HEARTBEAT_INTERVAL_SECS` | `gateway_heartbeat_interval_secs` | `45` | Heartbeat interval announced to gateway clients in the Hello event (core §10.2 recommends 30 to 60 seconds). A client that stays silent for this interval plus a grace period is asked for a heartbeat, then disconnected. |
+| `HARMONY_GATEWAY_RESUME_WINDOW_SECS` | `gateway_resume_window_secs` | `120` | How long a disconnected gateway session can be resumed (core §10.4 caps it at two minutes). |
+| `HARMONY_GATEWAY_REPLAY_BUFFER_EVENTS` | `gateway_replay_buffer_events` | `1024` | Unacknowledged events kept per gateway session for replay. A client that missed more than this cannot resume. |
 
 Unknown keys in the TOML file are rejected, so typos are not silently ignored.
 The container health check (`harmony-server healthcheck`) reads only
