@@ -1,0 +1,163 @@
+# SPDX-FileCopyrightText: 2026 Harmony contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Two complete Harmony servers on one machine, as a.localhost and b.localhost, to try
+# and test federation. Each has its own PostgreSQL and Pocket ID. One small reverse
+# proxy (Caddy) terminates TLS for both with certificates from a private test CA, and
+# the servers trust that CA for their calls to each other. Start it with
+# `scripts/fed.sh up` (or `make fed-up`), which creates the CA, the certificates and
+# the secrets first; see docs/federation-testing.md.
+#
+# Inside the stack the names a.localhost and b.localhost are network aliases of the proxy,
+# so the servers reach each other on port 443 exactly as other servers on the internet would.
+
+x-harmony: &harmony
+  build:
+    context: ../..
+    dockerfile: Containerfile
+  image: localhost/harmony-server:fed
+  restart: unless-stopped
+  volumes:
+    # The test CA the servers trust for outbound HTTPS to each other.
+    - ${FED_DIR:?run scripts/fed.sh}:/fed:ro,z
+
+services:
+  proxy:
+    image: docker.io/library/caddy:2
+    restart: unless-stopped
+    ports:
+      - "${FED_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro,z
+      - ${FED_DIR:?run scripts/fed.sh}:/fed:ro,z
+    networks:
+      default:
+        aliases:
+          - a.localhost
+          - b.localhost
+
+  harmony-a:
+    <<: *harmony
+    environment:
+      HARMONY_DATABASE_URL: postgres://harmony:${POSTGRES_PASSWORD_A:?}@postgres-a:5432/harmony
+      HARMONY_DOMAIN: a.localhost
+      HARMONY_PUBLIC_URL: https://a.localhost
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      HARMONY_POCKET_ID_PUBLIC_URL: http://localhost:${POCKET_ID_A_PORT:-1411}
+      HARMONY_OIDC_DISCOVERY_URL: http://localhost:${POCKET_ID_A_PORT:-1411}/.well-known/openid-configuration
+      HARMONY_POCKET_ID_URL: http://pocket-id-a:1411
+      HARMONY_INTERNAL_URL: http://harmony-a:8080
+      HARMONY_POCKET_ID_API_KEY: ${POCKET_ID_API_KEY_A:?}
+      HARMONY_FEDERATION_CA_FILE: /fed/ca.pem
+      HARMONY_CACHE_TTL_SECS: ${FED_CACHE_TTL_SECS:-3600}
+      HARMONY_FEDERATION_ALLOW: ${FED_ALLOW_A:-}
+      HARMONY_FEDERATION_BLOCK: ${FED_BLOCK_A:-}
+    volumes:
+      - harmony-data-a:/var/lib/harmony
+      - ${FED_DIR:?run scripts/fed.sh}:/fed:ro,z
+    depends_on:
+      postgres-a:
+        condition: service_healthy
+      pocket-id-a:
+        condition: service_healthy
+      proxy:
+        condition: service_started
+    healthcheck: &healthcheck
+      test: ["CMD", "harmony-server", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+
+  harmony-b:
+    <<: *harmony
+    environment:
+      HARMONY_DATABASE_URL: postgres://harmony:${POSTGRES_PASSWORD_B:?}@postgres-b:5432/harmony
+      HARMONY_DOMAIN: b.localhost
+      HARMONY_PUBLIC_URL: https://b.localhost
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      HARMONY_POCKET_ID_PUBLIC_URL: http://localhost:${POCKET_ID_B_PORT:-1412}
+      HARMONY_OIDC_DISCOVERY_URL: http://localhost:${POCKET_ID_B_PORT:-1412}/.well-known/openid-configuration
+      HARMONY_POCKET_ID_URL: http://pocket-id-b:1411
+      HARMONY_INTERNAL_URL: http://harmony-b:8080
+      HARMONY_POCKET_ID_API_KEY: ${POCKET_ID_API_KEY_B:?}
+      HARMONY_FEDERATION_CA_FILE: /fed/ca.pem
+      HARMONY_CACHE_TTL_SECS: ${FED_CACHE_TTL_SECS:-3600}
+      HARMONY_FEDERATION_ALLOW: ${FED_ALLOW_B:-}
+      HARMONY_FEDERATION_BLOCK: ${FED_BLOCK_B:-}
+    volumes:
+      - harmony-data-b:/var/lib/harmony
+      - ${FED_DIR:?run scripts/fed.sh}:/fed:ro,z
+    depends_on:
+      postgres-b:
+        condition: service_healthy
+      pocket-id-b:
+        condition: service_healthy
+      proxy:
+        condition: service_started
+    healthcheck: *healthcheck
+
+  postgres-a: &postgres
+    image: docker.io/library/postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: harmony
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD_A:?}
+      POSTGRES_DB: harmony
+    volumes:
+      - postgres-data-a:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U harmony -d harmony"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  postgres-b:
+    <<: *postgres
+    environment:
+      POSTGRES_USER: harmony
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD_B:?}
+      POSTGRES_DB: harmony
+    volumes:
+      - postgres-data-b:/var/lib/postgresql/data
+
+  pocket-id-a: &pocket-id
+    image: ghcr.io/pocket-id/pocket-id:v2
+    restart: unless-stopped
+    ports:
+      - "${POCKET_ID_A_PORT:-1411}:1411"
+    environment:
+      APP_URL: http://localhost:${POCKET_ID_A_PORT:-1411}
+      ENCRYPTION_KEY: ${POCKET_ID_ENCRYPTION_KEY_A:?}
+      STATIC_API_KEY: ${POCKET_ID_API_KEY_A:?}
+      TRUST_PROXY: "false"
+      ANALYTICS_DISABLED: "true"
+    volumes:
+      - pocket-id-data-a:/app/data
+    healthcheck:
+      test: ["CMD", "/app/pocket-id", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+  pocket-id-b:
+    <<: *pocket-id
+    ports:
+      - "${POCKET_ID_B_PORT:-1412}:1411"
+    environment:
+      APP_URL: http://localhost:${POCKET_ID_B_PORT:-1412}
+      ENCRYPTION_KEY: ${POCKET_ID_ENCRYPTION_KEY_B:?}
+      STATIC_API_KEY: ${POCKET_ID_API_KEY_B:?}
+      TRUST_PROXY: "false"
+      ANALYTICS_DISABLED: "true"
+    volumes:
+      - pocket-id-data-b:/app/data
+
+volumes:
+  harmony-data-a:
+  harmony-data-b:
+  postgres-data-a:
+  postgres-data-b:
+  pocket-id-data-a:
+  pocket-id-data-b:
