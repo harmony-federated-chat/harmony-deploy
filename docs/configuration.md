@@ -35,6 +35,9 @@ password are never printed.
 | `HARMONY_FEDERATION_BLOCK` | `federation_block` | empty | Comma-separated server domains that may never federate with this server. Wins over `HARMONY_FEDERATION_ALLOW` and over every community's own policy. |
 | `HARMONY_FEDERATION_CA_FILE` | `federation_ca_file` | none | PEM file with extra root certificate(s) trusted for outbound HTTPS to other servers, next to the system roots. For a private CA such as the one of the federation test setup. The server refuses to start if the file cannot be read. |
 | `HARMONY_FEDERATION_RECHECK_SECS` | `federation_recheck_secs` | `21600` | How often the status of the ID-Cert of every foreign device with a session here is checked with its home server (harmony-chat §3.2 requires at least every 24 hours, so at most `86400`). |
+| `HARMONY_COMMUNITY_CREATION_LOCAL` | `community_creation_local` | `everyone` | Who of this server's own people may create communities here: `everyone`, or `admins` (only server administrators, as the identity provider says). |
+| `HARMONY_COMMUNITY_CREATION_FOREIGN` | `community_creation_foreign` | `nobody` | Whether people of other servers may create communities on this one (harmony-chat §3.1): `nobody`, `allowlist` (only servers in `HARMONY_COMMUNITY_CREATION_FOREIGN_ALLOW`) or `everyone`. |
+| `HARMONY_COMMUNITY_CREATION_FOREIGN_ALLOW` | `community_creation_foreign_allow` | empty | Comma-separated server domains (an array in the TOML file) that `allowlist` admits. |
 | `HARMONY_LOG_FORMAT` | `log_format` | `text` | `text` or `json` (one object per line). |
 | `HARMONY_LOG_LEVEL` | `log_level` | `info` | A `tracing` filter: a level (`info`, `debug`) or per-module directives such as `harmony_server=debug,info`. |
 | `HARMONY_MAX_BODY_BYTES` | `max_body_bytes` | `1048576` | Largest request body, counted after decompression. Larger bodies get 413. |
@@ -44,6 +47,13 @@ password are never printed.
 | `HARMONY_GATEWAY_HEARTBEAT_INTERVAL_SECS` | `gateway_heartbeat_interval_secs` | `45` | Heartbeat interval announced to gateway clients in the Hello event (core §10.2 recommends 30 to 60 seconds). A client that stays silent for this interval plus a grace period is asked for a heartbeat, then disconnected. |
 | `HARMONY_GATEWAY_RESUME_WINDOW_SECS` | `gateway_resume_window_secs` | `120` | How long a disconnected gateway session can be resumed (core §10.4 caps it at two minutes). |
 | `HARMONY_GATEWAY_REPLAY_BUFFER_EVENTS` | `gateway_replay_buffer_events` | `1024` | Unacknowledged events kept per gateway session for replay. A client that missed more than this cannot resume. |
+
+The three `HARMONY_COMMUNITY_CREATION_*` values are only the starting policy: an administrator
+can change them in the desktop app (Settings, Administration, Server settings) or with
+`PATCH /.p2/harmony-admin/v0/admin/settings` ([admin-api.md](admin-api.md)). The edited policy
+is kept in the database and wins over the configuration until it is edited again. It is
+advertised by `GET /server` and in the `ready` event. `HARMONY_CHAT_LOCAL_COMMUNITIES_ONLY`, where
+set, still forces `nobody` for other servers.
 
 Unknown keys in the TOML file are rejected, so typos are not silently ignored.
 The container health check (`harmony-server healthcheck`) reads only
