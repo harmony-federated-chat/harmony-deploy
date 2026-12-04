@@ -9,7 +9,7 @@ services:
     build:
       context: .
       dockerfile: Containerfile
-    image: localhost/harmony-server:dev
+    image: ${HARMONY_IMAGE:-localhost/harmony-server:dev}
     restart: unless-stopped
     ports:
       - "${HARMONY_PORT:-8080}:8080"
