@@ -18,6 +18,7 @@ services:
       HARMONY_DOMAIN: ${HARMONY_DOMAIN:-localhost}
       HARMONY_PUBLIC_URL: ${HARMONY_PUBLIC_URL:-http://localhost:${HARMONY_PORT:-8080}}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
+      HARMONY_ALLOW_INVITE_SIGNUPS: ${HARMONY_ALLOW_INVITE_SIGNUPS:-true}
       # Pocket ID's public URL is its OIDC issuer; see docs/architecture.md.
       HARMONY_POCKET_ID_PUBLIC_URL: ${POCKET_ID_APP_URL:-http://localhost:1411}
       # Harmony reaches Pocket ID, and Pocket ID reaches Harmony, over the
