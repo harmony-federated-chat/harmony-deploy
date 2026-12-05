@@ -15,7 +15,7 @@ x-harmony: &harmony
   build:
     context: ../..
     dockerfile: Containerfile
-  image: localhost/harmony-server:fed
+  image: ${FED_IMAGE:-localhost/harmony-server:fed}
   restart: unless-stopped
   volumes:
     # The test CA the servers trust for outbound HTTPS to each other.
