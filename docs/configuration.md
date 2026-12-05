@@ -36,6 +36,12 @@ password are never printed.
 | `HARMONY_FEDERATION_BLOCK` | `federation_block` | empty | Comma-separated server domains that may never federate with this server. Wins over `HARMONY_FEDERATION_ALLOW` and over every community's own policy. |
 | `HARMONY_FEDERATION_CA_FILE` | `federation_ca_file` | none | PEM file with extra root certificate(s) trusted for outbound HTTPS to other servers, next to the system roots. For a private CA such as the one of the federation test setup. The server refuses to start if the file cannot be read. |
 | `HARMONY_FEDERATION_RECHECK_SECS` | `federation_recheck_secs` | `21600` | How often the status of the ID-Cert of every foreign device with a session here is checked with its home server (harmony-chat §3.2 requires at least every 24 hours, so at most `86400`). |
+| `HARMONY_MIGRATION_RESIGN_WINDOW_SECS` | `migration_resign_window_secs` | `604800` | How long a re-signing permission lasts after the old actor's key trials passed (core §12.3 `expires`). |
+| `HARMONY_MIGRATION_RESIGN_INTERVAL_SECS` | `migration_resign_interval_secs` | `0` | Seconds a client must wait between re-signed batches (`Retry-After`, core §12.4.2.2). `0` means none; at most `65535`. |
+| `HARMONY_MIGRATION_RESIGN_BODY_LIMIT` | `migration_resign_body_limit` | `4194304` | The largest HTTP body of re-signed messages in bytes, announced in `X-P2-Return-Body-Size-Limit` (core §12.4.2.1). `0` means none. |
+| `HARMONY_MIGRATION_IMPORT_MAX_BYTES` | `migration_import_max_bytes` | `268435456` | The largest data import archive, compressed and unpacked (core §12.5). |
+| `HARMONY_RAWR_ENABLED` | `rawr_enabled` | `true` | Whether the server stores resources addressed with relative roots (core §12.6). With `false`, `/.p2/core/resource` answers 404. |
+| `HARMONY_RAWR_MAX_BYTES` | `rawr_max_bytes` | `16777216` | The largest RawR resource. |
 | `HARMONY_COMMUNITY_CREATION_LOCAL` | `community_creation_local` | `everyone` | Who of this server's own people may create communities here: `everyone`, or `admins` (only server administrators, as the identity provider says). |
 | `HARMONY_COMMUNITY_CREATION_FOREIGN` | `community_creation_foreign` | `nobody` | Whether people of other servers may create communities on this one (harmony-chat §3.1): `nobody`, `allowlist` (only servers in `HARMONY_COMMUNITY_CREATION_FOREIGN_ALLOW`) or `everyone`. |
 | `HARMONY_COMMUNITY_CREATION_FOREIGN_ALLOW` | `community_creation_foreign_allow` | empty | Comma-separated server domains (an array in the TOML file) that `allowlist` admits. |
