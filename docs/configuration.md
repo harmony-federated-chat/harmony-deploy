@@ -14,7 +14,7 @@ password are never printed.
 |---|---|---|---|
 | `HARMONY_CONFIG` | n/a | none | Path of a TOML file with the keys in this table. |
 | `HARMONY_LISTEN` | `listen` | `0.0.0.0:8080` | IP address and port to bind. Use `[::]:8080` for IPv6 (and usually IPv4 too, depending on the host's dual-stack setting). Core §5.5 requires software to handle both IP versions. |
-| `HARMONY_DOMAIN` | `domain` | `localhost` | The visible domain name: the domain that appears on the ID-Certs this server issues. A bare name such as `example.org`, without scheme, port or path. |
+| `HARMONY_DOMAIN` | `domain` | `localhost` | The visible domain name: the domain that appears on the ID-Certs this server issues. A bare name such as `example.org`, optionally with a port (`example.org:8443`), without scheme or path. See "Ported server names". |
 | `HARMONY_PUBLIC_URL` | `public_url` | `https://<domain>` | Where clients reach this server (the "actual domain name" of core §5.2), as `http(s)://host[:port]` without a path. Set it when the server is hosted under a different name than `HARMONY_DOMAIN`. |
 | `HARMONY_DATABASE_URL` | `database_url` | required | PostgreSQL URL, `postgres://user:password@host:5432/db`. |
 | `HARMONY_WEB_DIR` | `web_dir` | `/usr/share/harmony/web` | Directory of the built web client. If it has no `index.html`, only the API is served. |
@@ -128,6 +128,32 @@ Who may take part is decided in two layers, and a block always wins:
    community. Actors of this server are never limited by either layer.
 
 The lists take effect at the next start.
+
+## Ported server names
+
+Core §3.1 allows a port in a server's name: `HARMONY_DOMAIN=chat.example.org:8443` gives FIDs like
+`alice@chat.example.org:8443`, and the default public URL becomes `https://chat.example.org:8443`.
+This is for servers that cannot use port 443, such as a local two-server test setup
+(`docs/testing-guide.md` section 5). What it changes:
+
+- **Address.** The name with its port is the server's address everywhere: `https://<name>` for
+  the `.well-known` document, the ID-Cert routes, key trials and chat calls, in invite links, in
+  community hosts, DM hosts and the spaces list, and as the key of the clients' certificate caches.
+  The `api` value of `/.well-known/polyproto-core` carries the port too.
+- **Certificates.** A port is not part of a domain name, so the `dc` components of ID-Certs name
+  the domain only (`dc=chat,dc=example,dc=org`). The port stays in the `UID` of actors. Two servers
+  on one domain with different ports therefore have the same certificate subject; they are
+  told apart by the FID and the address. See `docs/spec-notes.md`.
+- **Binding.** The certificate subject cannot tell `a.test:8443` from `a.test:9443`, so the address
+  binds: ID-Certs are fetched from `https://<name:port>`, the certificate caches are keyed by that
+  name, and an actor certificate carries the FID with the port in its `UID`. An actor of one
+  cannot pass as an actor of the other (tested in `tests/federation.rs`).
+- **Lists.** Federation allow and block lists (server-wide and per community) and the community
+  creation allowlist match the domain: an entry `b.example.org` covers every port. An entry with
+  a port (`b.example.org:9000`) covers only that port.
+- **Clients.** A client that learns of a server by an `https://host:port` link uses the port as part
+  of the server's name. Plain-HTTP development servers (`http://localhost:8080`) keep their name
+  without the port.
 
 ## Home server identity
 

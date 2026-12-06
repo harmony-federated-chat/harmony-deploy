@@ -8,12 +8,12 @@
 	admin off
 }
 
-a.localhost:443 {
+a.localhost:443, a.localhost:{$FED_EXTRA_PORT} {
 	tls /fed/a.localhost.pem /fed/a.localhost-key.pem
 	reverse_proxy harmony-a:8080
 }
 
-b.localhost:443 {
+b.localhost:443, b.localhost:{$FED_EXTRA_PORT} {
 	tls /fed/b.localhost.pem /fed/b.localhost-key.pem
 	reverse_proxy harmony-b:8080
 }
