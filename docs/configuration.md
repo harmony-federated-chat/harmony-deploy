@@ -141,6 +141,10 @@ This is for servers that cannot use port 443, such as a local two-server test se
   the domain only (`dc=chat,dc=example,dc=org`). The port stays in the `UID` of actors. Two servers
   on one domain with different ports therefore have the same certificate subject; they are
   told apart by the FID and the address. See `docs/spec-notes.md`.
+- **Binding.** The certificate subject cannot tell `a.test:8443` from `a.test:9443`, so the address
+  binds: ID-Certs are fetched from `https://<name:port>`, the certificate caches are keyed by that
+  name, and an actor certificate carries the FID with the port in its `UID`. An actor of one
+  cannot pass as an actor of the other (tested in `tests/federation.rs`).
 - **Lists.** Federation allow and block lists (server-wide and per community) and the community
   creation allowlist match the domain: an entry `b.example.org` covers every port. An entry with
   a port (`b.example.org:9000`) covers only that port.
