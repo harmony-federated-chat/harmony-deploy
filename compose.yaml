@@ -3,12 +3,11 @@
 
 # Harmony deployment: server and web client, PostgreSQL and Pocket ID.
 # Works with `docker compose` and `podman compose`. Copy .env.example to .env first.
+# NOT production-ready: no TLS, no backups, no hardening. It starts from the development stack
+# of the harmony repository and uses an image you build there (`make image`) or pull.
 
 services:
   harmony:
-    build:
-      context: .
-      dockerfile: Containerfile
     image: ${HARMONY_IMAGE:-localhost/harmony-server:dev}
     restart: unless-stopped
     ports:
@@ -19,7 +18,7 @@ services:
       HARMONY_PUBLIC_URL: ${HARMONY_PUBLIC_URL:-http://localhost:${HARMONY_PORT:-8080}}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-}
       HARMONY_ALLOW_INVITE_SIGNUPS: ${HARMONY_ALLOW_INVITE_SIGNUPS:-true}
-      # Pocket ID's public URL is its OIDC issuer; see docs/architecture.md.
+      # Pocket ID's public URL is its OIDC issuer; see the harmony repository's docs/architecture.md.
       HARMONY_POCKET_ID_PUBLIC_URL: ${POCKET_ID_APP_URL:-http://localhost:1411}
       # Harmony reaches Pocket ID, and Pocket ID reaches Harmony, over the
       # compose network.
