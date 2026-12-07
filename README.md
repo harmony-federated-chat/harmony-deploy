@@ -14,10 +14,12 @@ Deployment of a Harmony server: the server, its web client, PostgreSQL and the i
 
 ## Contents
 
-- `compose.yaml`: server, PostgreSQL, Pocket ID. It uses a server image, `HARMONY_IMAGE` (default
-  `localhost/harmony-server:dev`), which you build with `make image` in a checkout of the
-  [harmony](https://github.com/harmony-federated-chat/harmony) repository (it needs a
-  [harmony-web](https://github.com/harmony-federated-chat/harmony-web) checkout next to it) or pull once images are published.
+- `compose.yaml`: server, PostgreSQL, Pocket ID. It uses the server image `HARMONY_IMAGE`, by default
+  `ghcr.io/harmony-federated-chat/harmony-server:main`, which the
+  [harmony](https://github.com/harmony-federated-chat/harmony) repository's CI publishes on every push
+  to main and nightly. While the packages are private, `podman login ghcr.io` first. For a local build,
+  run `make image` in a harmony checkout (with [harmony-web](https://github.com/harmony-federated-chat/harmony-web)
+  next to it) and set `HARMONY_IMAGE=localhost/harmony-server:dev`.
 - `.env.example`: copy to `.env`; set the three REQUIRED secrets (`POSTGRES_PASSWORD`, `POCKET_ID_ENCRYPTION_KEY`,
   `POCKET_ID_API_KEY`), the domain and the administrator's email.
 
