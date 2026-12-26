@@ -81,21 +81,22 @@ pub fn network(plan: &Plan) -> String {
     s
 }
 
-/// How to start, and how to sign in the first time. `replace`: with this engine, containers
-/// from before the change have to be removed first.
-pub fn next_steps(plan: &Plan, engine: &str, started: bool, replace: bool) -> String {
+/// How to start, and how to sign in the first time. podman-compose cannot replace the containers
+/// of a running stack, so they have to be removed first.
+pub fn next_steps(plan: &Plan, engine: &str, podman: bool, started: bool) -> String {
     let mut s = String::new();
     if started {
         s += "Started. ";
     } else {
         let _ = write!(
             s,
-            "To start it, or to use the changes:\n  cd {}\n{}  {engine} compose up -d\n",
+            "To start it, or to use the changes:\n  cd {}\n{}",
             plan.dir.display(),
-            if replace {
-                format!("  {engine} compose down\n")
-            } else {
-                String::new()
+            match (podman, plan.new_folder) {
+                (true, true) => format!("  {engine} compose up -d\n"),
+                (true, false) =>
+                    format!("  {engine} compose down --remove-orphans\n  {engine} compose up -d\n"),
+                (false, _) => format!("  {engine} compose up -d --remove-orphans\n"),
             }
         );
     }

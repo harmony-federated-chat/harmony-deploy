@@ -373,8 +373,10 @@ fn a_hand_edit_is_kept() {
     assert_eq!(e.read("compose.yaml"), edited);
     assert!(!e.read("compose.yaml.new").contains("coturn"));
     // --up does not start a stack whose files still have to be merged.
-    let out = e.init(&["--voice", "direct", "--up", "--engine", "false"]);
-    assert!(!out.ok || out.text.contains("Not started"), "{}", out.text);
+    let docker = Engine::new(&e, "docker");
+    let out = docker.up(&e, &["--voice", "direct"]);
+    assert!(!out.ok && out.text.contains("Not started"), "{}", out.text);
+    assert!(docker.calls().is_empty());
     // Once merged, the run is quiet again.
     fs::rename(
         e.dir().join("compose.yaml.new"),
@@ -650,43 +652,208 @@ fn voice_modes() {
     assert_eq!(e.value("TURN_SECRET"), secret);
 }
 
-/// What a stand-in for the engine with this name is asked to do, run by run.
-fn engine_calls(name: &str, runs: &[&[&str]]) -> String {
-    let e = Env::new();
-    let fake = e.tmp.path().join(name);
-    fs::write(
-        &fake,
-        "#!/bin/sh\necho \"$(pwd | grep -o 'stacks/.*'): $*\" >> \"$0.log\"\n",
-    )
-    .unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
-    for args in runs {
-        let mut all = vec!["--up", "--engine", fake.to_str().unwrap()];
-        all.extend(*args);
-        let out = e.init(&all);
-        assert!(out.ok, "{}", out.text);
-    }
-    fs::read_to_string(e.tmp.path().join(format!("{name}.log"))).unwrap()
+/// A stand-in for docker or podman. It notes what it is asked, and answers from the files
+/// `<name>.ps` (one "id folder" line per container) and `<name>.created`.
+struct Engine {
+    path: PathBuf,
 }
+
+impl Engine {
+    fn new(e: &Env, name: &str) -> Self {
+        let path = e.tmp.path().join(name);
+        fs::write(
+            &path,
+            "#!/bin/sh\n\
+             echo \"$*\" >> \"$0.log\"\n\
+             case \"$1 $2\" in\n\
+             'ps -a') cat \"$0.ps\" 2>/dev/null; exit 0;;\n\
+             'volume ls') cat \"$0.volumes\" 2>/dev/null; exit 0;;\n\
+             'inspect -f') cat \"$0.created\"; exit 0;;\n\
+             esac\n\
+             if [ -f \"$0.fails\" ] && echo \"$*\" | grep -q \"$(cat \"$0.fails\")\"; then exit 1; fi\n\
+             [ \"$1\" != compose ] || pwd >> \"$0.pwd\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        Self { path }
+    }
+    fn answer(&self, what: &str, text: &str) {
+        fs::write(format!("{}.{what}", self.path.display()), text).unwrap();
+    }
+    /// One container of the project, from `folder`, made at `created` (seconds since 1970).
+    fn running(&self, folder: &Path, created: u64) {
+        self.answer("ps", &format!("0123abcd {}\n", folder.display()));
+        self.answer("created", &format!("{created}\n"));
+    }
+    fn up(&self, e: &Env, args: &[&str]) -> Out {
+        e.init(&[&["--up", "--engine", self.path.to_str().unwrap()], args].concat())
+    }
+    /// What it was asked since the last time, without questions.
+    fn calls(&self) -> Vec<String> {
+        let log = format!("{}.log", self.path.display());
+        let calls = fs::read_to_string(&log).unwrap_or_default();
+        let _ = fs::remove_file(log);
+        calls
+            .lines()
+            .filter(|l| {
+                !["ps ", "volume ls", "inspect ", "image "]
+                    .iter()
+                    .any(|q| l.starts_with(q))
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+const LONG_AGO: u64 = 1;
+const LATER: u64 = 99_999_999_999;
 
 #[test]
 fn up_runs_compose_in_the_folder() {
-    let up = "stacks/harmony: compose up -d --remove-orphans\n";
-    assert_eq!(
-        engine_calls("docker", &[&[], &["--sfu-port", "7999"]]),
-        up.repeat(2)
+    let e = Env::new();
+    let docker = Engine::new(&e, "docker");
+    for args in [&[][..], &["--sfu-port", "7999"]] {
+        let out = docker.up(&e, args);
+        assert!(out.ok, "{}", out.text);
+        assert_eq!(docker.calls(), ["compose up -d --remove-orphans"]);
+        docker.running(&e.dir(), LONG_AGO);
+    }
+    let pwd = fs::read_to_string(e.tmp.path().join("docker.pwd")).unwrap();
+    assert!(pwd.lines().all(|l| l.ends_with("stacks/harmony")), "{pwd}");
+    // The printed command does the same: without the last part, coturn would stay.
+    let out = e.init(&["--voice", "off", "--engine", "docker"]);
+    assert!(
+        out.text.contains("docker compose up -d --remove-orphans\n"),
+        "{}",
+        out.text
     );
 }
 
 /// podman-compose 1.6 removes too much when it replaces the containers of a running stack.
 #[test]
-fn podman_stops_a_changed_stack_first() {
-    let calls = engine_calls("podman", &[&[], &[], &["--sfu-port", "7999"]]);
-    let (up, down) = (
-        "stacks/harmony: compose up -d\n",
-        "stacks/harmony: compose down\n",
+fn podman_stops_an_older_stack_first() {
+    let e = Env::new();
+    let podman = Engine::new(&e, "podman");
+    let (check, down, up) = (
+        "compose config -q",
+        "compose down --remove-orphans",
+        "compose up -d",
     );
-    assert_eq!(calls, [up, up, down, up].concat());
+    assert!(podman.up(&e, &[]).ok);
+    assert_eq!(podman.calls(), [up]);
+    // Made after the files: nothing to replace.
+    podman.running(&e.dir(), LATER);
+    assert!(podman.up(&e, &[]).ok);
+    assert_eq!(podman.calls(), [up]);
+    // Older than the files, also when the files were written by an earlier run.
+    podman.running(&e.dir(), LONG_AGO);
+    for args in [&["--voice", "off"][..], &["--voice", "off"]] {
+        let out = podman.up(&e, args);
+        assert!(out.ok, "{}", out.text);
+        assert_eq!(podman.calls(), [check, down, up]);
+    }
+    // An own override file counts too.
+    let hour = std::time::Duration::from_secs(3600);
+    let now = std::time::SystemTime::now();
+    let made = now.duration_since(std::time::UNIX_EPOCH).unwrap() + hour;
+    podman.running(&e.dir(), made.as_secs());
+    let over = fs::File::create(e.dir().join("compose.override.yaml")).unwrap();
+    assert!(podman.up(&e, &["--voice", "off"]).ok);
+    assert_eq!(podman.calls(), [up]);
+    over.set_modified(now + 2 * hour).unwrap();
+    assert!(podman.up(&e, &["--voice", "off"]).ok);
+    assert_eq!(podman.calls(), [check, down, up]);
+    // The printed steps are the same.
+    let out = e.init(&["--engine", "podman"]);
+    for part in [down, up] {
+        assert!(
+            out.text.contains(&format!("podman {part}\n")),
+            "{}",
+            out.text
+        );
+    }
+}
+
+/// The server that runs stays up when the new one could not start.
+#[test]
+fn podman_checks_before_it_stops() {
+    let e = Env::new();
+    let podman = Engine::new(&e, "podman");
+    assert!(podman.up(&e, &[]).ok);
+    podman.calls();
+    podman.running(&e.dir(), LONG_AGO);
+    podman.answer("fails", "config -q");
+    let out = podman.up(&e, &["--sfu-port", "7999"]);
+    assert!(
+        !out.ok && out.text.contains("still running"),
+        "{}",
+        out.text
+    );
+    // An image that is not here and cannot be fetched.
+    podman.answer("fails", "harmony-server");
+    let out = podman.up(&e, &["--sfu-port", "7999"]);
+    assert!(
+        !out.ok && out.text.contains("still running"),
+        "{}",
+        out.text
+    );
+    let calls = podman.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c == "pull ghcr.io/harmony-federated-chat/harmony-server:main")
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|c| !c.contains("down") && !c.contains(" up"))
+    );
+    podman.answer("fails", "nothing");
+    let out = podman.up(&e, &["--sfu-port", "7999"]);
+    assert!(out.ok, "{}", out.text);
+    assert!(!podman.calls().iter().any(|c| c.starts_with("pull")));
+}
+
+#[test]
+fn up_does_not_replace_the_stack_of_another_folder() {
+    for name in ["docker", "podman"] {
+        let e = Env::new();
+        let engine = Engine::new(&e, name);
+        let other = e.tmp.path().join("other/harmony");
+        fs::create_dir_all(&other).unwrap();
+        engine.running(&other, LONG_AGO);
+        let out = engine.up(&e, &[]);
+        assert!(!out.ok, "{}", out.text);
+        for part in ["other/harmony", "--project"] {
+            assert!(out.text.contains(part), "no {part} in:\n{}", out.text);
+        }
+        assert!(engine.calls().is_empty() && !e.dir().exists());
+        // The same folder by another name is the same.
+        fs::create_dir_all(e.tmp.path().join("stacks")).unwrap();
+        let link = e.tmp.path().join("link");
+        std::os::unix::fs::symlink(e.tmp.path().join("stacks"), &link).unwrap();
+        engine.running(&link.join("harmony"), LATER);
+        assert!(e.init(&[]).ok);
+        let out = engine.up(&e, &[]);
+        assert!(out.ok, "{}", out.text);
+    }
+}
+
+#[test]
+fn a_new_server_does_not_take_over_old_volumes() {
+    let e = Env::new();
+    let docker = Engine::new(&e, "docker");
+    docker.answer("volumes", "harmony_postgres-data\n");
+    let volumes = ["--storage", "volumes"];
+    let out = docker.up(&e, &volumes);
+    assert!(
+        !out.ok && out.text.contains("harmony_postgres-data"),
+        "{}",
+        out.text
+    );
+    assert!(docker.calls().is_empty() && !e.dir().exists());
+    assert!(e.init(&volumes).ok);
+    assert!(docker.up(&e, &volumes).ok);
 }
 
 #[test]

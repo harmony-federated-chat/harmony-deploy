@@ -4,14 +4,16 @@
 //! The command line of harmony-deploy.
 
 use std::io::{IsTerminal, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::path::PathBuf;
+use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use harmony_deploy::answers::{Answers, Storage, VoiceMode};
 use harmony_deploy::plan::{Allow, plan, saved_answers};
 use harmony_deploy::proxy::Proxy;
 use harmony_deploy::{Error, Result, apply::apply, net, report};
+
+mod engine;
 
 const DEFAULT_DIR: &str = "/opt/stacks/harmony";
 
@@ -216,9 +218,11 @@ fn run(mut init: Init) -> Result<()> {
         return Ok(());
     }
 
-    let engine = init.engine.unwrap_or_else(find_engine);
+    let engine = engine::Engine::new(init.engine);
+    if init.up {
+        engine.check_project(&plan)?;
+    }
     let changed = plan.has_changes();
-    let replace = changed && !plan.new_folder && needs_down(&engine);
     if changed {
         if !init.yes {
             confirm(init.non_interactive)?;
@@ -233,13 +237,13 @@ fn run(mut init: Init) -> Result<()> {
                 "Not started: merge the .new files first, then run again.".into(),
             ));
         }
-        start(&engine, &dir, replace)?;
+        engine.up(&plan)?;
     }
     if changed || init.up {
         print!(
             "\n{}\n{}",
             report::network(&plan),
-            report::next_steps(&plan, &engine, init.up, replace)
+            report::next_steps(&plan, engine.name(), engine.is_podman(), init.up)
         );
     }
     Ok(())
@@ -261,55 +265,5 @@ fn confirm(non_interactive: bool) -> Result<()> {
         Ok(())
     } else {
         Err(Error("Nothing was written.".into()))
-    }
-}
-
-fn find_engine() -> String {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    ["docker", "podman"]
-        .into_iter()
-        .find(|name| std::env::split_paths(&path).any(|dir| dir.join(name).is_file()))
-        .unwrap_or("docker")
-        .to_owned()
-}
-
-/// Whether containers from before a change have to go first. podman-compose 1.6 removes the
-/// whole stack when it replaces one container with --remove-orphans, and then waits forever.
-fn needs_down(engine: &str) -> bool {
-    Path::new(engine)
-        .file_name()
-        .is_some_and(|name| name == "podman")
-}
-
-/// Starts the stack; `replace` when it may be running with older files.
-fn start(engine: &str, dir: &Path, replace: bool) -> Result<()> {
-    if !needs_down(engine) {
-        return compose(engine, dir, &["up", "-d", "--remove-orphans"]);
-    }
-    if replace {
-        compose(engine, dir, &["down"])?;
-    }
-    compose(engine, dir, &["up", "-d"])
-}
-
-fn compose(engine: &str, dir: &Path, args: &[&str]) -> Result<()> {
-    println!("Running: {engine} compose {}", args.join(" "));
-    let status = Command::new(engine)
-        .arg("compose")
-        .args(args)
-        .current_dir(dir)
-        .status()
-        .map_err(|e| {
-            Error(format!(
-                "Could not run {engine}: {e}\nInstall it, or choose another with --engine."
-            ))
-        })?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(Error(format!(
-            "The files are written, but {engine} compose failed. Read its message above, then run \
-             again with --up."
-        )))
     }
 }

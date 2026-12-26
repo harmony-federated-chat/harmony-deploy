@@ -101,6 +101,17 @@ pub fn data_dirs(a: &Answers) -> Vec<&'static str> {
     }
 }
 
+/// The names compose gives the named volumes.
+pub fn volumes(a: &Answers) -> Vec<String> {
+    match a.storage {
+        Storage::Bind => Vec::new(),
+        Storage::Volumes => stores(a)
+            .iter()
+            .map(|s| format!("{}_{}-data", a.project, s.trim_start_matches("data/")))
+            .collect(),
+    }
+}
+
 fn env(a: &Answers, secrets: &Secrets) -> String {
     let mut s = format!(
         "# Settings and SECRETS of this Harmony server. Keep a backup of this file: without the

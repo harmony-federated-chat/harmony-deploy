@@ -1,0 +1,244 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `--up`: runs docker or podman.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use harmony_deploy::plan::Plan;
+use harmony_deploy::{Error, Result, env_file, render};
+
+pub struct Engine {
+    program: String,
+}
+
+struct Container {
+    id: String,
+    /// The folder compose made it from, if the engine knows.
+    folder: String,
+}
+
+impl Engine {
+    /// `program`, or the one that is installed.
+    pub fn new(program: Option<String>) -> Self {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let installed = |name: &&str| std::env::split_paths(&path).any(|d| d.join(name).is_file());
+        Self {
+            program: program.unwrap_or_else(|| {
+                let found = ["docker", "podman"].into_iter().find(installed);
+                found.unwrap_or("docker").to_owned()
+            }),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.program
+    }
+
+    /// podman-compose 1.6 removes the whole stack when it replaces one container with
+    /// `up --remove-orphans`, and then waits forever. So older containers have to go first.
+    pub fn is_podman(&self) -> bool {
+        Path::new(&self.program)
+            .file_name()
+            .is_some_and(|name| name == "podman")
+    }
+
+    /// Compose goes by the project name: `up` would replace the containers of another folder
+    /// with the same name, and open its volumes.
+    pub fn check_project(&self, plan: &Plan) -> Result<()> {
+        let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+        let dir = real(&plan.dir);
+        let other = self
+            .containers(&plan.project)?
+            .into_iter()
+            .find(|c| !c.folder.is_empty() && real(Path::new(&c.folder)) != dir);
+        let taken = if let Some(other) = other {
+            format!("the containers from {}", other.folder)
+        } else {
+            let there = if plan.new_volumes.is_empty() {
+                String::new()
+            } else {
+                self.ask(&["volume", "ls", "-q"])?
+            };
+            match there
+                .lines()
+                .find(|v| plan.new_volumes.iter().any(|n| n == v))
+            {
+                Some(volume) => format!("the volume {volume}"),
+                None => return Ok(()),
+            }
+        };
+        Err(Error(format!(
+            "There is already a stack called {0}: {taken}. Nothing was changed.\n\
+             Starting this one would replace it. For a second server, choose another name with \
+             --project.\n\
+             If you moved the folder, remove the old containers first: {1} compose -p {0} down",
+            plan.project, self.program
+        )))
+    }
+
+    /// Starts the stack, or brings a running one up to date with its files.
+    pub fn up(&self, plan: &Plan) -> Result<()> {
+        let dir = &plan.dir;
+        if !self.is_podman() {
+            return self.compose(dir, &["up", "-d", "--remove-orphans"]);
+        }
+        if self.is_older_than_files(plan)? {
+            self.check_new_version(dir).map_err(|e| {
+                Error(format!(
+                    "{e}\nThe files are written, but the server is still running with the old ones."
+                ))
+            })?;
+            self.compose(dir, &["down", "--remove-orphans"])?;
+        }
+        self.compose(dir, &["up", "-d"])
+    }
+
+    /// What can be known before the server is stopped.
+    fn check_new_version(&self, dir: &Path) -> Result<()> {
+        self.compose(dir, &["config", "-q"])?;
+        for image in images(dir) {
+            if !self
+                .command(&["image", "exists", &image])
+                .status()?
+                .success()
+            {
+                println!("Fetching {image}");
+                if !self.command(&["pull", &image]).status()?.success() {
+                    return Err(Error(format!("Could not fetch {image}.")));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn containers(&self, project: &str) -> Result<Vec<Container>> {
+        let list = self.ask(&[
+            "ps",
+            "-a",
+            "--filter",
+            &format!("label=com.docker.compose.project={project}"),
+            "--format",
+            "{{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}",
+        ])?;
+        Ok(list
+            .lines()
+            .map(|line| {
+                let (id, folder) = line.split_once(' ').unwrap_or((line, ""));
+                Container {
+                    id: id.to_owned(),
+                    folder: folder.trim().to_owned(),
+                }
+            })
+            .collect())
+    }
+
+    /// Whether a container was made before the files were last changed, in this run or before.
+    fn is_older_than_files(&self, plan: &Plan) -> Result<bool> {
+        let containers = self.containers(&plan.project)?;
+        if containers.is_empty() {
+            return Ok(false);
+        }
+        let mut args = vec!["inspect", "-f", "{{.Created.Unix}}"];
+        args.extend(containers.iter().map(|c| c.id.as_str()));
+        let created = self.ask(&args)?;
+        let oldest = created.lines().filter_map(|l| l.trim().parse().ok()).min();
+        Ok(oldest.unwrap_or(0) <= newest_change(&plan.dir))
+    }
+
+    fn command(&self, args: &[&str]) -> Run {
+        let mut command = Command::new(&self.program);
+        command.args(args);
+        Run {
+            command,
+            program: self.program.clone(),
+        }
+    }
+
+    /// The output of a question.
+    fn ask(&self, args: &[&str]) -> Result<String> {
+        let mut run = self.command(args);
+        run.command.stderr(Stdio::inherit());
+        let out = run.command.output().map_err(|e| run.error(&e))?;
+        if !out.status.success() {
+            return Err(Error(format!(
+                "{} {} failed. Read its message above.",
+                self.program, args[0]
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn compose(&self, dir: &Path, args: &[&str]) -> Result<()> {
+        println!("Running: {} compose {}", self.program, args.join(" "));
+        let mut run = self.command(&["compose"]);
+        run.command.args(args).current_dir(dir);
+        if run.status()?.success() {
+            Ok(())
+        } else {
+            Err(Error(format!(
+                "{} compose {} failed. Read its message above, then run again with --up.",
+                self.program, args[0]
+            )))
+        }
+    }
+}
+
+struct Run {
+    command: Command,
+    program: String,
+}
+
+impl Run {
+    fn status(&mut self) -> Result<std::process::ExitStatus> {
+        self.command.status().map_err(|e| self.error(&e))
+    }
+
+    fn error(&self, e: &std::io::Error) -> Error {
+        Error(format!(
+            "Could not run {}: {e}\nInstall it, or choose another with --engine.",
+            self.program
+        ))
+    }
+}
+
+/// The images in the compose files, as far as they can be read without compose.
+fn images(dir: &Path) -> Vec<String> {
+    let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_default();
+    let env = env_file::parse(&read(render::ENV));
+    let files = read(render::COMPOSE) + &read("compose.override.yaml");
+    files
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("image:"))
+        .map(|i| i.trim().trim_matches(['"', '\'']))
+        .filter_map(|image| match image {
+            "${HARMONY_IMAGE:?}" => env.get("HARMONY_IMAGE").cloned(),
+            i if i.contains('$') => None,
+            i => Some(i.to_owned()),
+        })
+        .collect()
+}
+
+/// When a file the stack is made from was last changed, in seconds since 1970.
+fn newest_change(dir: &Path) -> u64 {
+    let mut newest = SystemTime::UNIX_EPOCH;
+    let mut left: Vec<PathBuf> = [
+        render::ENV,
+        render::COMPOSE,
+        "compose.override.yaml",
+        "config",
+    ]
+    .map(|f| dir.join(f))
+    .into();
+    while let Some(path) = left.pop() {
+        if let Ok(entries) = fs::read_dir(&path) {
+            left.extend(entries.flatten().map(|e| e.path()));
+        } else if let Ok(changed) = fs::metadata(&path).and_then(|m| m.modified()) {
+            newest = newest.max(changed);
+        }
+    }
+    newest.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}

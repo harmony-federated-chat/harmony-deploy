@@ -29,6 +29,8 @@ pub struct Plan {
     /// The compose project name.
     pub project: String,
     pub new_folder: bool,
+    /// The named volumes of a server that has not been here before.
+    pub new_volumes: Vec<String>,
     /// Folders to make, relative to `dir`.
     pub new_dirs: Vec<&'static str>,
     pub files: Vec<FileChange>,
@@ -217,6 +219,11 @@ pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
         dir: dir.to_owned(),
         project: answers.project.clone(),
         new_folder,
+        new_volumes: if has_data {
+            Vec::new()
+        } else {
+            render::volumes(answers)
+        },
         new_dirs: render::data_dirs(answers)
             .into_iter()
             .filter(|d| !dir.join(d).exists())

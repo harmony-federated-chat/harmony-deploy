@@ -246,4 +246,28 @@ init --up --public-ips 127.0.0.2 > "$work/up.log" 2>&1 || { cat "$work/up.log" >
 check_up
 [ "$(api "$base/.p2/core/v1/sessions" | json "len(d['sessions'])")" = 1 ] || fail "the session is gone after a change"
 echo "ok: a changed answer reaches the running stack"
+
+# Voice off: the TURN server goes, also when it runs from older files. Then on again.
+containers() { "$ENGINE" ps -a --filter "label=com.docker.compose.project=$PROJECT" --format '{{.Names}}'; }
+containers | grep -q coturn || fail "no TURN server before the change"
+init --voice off > "$work/up.log" 2>&1 || { cat "$work/up.log" >&2; fail "init --voice off"; }
+init --voice off --up > "$work/up.log" 2>&1 || { cat "$work/up.log" >&2; fail "init --voice off --up"; }
+! containers | grep coturn || fail "the TURN server is still there"
+! (exec 3<> "/dev/tcp/127.0.0.1/$TURN_PORT") 2>/dev/null || fail "the TURN port is still open"
+check_up
+init --up > "$work/up.log" 2>&1 || { cat "$work/up.log" >&2; fail "voice on again"; }
+check_up
+turn_back() { [ -n "$(serial)" ]; }
+wait_until "the TURN server is back" turn_back
+expect "TURN after voice was off" yes 'start_mclient: tot_send_bytes|allocate.*success' -p "$TURN_PORT" "${good[@]}" -e "$SFU_IP"
+[ "$(api "$base/.p2/core/v1/sessions" | json "len(d['sessions'])")" = 1 ] || fail "the session is gone after voice was off"
+echo "ok: voice off and on again"
+
+# Another folder with the same project name would replace this stack.
+if "$tool" init --dir "$work/second" --answers "$work/answers.toml" --yes --engine "$ENGINE" --up > "$work/up.log" 2>&1; then
+    fail "a second folder took over the project"
+fi
+grep -q "already a stack called" "$work/up.log" || { cat "$work/up.log" >&2; fail "the second folder"; }
+https -fsS "https://$DOMAIN/readyz" >/dev/null || fail "the stack is gone"
+echo "ok: another folder does not replace the stack"
 echo "smoke test passed"
