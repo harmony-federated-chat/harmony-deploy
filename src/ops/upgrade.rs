@@ -8,7 +8,6 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 
 use super::backup::{self, exact, image_of, split_tag};
 use super::engine::Engine;
@@ -20,9 +19,6 @@ use crate::{Error, Result, apply, env_file, io_error, render};
 
 /// Compose settings for the start behind a closed door.
 pub(crate) const TRIAL: &str = ".harmony-deploy-trial.yaml";
-
-/// For what has to be done to its end.
-static NEVER: AtomicBool = AtomicBool::new(false);
 
 /// What would be done. Nothing has been changed, only the new image was fetched.
 pub struct Offer {
@@ -278,10 +274,7 @@ pub fn run(cx: &Context, offer: &Offer) -> Result<Upgraded> {
     }
 
     // It works, and from here on people use it.
-    let cx = Context {
-        cancel: &NEVER,
-        ..*cx
-    };
+    let cx = cx.to_the_end();
     cx.step("It works. Opening the server");
     let opened = (|| {
         if engine_end.is_podman() {
@@ -382,10 +375,7 @@ fn compose_files(offer: &Offer) -> Vec<String> {
 
 /// Nobody has reached the new version: the old one comes back with the data from before.
 fn go_back(cx: &Context, offer: &Offer, made: &backup::Backup, why: &Error) -> Error {
-    let cx = Context {
-        cancel: &NEVER,
-        ..*cx
-    };
+    let cx = cx.to_the_end();
     let dir = &offer.stack.dir;
     cx.step("The new version did not come up. Going back to the old one");
     let prepared = restore::Prepared {

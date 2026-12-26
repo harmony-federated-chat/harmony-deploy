@@ -10,6 +10,8 @@ db          the "database": one line, `<schema> <content>`. A stack's own is in 
 images      `<name> <id> <digest or -> <highest schema it knows, or "broken">`
 private     images whose registry wants a login
 hangs       a call that contains this text takes a minute
+shell       variables that compose got from the shell
+slow        a call that contains this text takes two seconds
 fails       a call that contains this text fails
 removes-stage  a folder whose new version vanishes when the stack stops
 Scripts in containers really run, with the mounts' paths put in.
@@ -29,6 +31,8 @@ fails = read("fails").strip()
 if fails and fails in line: die(f"told to fail; the secret is {os.environ.get('POSTGRES_PASSWORD', '')}")
 hangs = read("hangs").strip()
 if hangs and hangs in line: time.sleep(60)
+slow = read("slow").strip()
+if slow and slow in line: time.sleep(2)
 stack = read("stack").strip()
 SERVICES = {"c1": "postgres", "c2": "harmony", "c3": "pocket-id", "c4": "caddy"}
 def images(): return [l.split() for l in read("images").splitlines() if l.strip()]
@@ -121,6 +125,7 @@ elif args[0] == "logs":
     sys.stderr.write(open(file).read() if os.path.exists(file) else read("harmony-says"))
 elif args[0] == "compose":
     cwd = os.getcwd()
+    write("shell", " ".join(k for k in os.environ if k in ("HARMONY_IMAGE", "COMPOSE_FILE", "COMPOSE_PROJECT_NAME")))
     if "down" in args:
         away = read("removes-stage")
         if away:  # the new folder is gone when it should go into its place

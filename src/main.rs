@@ -13,6 +13,14 @@ use harmony_deploy::plan::{Allow, plan, saved_answers};
 use harmony_deploy::proxy::{Kind, Proxy, Software};
 use harmony_deploy::{Error, Result, apply::apply, net, render, report};
 
+/// `println!` that nobody has to read: when the terminal or the pipe is gone, the work goes on.
+macro_rules! say {
+    ($($text:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($text)*);
+    }};
+}
+
 mod engine;
 mod maintain;
 
@@ -389,10 +397,14 @@ fn main() -> ExitCode {
     match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{e}");
+            let _ = writeln!(std::io::stderr(), "{e}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn show(text: &str) {
+    let _ = std::io::stdout().write_all(text.as_bytes());
 }
 
 fn run(mut init: Init) -> Result<()> {
@@ -431,14 +443,14 @@ fn run(mut init: Init) -> Result<()> {
         && answers.voice.public_ips.is_empty()
         && let Some(ip) = net::public_ip()
     {
-        println!("Using {ip}, the address of this machine, as the public address for voice.");
+        say!("Using {ip}, the address of this machine, as the public address for voice.");
         answers.voice.public_ips.push(ip.to_string());
     }
 
     let moving = answers.image.clone();
     answers.image = maintain::pin(&dir, &moving, init.up, init.engine.as_deref())?;
     if init.up && answers.image != moving {
-        println!("The version is {}.", answers.image);
+        say!("The version is {}.", answers.image);
     }
     let allow = Allow {
         change_domain: init.change_domain,
@@ -455,10 +467,10 @@ fn run(mut init: Init) -> Result<()> {
                 .into(),
         ));
     }
-    print!("{}{}", report::changes(&plan), report::warnings(&plan));
+    show(&(report::changes(&plan) + &report::warnings(&plan)));
     if init.dry_run {
-        print!(
-            "\n{}\nDry run: nothing was written.\n",
+        say!(
+            "\n{}\nDry run: nothing was written.",
             report::network(&plan)
         );
         return Ok(());
@@ -474,9 +486,9 @@ fn run(mut init: Init) -> Result<()> {
             confirm(init.non_interactive)?;
         }
         apply(&plan)?;
-        println!("Written.");
+        say!("Written.");
     }
-    print!("{}", report::conflicts(&plan));
+    show(&report::conflicts(&plan));
     if init.up {
         if plan.conflicts().next().is_some() {
             return Err(Error(
@@ -494,7 +506,7 @@ fn run(mut init: Init) -> Result<()> {
             && !init.firewall_ready
             && (f.changed || !engine.has_containers(&plan)?)
         {
-            print!("\n{}", report::firewall(f, engine.is_podman()));
+            show(&format!("\n{}", report::firewall(f, engine.is_podman())));
             if !ask("Are these rules in place? [y/N] ", init.non_interactive)?.unwrap_or(false) {
                 return Err(Error(
                     "Not started. When the rules are in place, run again with --up --firewall-ready."
@@ -502,10 +514,11 @@ fn run(mut init: Init) -> Result<()> {
                 ));
             }
         }
+        maintain::listen()?;
         engine.up(&plan)?;
     }
     if changed || init.up {
-        print!(
+        show(&format!(
             "\n{}\n{}",
             report::network(&plan),
             report::next_steps(
@@ -517,7 +530,7 @@ fn run(mut init: Init) -> Result<()> {
                     in_container,
                 }
             )
-        );
+        ));
     }
     Ok(())
 }
@@ -610,12 +623,7 @@ fn ask(question: &str, non_interactive: bool) -> Result<Option<bool>> {
     if non_interactive || !std::io::stdin().is_terminal() {
         return Ok(None);
     }
-    print!("{question}");
-    let _ = std::io::stdout().flush();
-    let mut line = String::new();
-    std::io::stdin()
-        .read_line(&mut line)
-        .map_err(|e| Error(format!("Could not read your answer: {e}")))?;
+    let line = maintain::read_answer(question)?;
     Ok(Some(matches!(
         line.trim().to_lowercase().as_str(),
         "y" | "yes"

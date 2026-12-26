@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -46,6 +47,15 @@ pub struct Context<'a> {
 impl Context<'_> {
     pub(crate) fn step(&self, text: &str) {
         (self.progress)(Progress::Step(text));
+    }
+
+    /// The same, for what has to be done to its end.
+    pub(crate) fn to_the_end(&self) -> Self {
+        static NEVER: AtomicBool = AtomicBool::new(false);
+        Context {
+            cancel: &NEVER,
+            ..*self
+        }
     }
 
     pub(crate) fn check_cancel(&self) -> Result<()> {
@@ -247,6 +257,23 @@ pub(crate) fn stamp_of(seconds: u64) -> String {
         time / 60 % 60,
         time % 60
     )
+}
+
+/// For compose, a variable of the shell wins over `.env` and over the folder. Only the files count.
+pub fn only_the_files_count(command: &mut Command) {
+    let ours = secrets::ALL.iter().map(|k| k.key);
+    let compose = [
+        "COMPOSE_FILE",
+        "COMPOSE_PROJECT_NAME",
+        "COMPOSE_PROFILES",
+        "COMPOSE_ENV_FILES",
+        "COMPOSE_PATH_SEPARATOR",
+        "COMPOSE_DISABLE_ENV_FILE",
+        render::STACK_DIR,
+    ];
+    for key in render::SETTINGS.into_iter().chain(ours).chain(compose) {
+        command.env_remove(key);
+    }
 }
 
 /// `1.5 GB`

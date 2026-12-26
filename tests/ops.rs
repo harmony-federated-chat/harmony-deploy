@@ -325,6 +325,107 @@ fn ctrl_c_leaves_everything_in_order() {
     assert_eq!(left_overs(&e.dir()), Vec::<PathBuf>::new());
 }
 
+/// Runs it in a terminal that goes away while the engine is asked for `at`, as when an SSH
+/// connection drops. The exit code, or the signal as a negative number.
+fn hung_up(e: &Env, at: &str, what: &str, args: &[&str]) -> i32 {
+    let _ = fs::remove_file(e.fake().join("log"));
+    e.state("slow", at);
+    let c = e.command(what, &e.dir(), args);
+    let script = "import os, pty, sys, time\n\
+        pid, terminal = pty.fork()\n\
+        if pid == 0: os.execv(sys.argv[3], sys.argv[3:])\n\
+        def asked():\n    \
+            try: return sys.argv[2] in open(sys.argv[1]).read()\n    \
+            except FileNotFoundError: return False\n\
+        end = time.time() + 60\n\
+        while not asked() and time.time() < end: time.sleep(0.02)\n\
+        os.close(terminal)\n\
+        print(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))\n";
+    let out = Command::new("python3")
+        .args(["-c", script])
+        .arg(e.fake().join("log"))
+        .arg(at)
+        .arg(c.get_program())
+        .args(c.get_args())
+        .env("FAKE", e.fake())
+        .output()
+        .unwrap();
+    e.state("slow", "");
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.trim().parse().unwrap_or_else(|_| panic!("{out:?}"))
+}
+
+#[test]
+fn a_terminal_that_goes_away_stops_nothing_halfway() {
+    let new = ["--yes", "--image", "x/new:2"];
+    for (at, what) in [
+        ("pg_dump", "backup"),
+        ("stop c", "upgrade"),
+        ("pg_dump", "upgrade"),
+        ("trial.yaml up", "upgrade"),
+    ] {
+        let e = Env::new();
+        let args = if what == "upgrade" { &new[..] } else { &[] };
+        assert_eq!(hung_up(&e, at, what, args), 1, "{what} at {at}");
+        has_server(&e.dir(), "7 hello");
+        assert!(!e.read(".env").contains("x/new"), "{what} at {at}");
+        let left = e.backups();
+        assert!(
+            !left.iter().any(|p| p.to_string_lossy().contains("unfinished")),
+            "{left:?}"
+        );
+        let stopped = fs::read_to_string(e.fake().join("stopped")).unwrap_or_default();
+        assert_eq!(stopped, "", "{what} at {at}");
+        assert!(!e.dir().join(".harmony-deploy-trial.yaml").exists());
+    }
+    // From the exchange on, it goes on to the end.
+    for at in ["compose down", "compose up"] {
+        let e = Env::new();
+        let backup = e.backup();
+        e.write("data/postgres/db", "7 later");
+        let args = [backup.to_str().unwrap(), "--replace", "example.org"];
+        assert_eq!(hung_up(&e, at, "restore", &args), 0, "{at}");
+        has_server(&e.dir(), "7 hello");
+        assert!(e.fake().join("stack").exists(), "{at}: not started");
+    }
+}
+
+/// For compose the shell wins over `.env`: another version than the one shown would start.
+#[test]
+fn variables_of_the_shell_do_not_count() {
+    let e = Env::new();
+    let engine = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/engine.py");
+    for (what, args) in [
+        ("init", &["--yes", "--up", "--engine", engine][..]),
+        ("upgrade", &["--yes", "--image", "x/new:2"]),
+    ] {
+        let mut c = e.command(what, &e.dir(), args);
+        c.env("FAKE", e.fake());
+        c.env("HARMONY_IMAGE", "x/other:9");
+        c.env("COMPOSE_PROJECT_NAME", "other");
+        c.env("COMPOSE_FILE", "other.yaml");
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let got = fs::read_to_string(e.fake().join("shell")).unwrap();
+        assert_eq!(got, "", "{what}");
+    }
+}
+
+/// `| head`, or a log program that ended.
+#[test]
+fn a_closed_output_stops_nothing() {
+    let e = Env::new();
+    let mut c = e.command("upgrade", &e.dir(), &["--yes", "--image", "x/new:2"]);
+    let mut child = c
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop((child.stdout.take(), child.stderr.take()));
+    assert!(child.wait().unwrap().success());
+    has_server(&e.dir(), "9 hello");
+}
+
 fn restore(e: &Env, dir: &Path, backup: &Path, args: &[&str]) -> Out {
     e.run_in(
         "restore",

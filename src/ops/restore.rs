@@ -792,8 +792,8 @@ impl<'a> Job<'a> {
         };
         if options.up || was_running {
             self.cx.step("Starting the server");
-            let up = start(&self.engine, dir)
-                .and_then(|()| wait_until_ready(self.cx, &self.engine, dir));
+            let cx = self.cx.to_the_end();
+            let up = start(&engine, dir).and_then(|()| wait_until_ready(&cx, &engine, dir));
             up.map_err(|e| {
                 let back = restored.how_to_go_back.as_ref().map_or(String::new(), |f| {
                     format!(

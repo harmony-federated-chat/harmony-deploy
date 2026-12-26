@@ -16,8 +16,8 @@ clap = { version = "4", features = ["derive", "env"] }
 # Ctrl-C and a stop from cron or systemd leave nothing half done.
 ctrlc = { version = "3", features = ["termination"] }
 getrandom = "0.3"
-# Free disk space, and stopping the programs we started.
-rustix = { version = "1", features = ["fs", "process"] }
+# Free disk space, stopping the programs we started, and a question that Ctrl-C ends.
+rustix = { version = "1", features = ["event", "fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 similar = "2"
@@ -31,7 +31,6 @@ tempfile = "3"
 [profile.release]
 lto = true
 strip = true
-panic = "abort"
 
 [lints.rust]
 unsafe_code = "forbid"
