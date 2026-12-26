@@ -68,12 +68,7 @@ subnet = "$SUBNET"
 EOT2
 init() { "$tool" init --dir "$stack" --answers "$work/answers.toml" --yes --engine "$ENGINE" "$@"; }
 
-init --up > "$work/init.log" 2>&1 || { cat "$work/init.log" >&2; fail "init --up"; }
-echo "ok: harmony-deploy wrote the stack and started it ($STORAGE)"
-for key in POSTGRES_PASSWORD POCKET_ID_ENCRYPTION_KEY POCKET_ID_API_KEY TURN_SECRET; do
-    ! grep -qF "$(sed -n "s/^$key=//p" "$stack/.env")" "$work/init.log" || fail "$key was printed"
-done
-
+init > "$work/init.log" 2>&1 || { cat "$work/init.log" >&2; fail "init"; }
 https() {
     curl --max-time 10 --cacert "$work/ca.pem" \
         --connect-to "$DOMAIN:443:127.0.0.1:$HTTPS_PORT" --connect-to "$AUTH:443:127.0.0.1:$HTTPS_PORT" \
@@ -88,8 +83,36 @@ wait_until() { # description, command...
     done
     echo "ok: $what"
 }
-json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 caddy_ca() { compose exec -T caddy cat /data/caddy/pki/authorities/local/root.crt > "$work/ca.pem" && [ -s "$work/ca.pem" ]; }
+# Pocket ID makes whoever posts to its setup path the administrator, as long as it has none.
+intruder='{"username":"intruder","email":"intruder@example.org","firstName":"In","lastName":"Truder"}'
+closed_outside() {
+    for path in /setup /setup/ /signup/setup /api/signup/setup /api/signup/setup/ //api//signup/setup /API/signup/setup /api/signup/%73etup /x/../api/signup/setup; do
+        code=$(https -s --path-as-is -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "$intruder" "https://$AUTH$path")
+        [ "$code" = 404 ] || fail "$path answers $code from outside, $1"
+    done
+    echo "ok: Pocket ID's setup is closed from outside, $1"
+}
+setup_inside() { # body: the status of the setup path over the inner network
+    { compose exec -T caddy wget -S -O /dev/null --header 'Content-Type: application/json' \
+        --post-data "$1" http://pocket-id:1411/api/signup/setup 2>&1 || true; } | sed -n 's|.*HTTP/1.1 \([0-9]*\).*|\1|p' | head -1
+}
+
+# The time before Harmony has made its administrator: Pocket ID is there, Harmony is not.
+compose up -d pocket-id caddy > "$work/before.log" 2>&1 || { tail -20 "$work/before.log" >&2; fail "starting Pocket ID and Caddy"; }
+wait_until "Caddy made its local CA" caddy_ca
+wait_until "Pocket ID without an administrator" https -fsS "https://$AUTH/.well-known/openid-configuration"
+[ "$(setup_inside '{}')" = 400 ] || fail "Pocket ID's setup was expected to be open inside: $(setup_inside '{}')"
+closed_outside "before there is an administrator"
+compose down >/dev/null 2>&1
+
+init --up >> "$work/init.log" 2>&1 || { cat "$work/init.log" >&2; fail "init --up"; }
+echo "ok: harmony-deploy wrote the stack and started it ($STORAGE)"
+for key in POSTGRES_PASSWORD POCKET_ID_ENCRYPTION_KEY POCKET_ID_API_KEY TURN_SECRET; do
+    ! grep -qF "$(sed -n "s/^$key=//p" "$stack/.env")" "$work/init.log" || fail "$key was printed"
+done
+
+json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 harmony_log() { compose logs harmony 2>&1; }
 setup_done() { harmony_log | grep -q "identity provider setup done"; }
 check_up() {
@@ -100,8 +123,11 @@ check_up() {
     wait_until "Harmony set Pocket ID up" setup_done
 }
 
-wait_until "Caddy made its local CA" caddy_ca
+wait_until "Caddy is up" caddy_ca
 check_up
+closed_outside "after Harmony made the administrator"
+code=$(setup_inside "$intruder")
+case "$code" in 4*) echo "ok: Pocket ID closed its setup by itself ($code)" ;; *) fail "Pocket ID's setup is still open inside: $code" ;; esac
 [ "$(https -s -o /dev/null -w '%{http_code}' "http://$DOMAIN/")" = 308 ] || fail "no redirect to HTTPS"
 user=$(compose exec -T harmony sh -c 'for p in /proc/[0-9]*; do if [ "$(cat "$p/comm" 2>/dev/null)" = harmony-server ]; then stat -c %U "$p"; fi; done' | head -1)
 [ "$(echo "$user" | tr -d '\r')" = harmony ] || fail "the server runs as '$user'"

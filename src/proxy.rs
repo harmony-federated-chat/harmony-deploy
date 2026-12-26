@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::plan::Port;
 
+/// Paths of Pocket ID that no proxy may pass on. As long as it has no user, they make anybody
+/// who asks its administrator. Harmony does that itself, over the inner network.
+pub const POCKET_ID_CLOSED: [&str; 3] = ["/setup*", "/signup/setup*", "/api/signup/setup*"];
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Proxy {

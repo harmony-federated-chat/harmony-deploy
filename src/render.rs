@@ -7,7 +7,7 @@
 
 use crate::answers::{Answers, Storage};
 use crate::managed::hash;
-use crate::proxy::Proxy;
+use crate::proxy::{POCKET_ID_CLOSED, Proxy};
 use crate::secrets::Secrets;
 
 /// Third-party images, always an exact version: an upgrade is a new harmony-deploy.
@@ -150,10 +150,14 @@ fn caddyfile(a: &Answers) -> String {
 }
 
 {$AUTH_HOST} {
+	# Before Pocket ID has its administrator, these let anybody become it. Harmony sets it up
+	# from the inside.
+	@setup path CLOSED
+	respond @setup 404
 	reverse_proxy pocket-id:1411
 }
 "
-    .to_owned();
+    .replace("CLOSED", &POCKET_ID_CLOSED.join(" "));
     if a.caddy_gives_certificate() && ![a.domain.clone(), a.auth_host()].contains(&a.turn_host()) {
         s += "
 # Only here to get a certificate for the TURN server.

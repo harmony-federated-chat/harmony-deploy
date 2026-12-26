@@ -155,6 +155,22 @@ fn writes_a_stack_with_bind_mounts() {
     }
 }
 
+/// As long as Pocket ID has no user, its setup page makes anybody who asks an administrator.
+#[test]
+fn pocket_ids_setup_is_closed_from_outside() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    let caddyfile = e.read("config/caddy/Caddyfile");
+    let site = caddyfile.split("{$AUTH_HOST} {\n").nth(1).unwrap();
+    let site = site.split("\n}\n").next().unwrap();
+    assert!(
+        site.contains(
+            "@setup path /setup* /signup/setup* /api/signup/setup*\n\trespond @setup 404"
+        ),
+        "{site}"
+    );
+}
+
 #[test]
 fn every_variable_of_the_compose_file_is_in_env() {
     let e = Env::new();
