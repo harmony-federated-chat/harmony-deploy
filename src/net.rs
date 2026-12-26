@@ -8,11 +8,16 @@ use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 /// The address of the default route if the internet can reach it directly. Behind NAT there is
 /// none: only somebody outside could tell. No packet is sent.
 pub fn public_ip() -> Option<Ipv4Addr> {
+    local_ip().filter(|ip| is_public(*ip))
+}
+
+/// The address of the default route, public or not.
+pub fn local_ip() -> Option<Ipv4Addr> {
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("192.0.2.1:9").ok()?;
     match socket.local_addr().ok()?.ip() {
-        IpAddr::V4(ip) if is_public(ip) => Some(ip),
-        _ => None,
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
     }
 }
 

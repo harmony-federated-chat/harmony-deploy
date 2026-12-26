@@ -585,6 +585,7 @@ fn a_second_folder_is_a_second_project() {
     fs::remove_file(moved.join("compose.yaml")).unwrap();
     assert!(e.init_in(&moved, &[]).ok);
     assert!(compose(&moved).contains("\nname: \"my-friends-org\"\n"));
+    fs::write(moved.join("data/postgres/PG_VERSION"), "17").unwrap();
     assert!(!e.init_in(&moved, &["--project", "moved"]).ok);
 }
 
