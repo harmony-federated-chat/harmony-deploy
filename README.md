@@ -6,12 +6,11 @@ SPDX-License-Identifier: AGPL-3.0-or-later
 # harmony-deploy
 
 Sets up a Harmony server on your own machine: the server with its web client, sign-in
-([Pocket ID](https://pocket-id.org)), PostgreSQL, HTTPS (Caddy) and voice (coturn). It writes plain compose files
+([Pocket ID](https://pocket-id.org)), PostgreSQL, HTTPS (Caddy, or the proxy you have) and voice (coturn). It writes plain compose files
 into a folder that you own. It needs no Docker socket, and you can stop using it at any time.
 Part of [harmony-federated-chat](https://github.com/harmony-federated-chat).
 
-> **Early.** Setting up works. Upgrades, backups, a check of your DNS and firewall, and running behind a reverse
-> proxy you already have are not built yet.
+> **Early.** Setting up works. Upgrades, backups and a check of your DNS and firewall are not built yet.
 
 ## Set up a server
 
@@ -21,7 +20,8 @@ You need a Linux machine with `docker compose` or `podman compose`, a domain, an
 harmony-deploy init --domain example.org --admin-email you@example.org --public-ips 203.0.113.10
 ```
 
-It shows what it will write into `/opt/stacks/harmony` and asks. Then it lists the DNS records to make, the ports to
+This is with the bundled Caddy; see [below](#the-proxy) for a reverse proxy you already have. It shows what it will
+write into `/opt/harmony` (`/opt/stacks/harmony` if you have `/opt/stacks`; `--dir` for another) and asks. Then it lists the DNS records to make, the ports to
 open and the command to start. Add `--up` to start right away. The first time, this gives the link that makes you the
 administrator:
 
@@ -31,13 +31,9 @@ docker compose logs harmony | grep "ADMIN SETUP"
 
 `--public-ips` is where the internet reaches your machine (`curl -4 https://icanhazip.com`).
 
-**If that address changes**, as it does on most home connections, voice stops working for people outside until you run
-`init` again with the new one, also when your DNS records follow by themselves. A cron line that does it (a change
-restarts the server, so running calls drop):
-
-```
-*/10 * * * * ip=$(curl -4 -fsS https://icanhazip.com) && harmony-deploy init --dir /opt/stacks/harmony --yes --up --public-ips "$ip" >/dev/null
-```
+**If that address changes**, as it does on most home connections, give a name that follows it (dynamic DNS):
+`--public-ips home.example.net`. The server looks it up again and again. This needs a server image from after
+2026-12-26; an older one does not start with a name. In Cloudflare that name must be "DNS only".
 
 - Every answer can also be a `HARMONY_DEPLOY_*` variable or a line in a file: `init --answers answers.toml`, see
   [`examples/answers.toml`](examples/answers.toml). Flags win over variables, variables over the file.
@@ -48,14 +44,106 @@ restarts the server, so running calls drop):
   other ports and another `voice.subnet`.
 - `--voice direct` leaves the TURN server out, `--voice off` all of voice.
 
+## The proxy
+
+`--proxy` says what receives the web traffic. With every kind but `caddy`, add `--proxy-software` with the program:
+`caddy`, `nginx`, `nginx-proxy-manager`, `traefik`, `haproxy` or `other`. What that program needs goes into the folder
+`proxy/`, with the steps in `proxy/steps.txt`; `init` prints them too. harmony-deploy never changes your proxy itself.
+
+The snippets do four things. If you write your own, do the same:
+
+- Two names: `chat.example.org` to Harmony (8080) and `auth.chat.example.org` to Pocket ID (1411), over HTTPS, with the
+  `Host` header kept.
+- WebSocket, uploads of 100 MB, and silent connections that may last longer than a minute.
+- `X-Forwarded-For` holds the address that connects, and nothing the visitor sent. Otherwise anybody can pretend to be
+  somebody else.
+- On the sign-in name, `/setup*`, `/signup/setup*` and `/api/signup/setup*` answer 404. As long as Pocket ID has no
+  administrator, they make anybody one.
+
+### The bundled Caddy: `--proxy caddy`
+
+The default. It takes ports 80 and 443 (`--http-port`, `--https-port`) and gets the certificates itself, also the TURN
+server's.
+
+### A proxy installed on this machine: `--proxy host`
+
+```sh
+harmony-deploy init --domain chat.example.org --admin-email you@example.org --public-ips 203.0.113.10 \
+  --proxy host --proxy-software nginx
+```
+
+Harmony and Pocket ID listen on `127.0.0.1` only, on ports 8080 and 1411 (`--harmony-port`, `--pocket-id-port`).
+
+### A proxy in a container on this machine: `--proxy container`
+
+```sh
+harmony-deploy init ... --proxy container --proxy-network proxy --proxy-software nginx-proxy-manager
+```
+
+`--proxy-network` is the network your proxy's container is on; it has to exist. Harmony and Pocket ID join it, and no
+web port is published. The database stays out of it. So that the names there are nobody else's, the two services are
+called after the project: `harmony-server` and `harmony-pocket-id` for a project called `harmony` (also in
+`docker compose logs`). Everything else on that network can reach them past the proxy, so share it only with
+containers you trust.
+
+**Nginx Proxy Manager:** make a proxy host for each of the two names, as the steps say, and paste the files
+`proxy/npm-chat.conf` and `proxy/npm-auth.conf` into their Advanced parts.
+**Traefik** needs no file: it reads labels in `compose.yaml`. `--traefik-entrypoint` (default `websecure`) and
+`--traefik-cert-resolver` fit them to yours.
+
+### A proxy on another machine: `--proxy remote`
+
+```sh
+harmony-deploy init ... --proxy remote --proxy-software haproxy --listen 10.8.0.5 --trusted-proxies 10.8.0.1
+```
+
+`--listen` is the address of this machine in your own network or VPN, and `--trusted-proxies` the address your proxy
+connects from. All addresses (`0.0.0.0`) are refused without `--listen-on-all`. The traffic between the two is not
+encrypted, so use a VPN such as WireGuard when the proxy is elsewhere, for example on a rented server.
+
+Harmony cannot tell your proxy from another machine, so **a firewall must**: `init` prints the rules. Docker goes past
+ufw and firewalld, so there the rules are for its `DOCKER-USER` chain, and you have to load them again after a restart.
+The proxy needs a private address (10.x, 192.168.x, 172.16-31.x, 100.64-127.x): from a public one Harmony does not take
+the visitors' addresses, and all people share one limit.
+
+### A tunnel: `--proxy tunnel`
+
+```sh
+harmony-deploy init ... --proxy tunnel --proxy-software cloudflared
+```
+
+The software is `cloudflared`, `pangolin` or `other`. Add `--proxy-network` when the tunnel's program runs in a
+container; otherwise it reaches the services on `127.0.0.1`.
+
+**A tunnel carries only the web, not voice.** Voice goes straight to this machine: its [ports](#ports) have to be open
+here, `--public-ips` is this machine's own address (which is then no secret), and the TURN name points to it and not to
+the tunnel ("DNS only" in Cloudflare). If you cannot open ports, use `--voice off`. Cloudflare also refuses uploads
+above 100 MB on most plans, reads all traffic of the web part, and now and then ends open connections; Harmony
+connects again.
+
+### More answers for a proxy
+
+- **Another web name.** `--domain example.org --web-host chat.example.org` gives people addresses at `example.org`
+  while the server runs on `chat.example.org`. Then `https://example.org/.well-known/polyproto-core` has to be passed
+  on to Harmony. The snippets have that part, and you can put it wherever your site is.
+- **More proxies in a row**, for example Cloudflare's in front of Nginx Proxy Manager: `--proxy-hops 2`. The last one
+  must then take connections only from the one before it.
+- **TURN over TLS** needs a certificate. Without the bundled Caddy there is none, and people behind the strictest
+  firewalls have no voice. If certbot or your proxy keeps one for the TURN name in files, give them:
+  `--turn-certificate /etc/letsencrypt/live/turn.example.org/fullchain.pem --turn-key .../privkey.pem`. A small container
+  reads them and hands a copy to the TURN server, also after a renewal. Links must stay in the folder of the file, or
+  under the parent of `live/`.
+- An answer that would have no effect with the chosen kind is refused.
+
 ## Files
 
-| In `/opt/stacks/harmony` | |
+| In the stack's folder | |
 |---|---|
 | `compose.yaml` | The stack. |
 | `.env` | Settings and **secrets** (mode 0600). Keep a backup: without it the data cannot be opened. Lines you add yourself are kept, and their values are not shown. |
 | `harmony-deploy.toml` | Your answers, without secrets. Change them here and run `init` again. |
 | `config/` | Configuration of Caddy and coturn. |
+| `proxy/` | For a proxy of your own: snippets, and what to do with them. Copies in your proxy do not follow by themselves. |
 | `data/` | `postgres`, `harmony` (the server's key), `pocket-id`, `caddy` (certificates), `coturn`. |
 | `compose.override.yaml` | Yours, for additions such as more Harmony settings. Never touched. |
 
@@ -69,6 +157,8 @@ Another domain is refused, because it breaks everybody's address and passkeys.
 
 Open these in the firewall, and forward them if there is a router in front.
 
+With a proxy of your own, 80 and 443 are the proxy's, and TURN over TLS is only there with a certificate.
+
 | Port | For | Answer |
 |---|---|---|
 | 80/tcp | Certificates, redirect to HTTPS | `proxy.http_port` |
@@ -77,7 +167,8 @@ Open these in the firewall, and forward them if there is a router in front.
 | 3478/udp, 3478/tcp | TURN, for people behind strict firewalls | `voice.turn_port` |
 | 5349/tcp | TURN over TLS | `voice.turns_port` |
 
-DNS: `example.org`, `auth.example.org` and `turn.example.org`, all to this machine. The TURN server needs no port
+DNS: `example.org`, `auth.example.org` and `turn.example.org`, all to this machine; with a proxy on another machine or a
+tunnel, only the TURN name. The TURN server needs no port
 range: it relays only to the media server, inside a compose network of their own (`voice.subnet`, 10.213.77.0/24).
 
 Make only A records. The server has no IPv6 yet: an AAAA record breaks the certificate when it points elsewhere, and
@@ -98,7 +189,7 @@ when it points to this machine, docker gives all visitors over IPv6 one address 
   `restart: always`, which you can set in `compose.override.yaml`.
 - **Docker** needs a current `docker compose` (v2). To change `voice.subnet` later, run `docker compose down` first.
 - **Docker with SELinux switched on** does not label the folders itself:
-  `sudo chcon -Rt container_file_t /opt/stacks/harmony/data /opt/stacks/harmony/config`.
+  `sudo chcon -Rt container_file_t /opt/harmony/data /opt/harmony/config`.
 - Harmony and its database do not start when a folder in `data/` is missing, for example because a disk is not mounted.
 - **Rootless podman** may not use ports below 1024: `sudo sysctl net.ipv4.ip_unprivileged_port_start=80`, and put it in
   `/etc/sysctl.d/` to keep it. The files in `data/` belong to the containers' users; `podman unshare` lets you reach them.
@@ -109,7 +200,7 @@ when it points to this machine, docker gives all visitors over IPv6 one address 
   and run `init` with the new image. While the image is private, log in first: `docker login ghcr.io`.
 - Sign-in codes by email need a mail server: sign in on `https://auth.example.org` as the administrator and fill in
   Application Configuration, Email.
-- As a container: `podman run --rm -it -v /opt/stacks/harmony:/out:z <image> init --project harmony ...` with an image
+- As a container: `podman run --rm -it -v /opt/harmony:/out:z <image> init --project harmony ...` with an image
   from `make image`. The folder has to exist. It writes the files; start the server yourself.
 
 ## Development
@@ -122,6 +213,7 @@ make build          # the static binary: dist/harmony-deploy
 make config-check   # docker compose accepts every kind of stack
 HARMONY_IMAGE=localhost/harmony-server:dev make smoke   # a real stack on spare ports, removed again
 HARMONY_IMAGE=localhost/harmony-server:dev make smoke-docker   # the same with docker compose, inside podman
+HARMONY_IMAGE=localhost/harmony-server:dev make smoke-proxy    # every proxy snippet in its own program, inside podman
 ```
 
 `src/lib.rs` is the engine (answers, plan, apply) without any input or output; `src/main.rs` is the command line.

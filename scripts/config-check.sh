@@ -36,6 +36,11 @@ for variant in "" "--storage volumes" "--voice direct" "--voice off" "--voice of
     config "$dir" --quiet
     echo "ok: docker compose accepts ${variant:-the defaults}"
 done
+# The Caddyfile with a web name apart from the domain.
+"$(command -v docker || command -v podman)" run --rm --security-opt label=disable --env-file "$work/stack6/.env" \
+    -v "$work/stack6/config/caddy:/etc/caddy:ro" "$(sed -n 's/^pub const CADDY: &str = "\(.*\)";/\1/p' src/render.rs)" \
+    caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile >/dev/null 2>&1 || { echo "FAIL: Caddyfile" >&2; exit 1; }
+echo "ok: caddy accepts the Caddyfile with a web name"
 sed -i '/^POSTGRES_PASSWORD=/d' "$work/stack1/.env"
 if message=$(config "$work/stack1" --quiet 2>&1); then echo "FAIL: a missing secret was accepted" >&2; exit 1; fi
 case "$message" in

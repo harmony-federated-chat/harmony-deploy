@@ -89,7 +89,7 @@ caddy_ca() { compose exec -T caddy cat /data/caddy/pki/authorities/local/root.cr
 # Pocket ID makes whoever posts to its setup path the administrator, as long as it has none.
 intruder='{"username":"intruder","email":"intruder@example.org","firstName":"In","lastName":"Truder"}'
 closed_outside() {
-    for path in /setup /setup/ /signup/setup /api/signup/setup /api/signup/setup/ //api//signup/setup /API/signup/setup /api/signup/%73etup /x/../api/signup/setup; do
+    for path in /setup /setup/ /signup/setup /api/signup/setup /api/signup/setup/ //api//signup/setup /API/signup/setup /api/signup/%73etup /api%2Fsignup%2Fsetup /x/../api/signup/setup; do
         code=$(https -s --path-as-is -o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -d "$intruder" "https://$AUTH$path")
         [ "$code" = 404 ] || fail "$path answers $code from outside, $1"
     done
