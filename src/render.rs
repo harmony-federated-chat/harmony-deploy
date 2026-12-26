@@ -78,9 +78,12 @@ pub fn files(a: &Answers, secrets: &Secrets) -> Vec<Generated> {
     all
 }
 
+/// The data without which it is another server.
+pub const SERVER_DATA: [&str; 3] = ["data/postgres", "data/harmony", "data/pocket-id"];
+
 /// Every data folder or volume the stack uses.
 fn stores(a: &Answers) -> Vec<&'static str> {
-    let mut all = vec!["data/postgres", "data/harmony", "data/pocket-id"];
+    let mut all = SERVER_DATA.to_vec();
     if a.proxy.is_caddy() {
         all.push("data/caddy");
     }
@@ -212,7 +215,7 @@ exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
 "#;
 
 /// No relay address or ports to publish: the media server is the only peer, and it is reached
-/// over the compose network.
+/// over the voice network.
 const TURNSERVER_CONF: &str = "
 # The TURN server, for people whose network blocks a direct voice connection. It relays only to
 # Harmony's media server (run.sh adds that address, the secret and the certificate).
@@ -245,8 +248,8 @@ conf=/tmp/turnserver.conf
     echo "realm=$TURN_HOST"
     echo "static-auth-secret=$TURN_SECRET"
     echo "allowed-peer-ip=$SFU_IP"
-    # This container's address on the compose network.
-    echo "relay-ip=$(hostname -i | tr ' ' '\n' | grep -m 1 -F .)"
+    # This container's address on the network with the media server.
+    echo "relay-ip=$RELAY_IP"
 } > "$conf" || exit 1
 unset TURN_SECRET
 
@@ -285,13 +288,38 @@ exit 1
 
 /// The mount of a data folder or volume.
 fn mount(a: &Answers, name: &str, target: &str, read_only: bool) -> String {
-    match (a.storage, read_only) {
-        (Storage::Bind, false) => format!("${{STACK_DIR:-.}}/data/{name}:{target}:z"),
-        (Storage::Bind, true) => format!("${{STACK_DIR:-.}}/data/{name}:{target}:ro,z"),
-        (Storage::Volumes, false) => format!("{name}-data:{target}"),
-        (Storage::Volumes, true) => format!("{name}-data:{target}:ro"),
+    match a.storage {
+        Storage::Bind => bind(&format!("data/{name}"), target, read_only),
+        Storage::Volumes => format!("      - {name}-data:{target}{}\n", when(read_only, ":ro")),
     }
 }
+
+/// The mount of something in the stack's folder. Compose must not make it when it is missing,
+/// for example because a disk is not there: the server would start empty, with a new key.
+fn bind(source: &str, target: &str, read_only: bool) -> String {
+    format!(
+        "      - type: bind
+        source: ${{STACK_DIR:-.}}/{source}
+        target: {target}
+{}        bind: {{ create_host_path: false, selinux: z }}
+",
+        when(read_only, "        read_only: true\n")
+    )
+}
+
+/// Takes all rights of root away except `caps`, for good.
+fn hardening(caps: &[&str]) -> String {
+    format!(
+        "    cap_drop: [ALL]
+    cap_add: [{}]
+    security_opt: [\"no-new-privileges:true\"]
+",
+        caps.join(", ")
+    )
+}
+
+/// For an entrypoint that starts as root, gives the data to its own user and becomes that one.
+const TO_OWN_USER: [&str; 5] = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"];
 
 /// `text` if `yes`, for optional lines.
 fn when(yes: bool, text: &str) -> &str {
@@ -334,19 +362,25 @@ services:
         services.push(coturn_service(a, &config_hash("config/coturn/")));
     }
     s += &services.join("\n");
-    if a.has_coturn() {
-        s += &format!(
-            "
+    s += "
+# Each container reaches only what it needs. The internal ones have no way out.
 networks:
-  default:
+  web:
+  db:
+    internal: true
+";
+    if a.has_coturn() {
+        // Internal, so that everything else Harmony sends and receives goes over `web`.
+        s += &format!(
+            "  # The TURN server's way to the internet, and its way to the media server.
+  turn:
+  voice:
+    internal: true
     ipam:
       config:
         - subnet: {}
-          # The other containers get addresses from here, never the media server's fixed one.
-          ip_range: {}
 ",
             a.voice.subnet,
-            a.dynamic_range(),
         );
     }
     if a.storage == Storage::Volumes {
@@ -360,12 +394,19 @@ networks:
 
 fn caddy_service(a: &Answers, config_hash: &str) -> String {
     let turn = a.caddy_gives_certificate();
-    let turn_cert = format!("      - {}\n", mount(a, "coturn", "/turn-cert", false));
+    let turn_cert = mount(a, "coturn", "/turn-cert", false);
+    // It runs as root, and the data folder may belong to somebody else. CHOWN and FOWNER are
+    // for the TURN server's copy of the certificate.
+    let caps: &[_] = if turn {
+        &["CHOWN", "DAC_OVERRIDE", "FOWNER", "NET_BIND_SERVICE"]
+    } else {
+        &["DAC_OVERRIDE", "NET_BIND_SERVICE"]
+    };
     format!(
         "  caddy:
     image: {CADDY}
     restart: unless-stopped
-{}    ports:
+{}{}    ports:
       - \"${{HTTP_PORT:?}}:80/tcp\"
       - \"${{HTTPS_PORT:?}}:443/tcp\"
       - \"${{HTTPS_PORT:?}}:443/udp\"
@@ -376,10 +417,8 @@ fn caddy_service(a: &Answers, config_hash: &str) -> String {
 {}    labels:
       org.harmony.config: \"{config_hash}\"
     volumes:
-      - ${{STACK_DIR:-.}}/config/caddy:/etc/caddy:ro,z
-      - {}
-{}    networks:
-      default:
+{}{}{}    networks:
+      web:
         # Containers that use the public names reach Caddy directly, without a detour
         # through the public address.
         aliases:
@@ -387,7 +426,9 @@ fn caddy_service(a: &Answers, config_hash: &str) -> String {
           - ${{AUTH_HOST:?}}
 ",
         when(turn, "    entrypoint: [\"sh\", \"/etc/caddy/run.sh\"]\n"),
+        hardening(caps),
         when(turn, "      TURN_HOST: ${TURN_HOST:?}\n"),
+        bind("config/caddy", "/etc/caddy", true),
         mount(a, "caddy", "/data", false),
         when(turn, &turn_cert),
     )
@@ -405,7 +446,10 @@ fn harmony_service(a: &Answers) -> String {
       - >-
         find /var/lib/harmony ! -user harmony -exec chown harmony:harmony {} + &&
         exec setpriv --reuid=harmony --regid=harmony --init-groups --no-new-privs harmony-server
-    environment:
+"
+    .to_owned();
+    s += &hardening(&TO_OWN_USER);
+    s += "    environment:
       HARMONY_DOMAIN: ${HARMONY_DOMAIN:?}
       HARMONY_PUBLIC_URL: https://${HARMONY_DOMAIN:?}
       HARMONY_DATABASE_URL: postgres://harmony:${POSTGRES_PASSWORD:?}@postgres:5432/harmony
@@ -419,8 +463,7 @@ fn harmony_service(a: &Answers) -> String {
       HARMONY_INTERNAL_URL: http://harmony:8080
       # One proxy in front: its X-Forwarded-For tells who a request is from.
       HARMONY_TRUSTED_PROXY_HOPS: \"1\"
-"
-    .to_owned();
+";
     if !a.has_voice() {
         s += "      HARMONY_VOICE: \"false\"\n";
     } else if a.has_coturn() {
@@ -452,14 +495,16 @@ fn harmony_service(a: &Answers) -> String {
     s += &format!(
         "    volumes:
       # The key of this server (server-key.pem). Back it up.
-      - {}
-",
+{}",
         mount(a, "harmony", "/var/lib/harmony", false)
     );
+    s += "    networks:
+      web:
+      db:
+";
     if a.has_coturn() {
         s += &format!(
-            "    networks:
-      default:
+            "      voice:
         # Fixed: the only address coturn may relay to.
         ipv4_address: {}
 ",
@@ -493,18 +538,22 @@ fn postgres_service(a: &Answers) -> String {
         "  postgres:
     image: {POSTGRES}
     restart: unless-stopped
-    environment:
+{}    environment:
       POSTGRES_USER: harmony
       POSTGRES_PASSWORD: ${{POSTGRES_PASSWORD:?}}
       POSTGRES_DB: harmony
     volumes:
-      - {}
+{}    networks:
+      db:
     healthcheck:
       test: [\"CMD-SHELL\", \"pg_isready -U harmony -d harmony\"]
       interval: 5s
       timeout: 5s
       retries: 10
+      # The first start makes the database; on a slow disk that takes a while.
+      start_period: 120s
 ",
+        hardening(&TO_OWN_USER),
         mount(a, "postgres", "/var/lib/postgresql/data", false)
     )
 }
@@ -520,7 +569,7 @@ fn pocket_id_service(a: &Answers) -> String {
         "  pocket-id:
     image: {POCKET_ID}
     restart: unless-stopped
-    environment:
+{}    environment:
       APP_URL: https://${{AUTH_HOST:?}}
       ENCRYPTION_KEY: ${{POCKET_ID_ENCRYPTION_KEY:?}}
       # Lets Harmony set Pocket ID up.
@@ -529,14 +578,16 @@ fn pocket_id_service(a: &Answers) -> String {
       TRUST_PROXY: \"true\"
       ANALYTICS_DISABLED: \"true\"
 {}    volumes:
-      - {}
+{}    networks:
+      web:
     healthcheck:
       test: [\"CMD\", \"/app/pocket-id\", \"healthcheck\"]
       interval: 10s
       timeout: 5s
       retries: 6
-      start_period: 15s
+      start_period: 120s
 ",
+        hardening(&TO_OWN_USER),
         port_list(&ports),
         mount(a, "pocket-id", "/app/data", false),
     )
@@ -544,13 +595,13 @@ fn pocket_id_service(a: &Answers) -> String {
 
 fn coturn_service(a: &Answers, config_hash: &str) -> String {
     let turns = a.has_turns();
-    let cert = format!("      - {}\n", mount(a, "coturn", "/turn-cert", true));
+    let cert = mount(a, "coturn", "/turn-cert", true);
     format!(
         "  coturn:
     image: {COTURN}
     restart: unless-stopped
     entrypoint: [\"sh\", \"/etc/harmony-coturn/run.sh\"]
-    read_only: true
+{}    read_only: true
     tmpfs:
       - /tmp
     ports:
@@ -560,20 +611,29 @@ fn coturn_service(a: &Answers, config_hash: &str) -> String {
       TURN_HOST: ${{TURN_HOST:?}}
       TURN_SECRET: ${{TURN_SECRET:?}}
       SFU_IP: {}
+      RELAY_IP: {}
     labels:
       org.harmony.config: \"{config_hash}\"
     volumes:
-      - ${{STACK_DIR:-.}}/config/coturn:/etc/harmony-coturn:ro,z
-{}    healthcheck:
+{}{}    networks:
+      turn:
+      voice:
+        ipv4_address: {}
+    healthcheck:
       test: [\"CMD\", \"turnutils_stunclient\", \"-p\", \"3478\", \"127.0.0.1\"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 10s
 ",
+        // Its program file asks for this right, and does not start without it.
+        hardening(&["NET_BIND_SERVICE"]),
         when(turns, "      - \"${TURNS_PORT:?}:5349/tcp\"\n"),
         a.sfu_ip(),
+        a.relay_ip(),
+        bind("config/coturn", "/etc/harmony-coturn", true),
         when(turns, &cert),
+        a.relay_ip(),
     )
 }
 

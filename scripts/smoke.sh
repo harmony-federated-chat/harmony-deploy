@@ -133,6 +133,18 @@ user=$(compose exec -T harmony sh -c 'for p in /proc/[0-9]*; do if [ "$(cat "$p/
 [ "$(echo "$user" | tr -d '\r')" = harmony ] || fail "the server runs as '$user'"
 echo "ok: HTTP redirects, and the server does not run as root"
 
+# Containers reach only what they need.
+reach() { compose exec -T "$1" sh -c "$2" >/dev/null 2>&1; }
+reach caddy 'wget -q -T 3 -O /dev/null http://harmony:8080/readyz' || fail "Caddy does not reach Harmony"
+! reach caddy 'nc -z -w 3 postgres 5432' || fail "Caddy reaches the database"
+bash_tcp() { reach coturn "exec timeout 3 bash -c '</dev/tcp/$1/$2'"; }
+bash_tcp "$SFU_IP" "$SFU_PORT" || fail "the TURN server does not reach the media server"
+for to in "postgres 5432" "pocket-id 1411"; do
+    # shellcheck disable=SC2086
+    ! bash_tcp $to || fail "the TURN server reaches $to"
+done
+echo "ok: Caddy and the TURN server do not reach the database, nor the TURN server Pocket ID"
+
 # The administrator's first sign-in: the setup link gives a Pocket ID session, and the OIDC flow
 # through Harmony ends with a session token.
 link=$(harmony_log | sed -n "s|.*ADMIN SETUP: open \(https://$AUTH/lc/[A-Za-z0-9]*\).*|\1|p" | head -1)
@@ -163,7 +175,7 @@ urls=$(compose exec -T harmony printenv HARMONY_VOICE_TURN_URLS | tr -d '\r')
 if [ -n "${FED_PROBE:-}" ]; then
     name=$(api "$base/.p2/harmony-admin/v0/admin/users" | json "[u.get('local_name') or u.get('username') for u in (d.get('users') or d.get('items'))][0]")
     mkdir "$work/probe"
-    "$ENGINE" run --rm --network "${PROJECT}_default" --security-opt label=disable -v "$work":/work \
+    "$ENGINE" run --rm --network "${PROJECT}_web" --security-opt label=disable -v "$work":/work \
         -v "$FED_PROBE":/fed_probe:ro localhost/harmony-deploy-toolchain /fed_probe --ca /work/ca.pem \
         enroll --server "$base" --fid "$name@$DOMAIN" --hsat "$token" --dir /work/probe >/dev/null
     api "$base/.p2/harmony-voice/v0/ice-servers" > "$work/ice.json"

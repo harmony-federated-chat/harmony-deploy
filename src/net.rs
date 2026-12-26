@@ -32,9 +32,41 @@ pub fn is_cgnat(ip: Ipv4Addr) -> bool {
     a == 100 && (64..128).contains(&b)
 }
 
+/// The interface whose network `subnet` (a /24) overlaps with, if this machine has one.
+pub fn clash(subnet: &str) -> Option<String> {
+    overlap(&std::fs::read_to_string("/proc/net/route").ok()?, subnet)
+}
+
+/// `routes` is `/proc/net/route`: addresses are hexadecimal, last part first.
+fn overlap(routes: &str, subnet: &str) -> Option<String> {
+    let subnet = u32::from(subnet.strip_suffix("/24")?.parse::<Ipv4Addr>().ok()?);
+    let number = |s: &str| u32::from_str_radix(s, 16).ok().map(u32::swap_bytes);
+    routes.lines().skip(1).find_map(|line| {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let (to, mask) = (number(fields.get(1)?)?, number(fields.get(7)?)?);
+        // Not the default route.
+        let common = mask & 0xffff_ff00;
+        (mask != 0 && to & common == subnet & common).then(|| fields[0].to_owned())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clashes() {
+        let routes = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\n\
+            eth0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\n\
+            eth0\t0001A8C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\n\
+            wg0\t0000640A\t00000000\t0001\t0\t0\t0\t0000FFFF\n\
+            tun0\t0506070A\t00000000\t0001\t0\t0\t0\tFFFFFFFF\n";
+        let clash = |s| overlap(routes, s);
+        assert_eq!(clash("10.213.77.0/24"), None);
+        assert_eq!(clash("192.168.1.0/24").as_deref(), Some("eth0"));
+        assert_eq!(clash("10.100.7.0/24").as_deref(), Some("wg0"));
+        assert_eq!(clash("10.7.6.0/24").as_deref(), Some("tun0"));
+    }
 
     #[test]
     fn public_or_not() {

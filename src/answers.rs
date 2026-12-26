@@ -56,8 +56,8 @@ pub struct Voice {
     pub turn_host: Option<String>,
     pub turn_port: u16,
     pub turns_port: u16,
-    /// The compose network when coturn is in it: coturn may only relay to the media server, so
-    /// that one needs a fixed address.
+    /// The compose network of coturn and the media server: coturn may only relay to that one, so
+    /// it needs a fixed address.
     pub subnet: String,
     pub certificate: Certificate,
 }
@@ -184,13 +184,14 @@ impl Answers {
         self.has_coturn() && self.voice.certificate == Certificate::Caddy
     }
 
-    /// The media server's fixed address, and the part of the subnet for the other containers.
+    /// The media server's fixed address.
     pub fn sfu_ip(&self) -> String {
         format!("{}.10", self.subnet_prefix().unwrap_or_default())
     }
 
-    pub fn dynamic_range(&self) -> String {
-        format!("{}.128/25", self.subnet_prefix().unwrap_or_default())
+    /// The address coturn relays from.
+    pub fn relay_ip(&self) -> String {
+        format!("{}.11", self.subnet_prefix().unwrap_or_default())
     }
 
     /// `10.213.77` of `10.213.77.0/24`, if the subnet is a private /24.
@@ -494,7 +495,7 @@ mod tests {
             );
         }
         assert_eq!(good().sfu_ip(), "10.213.77.10");
-        assert_eq!(good().dynamic_range(), "10.213.77.128/25");
+        assert_eq!(good().relay_ip(), "10.213.77.11");
     }
 
     #[test]

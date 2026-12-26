@@ -166,6 +166,8 @@ pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
     let old_compose = compose_text.as_deref().unwrap_or_default();
     refuse_new_identity(answers, &old_env, old_compose, allow)?;
 
+    refuse_missing_data(dir, answers, old_compose)?;
+
     let has_data = managed::is_ours(old_compose) || has_content(&dir.join("data/postgres"));
     let secrets = Secrets::from_env(&env_entries, has_data)?;
 
@@ -198,6 +200,19 @@ pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
     }
     files.push(answers_file(dir, answers)?);
 
+    let mut warnings = warnings(answers);
+    // Once the network is there, it is in the routes itself.
+    if answers.has_coturn()
+        && !old_compose.contains(&answers.voice.subnet)
+        && let Some(interface) = net::clash(&answers.voice.subnet)
+    {
+        warnings.push(format!(
+            "{} overlaps with a network this machine is already in ({interface}). Choose another \
+             private /24 with --subnet.",
+            answers.voice.subnet
+        ));
+    }
+
     Ok(Plan {
         dir: dir.to_owned(),
         project: answers.project.clone(),
@@ -209,7 +224,7 @@ pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
         files,
         ports: ports(answers),
         dns: dns(answers),
-        warnings: warnings(answers),
+        warnings,
     })
 }
 
@@ -302,7 +317,7 @@ fn refuse_new_identity(
             a.project
         )));
     }
-    let old_storage = if compose.contains("/data/postgres:/var/lib/postgresql/data") {
+    let old_storage = if compose.contains("/data/postgres") {
         Some(Storage::Bind)
     } else if compose.contains("postgres-data:/var/lib/postgresql/data") {
         Some(Storage::Volumes)
@@ -318,6 +333,28 @@ fn refuse_new_identity(
         ));
     }
     Ok(())
+}
+
+/// The data folders are made before `compose.yaml`, so one that is missing now was there: a disk
+/// that is not mounted, or an incomplete backup.
+fn refuse_missing_data(dir: &Path, a: &Answers, compose: &str) -> Result<()> {
+    if a.storage != Storage::Bind || !managed::is_ours(compose) {
+        return Ok(());
+    }
+    let missing: Vec<_> = render::SERVER_DATA
+        .into_iter()
+        .filter(|d| !dir.join(d).exists())
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(Error(format!(
+        "The data of this server is missing in {}: {}. Nothing was changed.\n\
+         A new, empty folder would make it another server. Is a disk not mounted? If not, put the \
+         folder back from your backup and run again.",
+        dir.display(),
+        missing.join(", ")
+    )))
 }
 
 /// The file's text, or `None` if there is no such file.

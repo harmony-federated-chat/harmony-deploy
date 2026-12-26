@@ -130,7 +130,7 @@ fn writes_a_stack_with_bind_mounts() {
     for name in ["postgres", "harmony", "pocket-id", "caddy", "coturn"] {
         assert!(e.dir().join("data").join(name).is_dir(), "data/{name}");
         assert!(
-            compose.contains(&format!("${{STACK_DIR:-.}}/data/{name}:")),
+            compose.contains(&format!("source: ${{STACK_DIR:-.}}/data/{name}\n")),
             "{name}"
         );
     }
@@ -208,8 +208,93 @@ fn named_volumes() {
     let compose = e.read("compose.yaml");
     assert!(compose.contains("\nvolumes:"));
     assert!(compose.contains("postgres-data:/var/lib/postgresql/data"));
-    assert!(!compose.contains("/data/postgres:"));
+    assert!(!compose.contains("/data/postgres"));
     assert!(!e.dir().join("data").exists());
+}
+
+/// The lines of one service.
+fn service(compose: &str, name: &str) -> String {
+    compose
+        .lines()
+        .skip_while(|l| *l != format!("  {name}:"))
+        .enumerate()
+        .take_while(|(n, l)| *n == 0 || l.is_empty() || l.starts_with("   "))
+        .map(|(_, l)| format!("{l}\n"))
+        .collect()
+}
+
+/// The networks of one service.
+fn networks(compose: &str, name: &str) -> Vec<String> {
+    service(compose, name)
+        .lines()
+        .skip_while(|l| *l != "    networks:")
+        .skip(1)
+        .take_while(|l| l.starts_with("      "))
+        .filter(|l| !l.starts_with("       "))
+        .map(|l| l.trim().trim_end_matches(':').to_owned())
+        .collect()
+}
+
+/// Strangers talk to Caddy and coturn. Those reach only what they need.
+#[test]
+fn containers_reach_only_what_they_need() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    let compose = e.read("compose.yaml");
+    assert_eq!(networks(&compose, "caddy"), ["web"]);
+    assert_eq!(networks(&compose, "pocket-id"), ["web"]);
+    assert_eq!(networks(&compose, "harmony"), ["web", "db", "voice"]);
+    assert_eq!(networks(&compose, "postgres"), ["db"]);
+    assert_eq!(networks(&compose, "coturn"), ["turn", "voice"]);
+    for inner in ["db", "voice"] {
+        assert!(compose.contains(&format!("\n  {inner}:\n    internal: true\n")));
+    }
+    for name in ["caddy", "pocket-id", "harmony", "postgres", "coturn"] {
+        let service = service(&compose, name);
+        assert!(service.contains("    cap_drop: [ALL]\n"), "{service}");
+        assert!(
+            service.contains("    security_opt: [\"no-new-privileges:true\"]\n"),
+            "{service}"
+        );
+    }
+    // Voice comes and goes without a change to the other networks.
+    assert!(e.init(&["--voice", "off"]).ok);
+    let without = e.read("compose.yaml");
+    assert_eq!(networks(&without, "harmony"), ["web", "db"]);
+    assert!(!without.contains("voice:") && !without.contains("10.213.77"));
+}
+
+/// Otherwise compose makes a missing folder, and the server starts empty with a new key.
+#[test]
+fn a_missing_data_folder_stops_the_stack() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    let compose = e.read("compose.yaml");
+    let binds = compose.matches("- type: bind\n").count();
+    assert_eq!(binds, 8);
+    assert_eq!(compose.matches("create_host_path: false").count(), binds);
+    assert!(!compose.contains("- ${STACK_DIR"));
+    // Neither does harmony-deploy make it again.
+    fs::rename(e.dir().join("data"), e.tmp.path().join("elsewhere")).unwrap();
+    let before = snapshot(&e.dir());
+    let out = e.init(&["--sfu-port", "7999"]);
+    assert!(
+        !out.ok && out.text.contains("data/postgres") && out.text.contains("backup"),
+        "{}",
+        out.text
+    );
+    assert_eq!(before, snapshot(&e.dir()));
+    fs::rename(e.tmp.path().join("elsewhere"), e.dir().join("data")).unwrap();
+    assert!(e.init(&["--sfu-port", "7999"]).ok);
+}
+
+#[test]
+fn a_slow_first_start_has_time() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    for name in ["postgres", "pocket-id"] {
+        assert!(service(&e.read("compose.yaml"), name).contains("start_period: 120s\n"));
+    }
 }
 
 #[test]

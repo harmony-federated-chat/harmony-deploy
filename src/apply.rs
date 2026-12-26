@@ -32,16 +32,25 @@ pub fn apply(plan: &Plan) -> Result<()> {
     let folder = fs::metadata(&plan.dir).map_err(|e| io_error("open", &plan.dir, &e))?;
     let owner = is_root().then(|| (folder.uid(), folder.gid()));
 
-    for file in plan.files.iter().filter(|f| plan.is_written(f)) {
-        if let Some(parent) = Path::new(file.path).parent() {
-            make_dirs(&plan.dir, parent, 0o755, owner)?;
-        }
-        let mode = if file.secret { 0o600 } else { 0o644 };
-        write(&plan.dir.join(file.target()), &file.text, mode, owner)?;
+    // `.env` comes first: with it the folder is ours. Then the data folders, so that they are
+    // there once there is a compose.yaml.
+    let (secret, plain): (Vec<_>, Vec<_>) = plan
+        .files
+        .iter()
+        .filter(|f| plan.is_written(f))
+        .partition(|f| f.secret);
+    for file in secret {
+        write(&plan.dir.join(file.target()), &file.text, 0o600, owner)?;
     }
     for dir in &plan.new_dirs {
         // The containers give their own folder to their own user when they start.
         make_dirs(&plan.dir, Path::new(dir), 0o700, owner)?;
+    }
+    for file in plain {
+        if let Some(parent) = Path::new(file.path).parent() {
+            make_dirs(&plan.dir, parent, 0o755, owner)?;
+        }
+        write(&plan.dir.join(file.target()), &file.text, 0o644, owner)?;
     }
     Ok(())
 }
