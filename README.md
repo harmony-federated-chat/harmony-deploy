@@ -157,13 +157,17 @@ on the same disk does not help when the disk breaks.
 
 - `--to /mnt/backup` puts it in another folder, which has to exist.
 - `--keep 14` removes this server's older backups in that folder afterwards, except the newest 14. It removes nothing else.
-- Not in it: the certificates (Caddy gets new ones), a proxy of your own, and folders you mounted yourself.
+- Not in it: the certificates (Caddy gets new ones), a proxy of your own, and folders you mounted yourself. The output
+  names files in the folder that it leaves out.
+- It fails when the server's key, the database or Pocket ID's data are not where they should be.
+- Somebody who signs up in the seconds between the copy of the database and that of Pocket ID may be only in the second.
+  Harmony makes the account again at the next sign-in.
 - It needs docker or podman, as the user the server runs as.
 
 Every night, with cron (`crontab -e`):
 
 ```
-17 3 * * * /usr/local/bin/harmony-deploy backup --dir /opt/harmony --keep 14 >/tmp/harmony-backup.log 2>&1 || cat /tmp/harmony-backup.log
+17 3 * * * /usr/local/bin/harmony-deploy backup --dir /opt/harmony --keep 14 >/opt/harmony/backup.log 2>&1 || cat /opt/harmony/backup.log
 ```
 
 Or with systemd, `/etc/systemd/system/harmony-backup.service` and `harmony-backup.timer`
@@ -202,6 +206,11 @@ What was there is moved aside, not deleted: `data/*.before-<date>`, or volumes w
 `before-restore-<date>/`. In there, `HOW-TO-GO-BACK.txt` has the commands. The output says how to remove it all.
 Restoring needs room for the data next to the old one, with named volumes three times.
 
+With a proxy on another machine, the firewall rules have to be there before the server starts: `restore` shows them and
+asks (`--firewall-ready` says yes).
+
+**Only restore a file you trust.** A backup says which programs run, and with which rights.
+
 Try it once before you need it, on another machine or in a virtual one.
 
 ## Upgrade
@@ -219,6 +228,24 @@ It fetches the new image, shows from what to what, and asks (`--yes` does not). 
   nothing is lost.
 - **Something goes wrong after it has opened:** people may have written, so the tool stops and says what you can run.
   Going back is `harmony-deploy restore` with the backup, and loses what was written since.
+
+Before it closes the server, it looks whether there is room for the backup and for the way back, and fetches all images.
+
+## When it was cut off
+
+A restore or an upgrade goes on when your connection drops, or puts everything back. After a power cut or a kill it can
+be halfway. Then the next `init`, `backup`, `restore` or `upgrade` says so first, and asks what you want:
+
+```sh
+harmony-deploy recover            # what happened, and what you can do
+harmony-deploy recover --finish   # bring it to its end
+harmony-deploy recover --back     # what was there before comes back
+```
+
+Both can be cut off too, and run again. Until then, `docker compose up` refuses to start a server whose data is not
+complete. The note about it is `.harmony-deploy-unfinished` in the stack's folder.
+
+## Versions
 
 A newer harmony-deploy also brings newer versions of Pocket ID, PostgreSQL, Caddy and coturn; `upgrade` takes them along.
 A large database may need more time than 15 minutes: `--timeout 60`.
