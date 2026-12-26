@@ -18,8 +18,8 @@ ctrlc = { version = "3", features = ["termination"] }
 getrandom = "0.3"
 # The wizard. crossterm comes with it.
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
-# Free disk space, and stopping the programs we started.
-rustix = { version = "1", features = ["fs", "process"] }
+# Free disk space, stopping the programs we started, and whether the terminal is still there.
+rustix = { version = "1", features = ["event", "fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 similar = "2"

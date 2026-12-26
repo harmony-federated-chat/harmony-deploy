@@ -10,7 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::input::{reflow, wrap};
-use super::{App, Screen};
+use super::{App, Below, Outcome, Screen, link_title};
 use crate::report;
 use crate::wizard::DIR;
 use crate::work::STEPS;
@@ -172,13 +172,15 @@ impl App {
     fn body(&self, w: usize) -> Body {
         let mut b = Body::default();
         if self.leaving {
-            let text = if self.written.is_some() {
-                "The files are written. The link and the steps are shown once more in the terminal."
-            } else {
-                "Nothing has been written. Your answers are remembered, so you can go on later: \
-                 just run harmony-deploy again."
+            let text = match self.outcome {
+                Outcome::Nothing => {
+                    "Nothing has been written. Your answers are remembered, so you can go on \
+                     later: just run harmony-deploy again."
+                        .into()
+                }
+                _ => format!("{}\nThis is shown once more in the terminal.", self.state()),
             };
-            b.add(w, Look::Plain, text);
+            b.add(w, Look::Plain, &text);
             return b;
         }
         match self.screen {
@@ -224,12 +226,15 @@ impl App {
                     && let Some(f) = &ready.plan.firewall
                 {
                     b.gap();
-                    b.add(
-                        w,
-                        Look::Bold,
-                        &format!("To copy the commands: {}", self.steps_file()),
-                    );
-                    b.gap();
+                    // With podman there are none.
+                    if !ready.podman {
+                        b.add(
+                            w,
+                            Look::Bold,
+                            &format!("To copy the commands: {}", self.steps_file()),
+                        );
+                        b.gap();
+                    }
                     b.add(w, Look::Plain, &reflow(&report::firewall(f, ready.podman)));
                 }
             }
@@ -242,7 +247,11 @@ impl App {
                 );
                 b.gap();
                 if let Some(ready) = &self.ready {
-                    b.add(w, Look::Plain, &reflow(&ready.steps()));
+                    b.add(
+                        w,
+                        Look::Plain,
+                        &reflow(&ready.steps(self.started.is_some())),
+                    );
                 }
             }
             Screen::ResetWarning => b.add(w, Look::Plain, &self.losses()),
@@ -266,7 +275,7 @@ impl App {
                     b.add(w, Look::Bad, e);
                 }
             }
-            Screen::ResetDone => b.add(w, Look::Plain, &self.message),
+            Screen::ResetDone | Screen::Word => b.add(w, Look::Plain, &self.message),
         }
         b
     }
@@ -301,12 +310,19 @@ impl App {
         if let Some(e) = &self.error {
             b.gap();
             b.add(w, Look::Bad, e);
+        } else if !self.touched && self.wizard.waits_for_look(field) {
+            b.gap();
+            b.add(w, Look::Bold, "Still looking at this machine ...");
         } else if !self.touched {
             let mark = self.wizard.from(field).mark();
             if !mark.is_empty() {
                 b.gap();
                 b.add(w, Look::Dim, &format!("Filled in: {mark}."));
             }
+        }
+        if let Some(hint) = self.wizard.hint(field) {
+            b.gap();
+            b.add(w, Look::Plain, &hint);
         }
         if let Some(what) = self.wizard.consequence(field) {
             b.gap();
@@ -373,6 +389,9 @@ impl App {
             ) {
                 b.add(w, Look::Dim, &format!("    {}", line.from.mark()));
             }
+            if let Some(now) = &line.now {
+                b.add(w, Look::Bold, &format!("    not applied yet, now: {now}"));
+            }
         }
         b.gap();
         let more = if self.more {
@@ -385,7 +404,12 @@ impl App {
         } else {
             "This is right, go on"
         };
-        for (i, label) in [more, on].into_iter().enumerate() {
+        for (i, below) in self.below().into_iter().enumerate() {
+            let label = match below {
+                Below::More => more,
+                Below::Forget => "Forget the changes that are not applied",
+                Below::On => on,
+            };
             let chosen = self.at == lines.len() + i;
             if chosen {
                 b.focus = Some(b.rows.len());
@@ -454,26 +478,40 @@ impl App {
 
     fn show_done(&self, b: &mut Body, w: usize) {
         let Some(ready) = &self.ready else { return };
-        if self.started {
-            if let Some(link) = &self.link {
-                b.add(
-                    w,
-                    Look::Bold,
-                    "Open this link to become the administrator (it works once):",
-                );
+        if let Some(started) = &self.started {
+            if let Some(link) = &started.link {
+                b.add(w, Look::Bold, link_title(started.is_old));
                 b.add(w, Look::Good, link);
                 b.add(
                     w,
                     Look::Dim,
                     "It opens once the website answers. You see it again when you finish.",
                 );
-                b.gap();
+            } else {
+                b.add(
+                    w,
+                    Look::Bold,
+                    "The server gave no link for the administrator.",
+                );
+                b.add(
+                    w,
+                    Look::Plain,
+                    "That is right when somebody has used it already. If nobody has, the server \
+                     is still empty: a full reset (select the domain on the summary) makes a new \
+                     one with a new link.",
+                );
             }
+            b.gap();
         } else {
             b.add(
                 w,
                 Look::Bold,
-                "The server has not been started. The file below says how.",
+                if ready.runs {
+                    "The server still runs with the old files. The file below says how to start \
+                     it with the new ones."
+                } else {
+                    "The server has not been started. The file below says how."
+                },
             );
             b.gap();
         }

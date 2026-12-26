@@ -3,19 +3,21 @@
 
 //! Starts a stack whose files have just been written, for a screen that may not be printed on.
 
-use std::io;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{fs, io};
 
 use super::engine::{Container, Engine};
 use super::restore::{down, fetch, start, wait_until_ready};
 use super::{Context, Service, Stack};
 use crate::plan::Plan;
-use crate::{Error, Result};
+use crate::{Error, Result, render};
 
 pub struct Started {
-    /// The link that makes whoever opens it the administrator. `None` when it was used before.
+    /// The link that makes whoever opens it the administrator. `None`: there is none in the log.
     pub link: Option<String>,
+    /// It is from an earlier start, so somebody may have used it.
+    pub is_old: bool,
 }
 
 /// The engine that will be used: its name, and whether it is podman.
@@ -57,8 +59,48 @@ pub fn check(cx: &Context, plan: &Plan) -> Result<()> {
     )))
 }
 
-/// Starts it and waits until it answers. `changed`: files were written just now.
-pub fn up(cx: &Context, plan: &Plan, changed: bool) -> Result<Started> {
+/// Whether a part of the stack runs.
+pub fn runs(cx: &Context, project: &str) -> bool {
+    Engine::with_project(cx, project)
+        .and_then(|e| e.containers(project))
+        .is_ok_and(|all| all.iter().any(|c| c.running))
+}
+
+/// When a file the stack is made from was last changed, in seconds since 1970.
+pub fn newest_change(dir: &Path) -> u64 {
+    let mut newest = SystemTime::UNIX_EPOCH;
+    let mut left: Vec<PathBuf> = [
+        render::ENV,
+        render::COMPOSE,
+        "compose.override.yaml",
+        "config",
+    ]
+    .map(|f| dir.join(f))
+    .into();
+    while let Some(path) = left.pop() {
+        if let Ok(entries) = fs::read_dir(&path) {
+            left.extend(entries.flatten().map(|e| e.path()));
+        } else if let Ok(changed) = fs::metadata(&path).and_then(|m| m.modified()) {
+            newest = newest.max(changed);
+        }
+    }
+    newest.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Whether a container was made before the files were last changed, now or in an earlier run.
+fn is_older_than_files(engine: &Engine, containers: &[Container], dir: &Path) -> Result<bool> {
+    if containers.is_empty() {
+        return Ok(false);
+    }
+    let mut args = vec!["inspect", "-f", "{{.Created.Unix}}"];
+    args.extend(containers.iter().map(|c| c.id.as_str()));
+    let created = engine.ask(&args)?;
+    let oldest = created.lines().filter_map(|l| l.trim().parse().ok()).min();
+    Ok(oldest.unwrap_or(0) <= newest_change(dir))
+}
+
+/// Starts it and waits until it answers.
+pub fn up(cx: &Context, plan: &Plan) -> Result<Started> {
     check(cx, plan)?;
     let dir = &plan.dir;
     let stack = Stack::open(dir)?;
@@ -67,6 +109,8 @@ pub fn up(cx: &Context, plan: &Plan, changed: bool) -> Result<Started> {
     engine.compose(dir, &["config", "-q"]).output()?;
     for image in images(&stack, &engine)? {
         if !engine.has_image(&image) {
+            // A question that was stopped looks like an image that is not there.
+            cx.check_cancel()?;
             cx.step(&format!("Fetching {image}"));
             fetch(&engine, &image)?;
         }
@@ -76,24 +120,45 @@ pub fn up(cx: &Context, plan: &Plan, changed: bool) -> Result<Started> {
     // a network that containers with other names are still on.
     let gone =
         |c: &Container| stack.is(&c.service, Service::Harmony) && c.service != plan.harmony_service;
-    let replace = changed && engine.is_podman() && !containers.is_empty();
-    if replace || containers.iter().any(gone) {
+    let replace = engine.is_podman() && is_older_than_files(&engine, &containers, dir)?;
+    let old = |all: &[Container]| Some(stack.container(all, Service::Harmony)?.id.clone());
+    let old_id = old(&containers);
+    // The log goes with its container, and the link is written only once.
+    let old_link = old_id
+        .as_ref()
+        .and_then(|_| setup_link(&log(&engine, &stack).ok()?));
+    cx.check_cancel()?;
+    // A server that runs is not left halfway between the old and the new.
+    let to_the_end = engine.to_the_end();
+    let starter = if containers.is_empty() {
+        &engine
+    } else {
+        &to_the_end
+    };
+    let stopped = replace || containers.iter().any(gone);
+    if stopped {
         cx.step("Stopping the old version");
-        down(&engine, dir, &containers)?;
+        down(starter, dir, &containers)?;
     }
     cx.step("Starting the server");
-    start(&engine, dir)?;
+    start(starter, dir)?;
+    super::mark_started(dir)?;
     cx.step("Waiting until it answers");
     wait_until_ready(cx, &engine, dir)?;
     // It sets up the sign-in service first, which takes a moment. A server that has an
     // administrator never writes the link again.
     let patience = Duration::from_secs(if containers.is_empty() { 60 } else { 5 });
     cx.step("Getting the link for the administrator");
+    let is_same =
+        !stopped && old_id.is_some() && old_id == old(&engine.containers(&stack.project)?);
     let begin = Instant::now();
     loop {
         let link = setup_link(&log(&engine, &stack)?);
         if link.is_some() || begin.elapsed() > patience {
-            return Ok(Started { link });
+            return Ok(Started {
+                is_old: is_same || link.is_none(),
+                link: link.or(old_link),
+            });
         }
         cx.check_cancel()?;
         std::thread::sleep(Duration::from_secs(1));

@@ -396,7 +396,8 @@ fn main() -> ExitCode {
     match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{e}");
+            // The terminal may be gone.
+            let _ = writeln!(std::io::stderr(), "{e}");
             ExitCode::FAILURE
         }
     }
@@ -461,7 +462,19 @@ fn run(mut init: Init) -> Result<()> {
         change_domain: init.change_domain,
         no_volumes: !in_container && maintain::no_volumes(&dir, init.engine.as_deref()),
     };
-    let mut plan = plan(&dir, &answers, allow)?;
+    let person = !init.yes
+        && !init.non_interactive
+        && !init.dry_run
+        && !in_container
+        && std::io::stdin().is_terminal();
+    let hint = |e: Error| match person && !answers.problems().is_empty() {
+        true => Error(format!(
+            "{e}\nTo be asked for the answers, run harmony-deploy without a command: that starts a \
+             wizard. It takes the same flags."
+        )),
+        false => e,
+    };
+    let mut plan = plan(&dir, &answers, allow).map_err(hint)?;
     // In a container these are other files and addresses.
     if !in_container {
         plan.warnings.extend(local::warnings(&answers));

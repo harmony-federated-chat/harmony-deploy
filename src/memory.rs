@@ -6,11 +6,14 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::answers::Answers;
+use crate::answers::{self, Answers};
 use crate::settings::{self, SETTINGS};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -19,6 +22,10 @@ pub struct Memory {
     #[serde(skip)]
     path: Option<PathBuf>,
     pub last: Option<PathBuf>,
+    /// What nobody could read, because the terminal was gone.
+    unread: Option<String>,
+    /// When a folder's draft was kept, in nanoseconds since 1970.
+    when: BTreeMap<String, i64>,
     /// By folder, then by the name of the setting.
     folders: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -50,9 +57,15 @@ impl Memory {
         self.path.as_deref().map(Self::at).unwrap_or_default()
     }
 
-    /// The answers that were given for a folder and not written yet.
+    /// The answers that were given for a folder and not written yet. When its files are newer,
+    /// somebody has decided something else since.
     pub fn draft(&self, dir: &Path) -> BTreeMap<&'static str, String> {
-        let there = self.folders.get(&*dir.to_string_lossy());
+        let name = dir.to_string_lossy();
+        let written = fs::metadata(dir.join(answers::FILE)).and_then(|m| m.modified());
+        if written.is_ok_and(|w| nanoseconds(w) > self.when.get(&*name).copied().unwrap_or(0)) {
+            return BTreeMap::new();
+        }
+        let there = self.folders.get(&*name);
         SETTINGS
             .iter()
             .filter_map(|s| Some((s.field, there?.get(s.field)?.clone())))
@@ -65,21 +78,39 @@ impl Memory {
         self.last = Some(dir.to_owned());
         if draft.is_empty() {
             self.folders.remove(&name);
+            self.when.remove(&name);
         } else {
+            self.when
+                .insert(name.clone(), nanoseconds(SystemTime::now()));
             let draft = draft.iter().map(|(k, v)| ((*k).to_owned(), v.clone()));
             self.folders.insert(name, draft.collect());
         }
         self.save();
     }
 
-    /// Keeps all of these answers that are not the default.
+    /// Keeps a text for the next time somebody looks.
+    pub fn leave_word(&mut self, text: &str) {
+        self.unread = Some(text.to_owned());
+        self.save();
+    }
+
+    pub fn take_word(&mut self) -> Option<String> {
+        let text = self.unread.take()?;
+        self.save();
+        Some(text)
+    }
+
+    /// Keeps all of these answers that are not the default. The kind of proxy is always kept:
+    /// what is found on the machine must not take its place.
     pub fn remember(&mut self, dir: &Path, answers: &Answers) {
         let default = Answers::default();
         let draft = SETTINGS
             .iter()
             .filter(|s| settings::applies(answers, s.field))
-            .map(|s| (s.field, settings::get(answers, s.field)))
-            .filter(|(field, v)| *v != settings::get(&default, field) && !v.is_empty())
+            .filter_map(|s| Some((s.field, settings::chosen(answers, s.field)?)))
+            .filter(|(field, v)| {
+                *field == "proxy.kind" || (*v != settings::get(&default, field) && !v.is_empty())
+            })
             .collect();
         self.keep(dir, &draft);
     }
@@ -93,10 +124,21 @@ impl Memory {
             let _ = fs::create_dir_all(parent);
         }
         let new = path.with_extension("new");
-        if fs::write(&new, text).is_ok() {
+        let _ = fs::remove_file(&new);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&new);
+        if file.is_ok_and(|mut f| f.write_all(text.as_bytes()).is_ok()) {
             let _ = fs::rename(&new, path);
         }
     }
+}
+
+fn nanoseconds(t: SystemTime) -> i64 {
+    let since = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    i64::try_from(since.as_nanos()).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
@@ -120,7 +162,14 @@ mod tests {
         let draft = m.draft(Path::new("/srv/a b"));
         assert_eq!(draft["domain"], "chat.example.org");
         assert_eq!(draft["voice.sfu_port"], "7000");
-        assert!(!draft.contains_key("proxy.kind"));
+        assert_eq!(draft["proxy.kind"], "caddy");
+        // It is not remembered as somebody's choice.
+        assert!(!draft.contains_key("auth_host") && !draft.contains_key("storage"));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&at).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert!(m.draft(Path::new("/srv/b")).is_empty());
         Memory::at(&at).keep(Path::new("/srv/a b"), &BTreeMap::new());
         assert!(Memory::at(&at).draft(Path::new("/srv/a b")).is_empty());

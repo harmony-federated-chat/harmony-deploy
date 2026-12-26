@@ -7,11 +7,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use harmony_deploy::detect::{Pretend, Record, dns_provider, look, software_at};
 use harmony_deploy::memory::Memory;
-use harmony_deploy::plan::{Allow, plan};
+use harmony_deploy::ops::start::Started;
+use harmony_deploy::plan::{Allow, plan, saved_answers};
 use harmony_deploy::tui::App;
 use harmony_deploy::wizard::{From, Given, Wizard};
 use harmony_deploy::work::{self, News, Ready, Task, Worker};
@@ -25,6 +27,11 @@ struct Fake {
     machine: Pretend,
     news: Vec<News>,
     done: Arc<Mutex<Vec<&'static str>>>,
+    /// While it is set, it still looks at the machine.
+    looks: Arc<AtomicBool>,
+    state: PathBuf,
+    runs: bool,
+    taken: Vec<(&'static str, String)>,
 }
 
 impl Worker for Fake {
@@ -32,7 +39,7 @@ impl Worker for Fake {
         let mut done = self.done.lock().unwrap();
         let m = &self.machine;
         match task {
-            Task::Look => self.news.push(News::Look(look(m, None))),
+            Task::Look { address } => self.news.push(News::Look(look(m, None, address))),
             Task::Probe(host) => self.news.extend(software_at(m, &host).map(News::Program)),
             Task::Dns(name) => self.news.push(News::Dns(dns_provider(m, &name))),
             Task::Volumes(_) => {}
@@ -46,6 +53,8 @@ impl Worker for Fake {
                         engine: "docker".into(),
                         podman: false,
                         cannot_start: None,
+                        runs: self.runs,
+                        taken: self.taken.clone(),
                     })
                 })));
             }
@@ -56,17 +65,40 @@ impl Worker for Fake {
             Task::Start(_) => {
                 done.push("start");
                 let link = "https://auth.chat.example.org/lc/AbCdEf0123456789";
-                self.news.push(News::Started(Ok(Some(link.into()))));
+                self.news.push(News::Started(Ok(Started {
+                    link: Some(link.into()),
+                    is_old: false,
+                })));
             }
             Task::Check(ready) => {
                 let all = work::check(m, &ready.answers, &ready.plan.dns);
                 self.news.push(News::Checked(all));
             }
-            Task::Reset { .. } => done.push("reset"),
+            // What a reset does, without an engine.
+            Task::Reset { dir, .. } => {
+                done.push("reset");
+                let answers = saved_answers(&dir).unwrap().unwrap();
+                let aside = dir.join("before-reset-1");
+                fs::create_dir(&aside).unwrap();
+                for entry in fs::read_dir(&dir).unwrap().flatten() {
+                    if entry.path() != aside {
+                        fs::rename(entry.path(), aside.join(entry.file_name())).unwrap();
+                    }
+                }
+                Memory::at(&self.state).remember(&dir, &answers);
+                let text = format!("The old server is in {}", aside.display());
+                self.news.push(News::Reset(Ok(text)));
+            }
         }
     }
     fn news(&mut self) -> Vec<News> {
-        std::mem::take(&mut self.news)
+        let looks = self.looks.load(Ordering::Relaxed);
+        let is_late = |n: &News| looks && matches!(n, News::Look(_));
+        let (late, now) = std::mem::take(&mut self.news)
+            .into_iter()
+            .partition(is_late);
+        self.news = late;
+        now
     }
     fn cancel(&mut self) {}
 }
@@ -76,6 +108,7 @@ struct Session {
     app: App,
     screen: Terminal<TestBackend>,
     done: Arc<Mutex<Vec<&'static str>>>,
+    looks: Arc<AtomicBool>,
     /// How often somebody had to answer something, also by accepting it.
     enters: usize,
 }
@@ -86,6 +119,15 @@ impl Session {
     }
 
     fn in_folder(tmp: TempDir, machine: Pretend, given: &[(&'static str, &str)]) -> Self {
+        Self::looking(tmp, machine, given, false)
+    }
+
+    fn looking(
+        tmp: TempDir,
+        machine: Pretend,
+        given: &[(&'static str, &str)],
+        still_looks: bool,
+    ) -> Self {
         let given = given.iter().map(|(field, value)| Given {
             field,
             value: (*value).to_owned(),
@@ -100,16 +142,22 @@ impl Session {
             memory,
         );
         let done = Arc::new(Mutex::new(Vec::new()));
+        let looks = Arc::new(AtomicBool::new(still_looks));
         let worker = Fake {
             machine,
             news: Vec::new(),
             done: done.clone(),
+            looks: looks.clone(),
+            state: tmp.path().join("state/wizard.toml"),
+            runs: false,
+            taken: Vec::new(),
         };
         let mut s = Self {
             tmp,
             app: App::new(wizard.unwrap(), Box::new(worker), false),
             screen: Terminal::new(TestBackend::new(80, 24)).unwrap(),
             done,
+            looks,
             enters: 0,
         };
         s.show();
@@ -213,9 +261,14 @@ impl Session {
     /// The files are those of `init` with this answers file.
     #[track_caller]
     fn same_as(&self, answers: &str) {
+        self.same_as_for("chat.example.org", answers);
+    }
+
+    #[track_caller]
+    fn same_as_for(&self, domain: &str, answers: &str) {
         let tmp = TempDir::new().unwrap();
         let file = tmp.path().join("answers.toml");
-        let head = "domain = \"chat.example.org\"\nadmin_email = \"admin@example.org\"\n";
+        let head = format!("domain = \"{domain}\"\nadmin_email = \"admin@example.org\"\n");
         fs::write(&file, format!("{head}{answers}")).unwrap();
         let dir = tmp.path().join("harmony");
         let out = Command::new(env!("CARGO_BIN_EXE_harmony-deploy"))
@@ -231,6 +284,7 @@ impl Session {
             String::from_utf8_lossy(&out.stderr)
         );
         let (mut ours, theirs) = (texts(&self.dir()), texts(&dir));
+        ours.retain(|name, _| !name.starts_with("before-"));
         assert!(ours.remove("next-steps.txt").is_some());
         assert_eq!(
             ours.keys().collect::<Vec<_>>(),
@@ -586,4 +640,253 @@ fn the_plan_screen() {
     let before = s.show();
     s.key(KeyCode::PageDown);
     assert_ne!(before, s.show());
+}
+
+/// From the first question to files that were written and started.
+fn set_up(machine: Pretend) -> Session {
+    let mut s = Session::new(machine, &[]);
+    s.begin();
+    s.enter();
+    s.finish();
+    s
+}
+
+#[test]
+fn another_domain_after_a_reset_has_its_own_names() {
+    let s = set_up(empty_vps());
+    fs::write(s.dir().join("data/postgres/PG_VERSION"), "17").unwrap();
+    let mut s = Session::in_folder(s.tmp, empty_vps(), &[]);
+    s.choose("Domain");
+    s.key(KeyCode::Enter);
+    s.choose("Full reset");
+    s.key(KeyCode::Enter);
+    s.choose("Reset without a backup");
+    s.key(KeyCode::Enter);
+    s.paste("chat.example.org");
+    s.key(KeyCode::Enter);
+    s.sees(&["The old server is put aside"]);
+    s.key(KeyCode::Enter);
+    s.choose("Domain");
+    s.key(KeyCode::Enter);
+    s.paste("new.example.org");
+    s.key(KeyCode::Enter);
+    s.choose("This is right, go on");
+    s.key(KeyCode::Enter);
+    s.key(KeyCode::Enter);
+    s.same_as_for("new.example.org", VOICE);
+}
+
+#[test]
+fn a_typo_in_the_domain_leaves_no_names_behind() {
+    let mut s = Session::new(empty_vps(), &[]);
+    s.enter();
+    s.paste("chta.example.org");
+    s.enter();
+    s.paste("admin@example.org");
+    s.enter();
+    s.enter();
+    s.finish();
+    let mut s = Session::in_folder(s.tmp, empty_vps(), &[]);
+    s.choose("Domain");
+    s.key(KeyCode::Enter);
+    s.paste("chat.example.org");
+    s.key(KeyCode::Enter);
+    s.choose("This is right, go on");
+    s.key(KeyCode::Enter);
+    s.key(KeyCode::Enter);
+    s.same_as(VOICE);
+}
+
+#[test]
+fn names_of_another_domain_are_on_the_summary() {
+    let flags = [
+        ("domain", "chat.example.org"),
+        ("auth_host", "auth.old.example"),
+    ];
+    let mut s = Session::new(empty_vps(), &flags);
+    s.enter();
+    s.enter();
+    s.paste("admin@example.org");
+    s.enter();
+    s.enter();
+    s.sees(&["Is this right?", "auth.old.example"]);
+}
+
+#[test]
+fn an_answer_waits_for_the_look_and_then_stays() {
+    let npm = "npm|jc21/nginx-proxy-manager|0.0.0.0:80->80/tcp|edge";
+    let mut s = Session::looking(TempDir::new().unwrap(), at_home(npm), &[], true);
+    s.begin();
+    s.sees(&["Still looking at this machine"]);
+    s.enter();
+    s.sees(&["What answers on ports 80 and 443 today?"]);
+    // Whoever chooses does not have to wait, and what is found later changes nothing.
+    s.choose("Another machine");
+    let tmp = {
+        s.looks.store(false, Ordering::Relaxed);
+        s.sees(&[
+            "Nginx Proxy Manager, in the container npm",
+            "> Another machine",
+        ]);
+        s.tmp
+    };
+    let mut s = Session::looking(tmp, at_home(npm), &[], true);
+    s.enter();
+    s.enter();
+    s.enter();
+    s.choose("Nothing yet");
+    s.choose("Another machine");
+    s.choose("Nothing yet");
+    s.enter();
+    s.looks.store(false, Ordering::Relaxed);
+    s.sees(&["At which address", "> 203.0.113.10"]);
+    s.enter();
+    s.sees(&["Is this right?", "Harmony's own web server"]);
+}
+
+#[test]
+fn another_kind_of_proxy_forgets_the_answers_for_the_old_one() {
+    let npm = "npm|jc21/nginx-proxy-manager|0.0.0.0:80->80/tcp|edge";
+    let other = || Pretend {
+        taken: vec![],
+        ..at_home("")
+    };
+    let mut s = Session::new(at_home(npm), &[]);
+    s.begin();
+    s.enter();
+    s.sees(&["Is this right?", "Nginx Proxy Manager"]);
+    let mut s = Session::in_folder(s.tmp, other(), &[]);
+    for _ in 0..3 {
+        s.enter();
+    }
+    s.choose("A program installed on this machine");
+    s.enter();
+    s.sees(&["Which program is it?"]);
+    // The same for flags.
+    let flags = [
+        ("proxy.kind", "container"),
+        ("proxy.software", "nginx-proxy-manager"),
+    ];
+    let mut s = Session::new(other(), &flags);
+    s.begin();
+    s.choose("A program installed on this machine");
+    s.enter();
+    s.sees(&["Which program is it?"]);
+}
+
+#[test]
+fn accepted_answers_are_remembered() {
+    let flags = [
+        ("domain", "chat.example.org"),
+        ("admin_email", "admin@example.org"),
+    ];
+    let npm = "npm|jc21/nginx-proxy-manager|0.0.0.0:80->80/tcp|edge";
+    let mut s = Session::new(at_home(npm), &flags);
+    for _ in 0..4 {
+        s.enter();
+    }
+    s.sees(&["Is this right?"]);
+    s.key(KeyCode::Enter);
+    let mut s = Session::in_folder(s.tmp, at_home(""), &[]);
+    s.enter();
+    s.sees(&["> chat.example.org"]);
+    s.enter();
+    s.sees(&["> admin@example.org"]);
+    s.enter();
+    s.enter();
+    s.sees(&[
+        "Is this right?",
+        "Nginx Proxy Manager",
+        "edge",
+        "203.0.113.10",
+    ]);
+}
+
+#[test]
+fn changes_that_are_not_applied_are_marked_and_can_be_forgotten() {
+    let s = set_up(empty_vps());
+    let mut s = Session::in_folder(s.tmp, empty_vps(), &[]);
+    let screen = s.show();
+    assert!(!screen.contains("not applied"), "{screen}");
+    s.choose("More settings");
+    s.key(KeyCode::Enter);
+    s.choose("Voice port");
+    s.key(KeyCode::Enter);
+    s.paste("7001");
+    s.key(KeyCode::Enter);
+    let mut s = Session::in_folder(s.tmp, empty_vps(), &[]);
+    s.sees(&["Voice port", "7001", "not applied yet, now: 7882"]);
+    s.choose("Forget the changes");
+    s.key(KeyCode::Enter);
+    let screen = s.show();
+    assert!(!screen.contains("7001"), "{screen}");
+    let screen = Session::in_folder(s.tmp, empty_vps(), &[]).show();
+    assert!(!screen.contains("7001"), "{screen}");
+}
+
+#[test]
+fn newer_files_win_over_a_draft() {
+    let s = set_up(empty_vps());
+    let mut s = Session::in_folder(s.tmp, empty_vps(), &[]);
+    s.choose("More settings");
+    s.key(KeyCode::Enter);
+    s.choose("Voice port");
+    s.key(KeyCode::Enter);
+    s.paste("7001");
+    s.key(KeyCode::Enter);
+    let file = s.dir().join("harmony-deploy.toml");
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let text = fs::read_to_string(&file).unwrap() + "\n";
+    fs::write(&file, text).unwrap();
+    let mut s = Session::in_folder(s.tmp, empty_vps(), &[]);
+    s.choose("More settings");
+    s.key(KeyCode::Enter);
+    s.choose("Voice port");
+    let screen = s.show();
+    assert!(screen.contains("7882"), "{screen}");
+    assert!(!screen.contains("7001"), "{screen}");
+}
+
+#[test]
+fn a_port_that_is_taken_is_shown_at_its_line() {
+    let mut s = Session::new(empty_vps(), &[]);
+    s.app
+        .wizard
+        .set_taken(&[("voice.sfu_port", "port 7882 is taken".into())]);
+    s.begin();
+    s.enter();
+    s.sees(&["Is this right?", "> Voice port", "port 7882 is taken"]);
+    s.key(KeyCode::Enter);
+    s.sees(&["port 7882 is taken"]);
+    s.paste("7883");
+    s.key(KeyCode::Enter);
+    let screen = s.show();
+    assert!(!screen.contains("is taken"), "{screen}");
+    // It is still a thing to see, and it does not stop anybody.
+    s.sees(&["7883"]);
+    s.choose("This is right, go on");
+}
+
+#[test]
+fn the_first_start_locks_the_domain_at_once() {
+    let mut s = set_up(empty_vps());
+    s.sees(&["Your server is running"]);
+    fs::write(s.dir().join("data/postgres/PG_VERSION"), "17").unwrap();
+    s.app.wizard.read_again();
+    assert!(s.app.wizard.locked("domain").is_some());
+    let words = s.app.last_words();
+    assert!(words.starts_with("The server is running."), "{words}");
+}
+
+#[test]
+fn words_that_nobody_saw_come_first_the_next_time() {
+    let tmp = TempDir::new().unwrap();
+    let state = tmp.path().join("state/wizard.toml");
+    Memory::at(&state).leave_word("The old server is stopped.");
+    let mut s = Session::in_folder(tmp, empty_vps(), &[]);
+    s.sees(&["This happened the last time", "The old server is stopped."]);
+    s.key(KeyCode::Enter);
+    s.sees(&["Where should"]);
+    let mut s = Session::in_folder(s.tmp, empty_vps(), &[]);
+    s.sees(&["Where should"]);
 }

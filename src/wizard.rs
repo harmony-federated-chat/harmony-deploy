@@ -67,6 +67,8 @@ pub struct Line {
     pub from: From,
     pub problem: Option<String>,
     pub locked: bool,
+    /// What the files have, when that is something else.
+    pub now: Option<String>,
 }
 
 pub struct Wizard {
@@ -79,15 +81,22 @@ pub struct Wizard {
     pub dns_provider: Option<String>,
     /// What somebody should know: flags without effect or for a locked setting.
     pub notes: Vec<String>,
+    /// The look around is over, so there is something to suggest.
+    pub looked: bool,
+    /// Ports that another program has: the setting, its value then, and what to say.
+    taken: Vec<(&'static str, String, String)>,
     memory: Memory,
     given: Vec<Given>,
-    typed: BTreeMap<&'static str, String>,
+    /// What somebody typed or accepted, and where it came from.
+    typed: BTreeMap<&'static str, (String, From)>,
     draft: BTreeMap<&'static str, String>,
     saved: Option<Answers>,
     probed: Option<Suggestion>,
     /// Values that could not be read, and why.
     bad: BTreeMap<&'static str, (String, String)>,
     from: BTreeMap<&'static str, From>,
+    /// The settings that are not the default.
+    own: BTreeSet<&'static str>,
     problems: Vec<Problem>,
     asked: BTreeSet<&'static str>,
 }
@@ -115,6 +124,8 @@ impl Wizard {
             look: Look::default(),
             dns_provider: None,
             notes: Vec::new(),
+            looked: false,
+            taken: Vec::new(),
             memory,
             given,
             typed: BTreeMap::new(),
@@ -123,6 +134,7 @@ impl Wizard {
             probed: None,
             bad: BTreeMap::new(),
             from: BTreeMap::new(),
+            own: BTreeSet::new(),
             problems: Vec::new(),
             asked: BTreeSet::new(),
         };
@@ -157,12 +169,18 @@ impl Wizard {
         self.resolve();
     }
 
+    /// Whether the address that others see has to be found out.
+    pub fn needs_address(&self) -> bool {
+        applies(&self.answers, "voice.public_ips") && self.value("voice.public_ips").is_empty()
+    }
+
     pub fn is_set_up(&self) -> bool {
         self.saved.is_some()
     }
 
     pub fn found(&mut self, look: Look) {
         self.look = look;
+        self.looked = true;
         self.resolve();
     }
 
@@ -177,8 +195,15 @@ impl Wizard {
         let mut a = Answers::default();
         self.bad.clear();
         self.from.clear();
+        self.own.clear();
         self.notes.clear();
         let found = self.look.suggestions();
+        // Which kind of proxy the flags and the draft were for, if they say.
+        let given_kind = self.given.iter().find(|g| g.field == "proxy.kind");
+        let given_kind = given_kind.map(|g| g.value.clone());
+        let draft_kind = self.draft.get("proxy.kind").cloned();
+        let saved_kind = || Some(self.saved.as_ref()?.proxy.kind.name().to_owned());
+        let draft_kind = draft_kind.or_else(saved_kind);
         for s in &SETTINGS {
             let field = s.field;
             let given = self.given.iter().find(|g| g.field == field);
@@ -197,7 +222,8 @@ impl Wizard {
             let saved = || {
                 let saved = self.saved.as_ref()?;
                 let fits = of_proxy(saved.proxy.kind.name()) && applies(saved, field);
-                let value = fits.then(|| get(saved, field)).filter(|v| !v.is_empty())?;
+                let value = fits.then(|| settings::chosen(saved, field)).flatten();
+                let value = value.filter(|v| !v.is_empty())?;
                 Some((value, From::LastTime))
             };
             let suggested = || {
@@ -213,14 +239,16 @@ impl Wizard {
                 let hit = all.chain(probed).find(|s| s.field == field)?;
                 Some((hit.value.clone(), From::Found(hit.reason.clone())))
             };
-            let you = |v: &String| (v.clone(), From::You);
+            let given = given.filter(|_| given_kind.as_deref().is_none_or(of_proxy));
+            let draft = self.draft.get(field);
+            let draft = draft.filter(|_| draft_kind.as_deref().is_none_or(of_proxy));
             let last = |v: &String| (v.clone(), From::LastTime);
             let value = self
                 .typed
                 .get(field)
-                .map(you)
+                .cloned()
                 .or_else(|| given.map(|g| (g.value.clone(), g.from.clone())))
-                .or_else(|| self.draft.get(field).map(last))
+                .or_else(|| draft.map(last))
                 .or_else(saved)
                 .or_else(suggested)
                 .or_else(|| {
@@ -252,11 +280,24 @@ impl Wizard {
             if let Err(why) = put(&mut a, field, &value) {
                 self.bad.insert(field, (value, why));
             }
-            let is_default = from == From::LastTime && get(&a, field) == before;
+            let same = get(&a, field) == before;
+            if !same || self.bad.contains_key(field) {
+                self.own.insert(field);
+            }
+            let is_default = from == From::LastTime && same;
             self.from
                 .insert(field, if is_default { From::Default } else { from });
         }
         a.normalize();
+        // Typed, but the same as what follows from the rest: it goes on following.
+        for field in settings::DERIVED {
+            if !self.bad.contains_key(field)
+                && settings::chosen(&a, field).is_none()
+                && let Some((value, _)) = self.typed.get_mut(field)
+            {
+                value.clear();
+            }
+        }
         if a.project.is_empty()
             && let Ok(name) = plan::project(&self.dir)
         {
@@ -286,6 +327,19 @@ impl Wizard {
         Some(without_flags(&found.message))
     }
 
+    /// Ports that another program has. The files can still be written, so it stops nobody.
+    pub fn set_taken(&mut self, taken: &[(&'static str, String)]) {
+        self.taken = taken
+            .iter()
+            .map(|(field, why)| (*field, self.value(field), why.clone()))
+            .collect();
+    }
+
+    fn taken(&self, field: &str) -> Option<String> {
+        let (_, value, why) = self.taken.iter().find(|(f, ..)| *f == field)?;
+        (*value == self.value(field)).then(|| why.clone())
+    }
+
     pub fn has_problems(&self) -> bool {
         !self.problems.is_empty() || self.dir_problem().is_some()
     }
@@ -301,9 +355,10 @@ impl Wizard {
             rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
         );
         writable.is_err().then(|| {
+            let home = std::env::var("HOME").unwrap_or_default();
             format!(
-                "You may not write in {}. Choose a folder in your home, or make this one in \
-                 another window and press Enter again:\n\
+                "You may not write in {}. Choose a folder in your home, such as \
+                 {home}/harmony, or make this one in another window and press Enter again:\n\
                  sudo install -d -o \"$(id -un)\" -g \"$(id -gn)\" {}",
                 there.display(),
                 self.dir.display()
@@ -470,18 +525,24 @@ impl Wizard {
                 Err(settings::refusal(field, was, value))
             };
         }
+        // An accepted answer is an answer: nothing that is found out later takes its place.
         let index = value.strip_prefix("found:").and_then(|i| i.parse().ok());
-        if let Some(p) = index.and_then(|i: usize| self.look.proxies.get(i)) {
-            for (field, value) in p.answers() {
-                self.typed.insert(field, value);
-            }
-        } else if value != self.value(field) || self.bad.contains_key(field) {
-            if field == "proxy.kind" {
-                // They belong to the old kind.
-                self.typed.retain(|f, _| !f.starts_with("proxy."));
-            }
-            self.typed.insert(field, value.to_owned());
+        let new = match index.and_then(|i: usize| self.look.proxies.get(i)) {
+            Some(p) => p.answers(),
+            None => vec![(field, value.to_owned())],
+        };
+        let accept = |(f, v): (&'static str, String)| {
+            let is_new = self.bad.contains_key(f) || self.value(f) != v;
+            let from = if is_new { From::You } else { self.from(f) };
+            (f, (v, from))
+        };
+        let new: Vec<_> = new.into_iter().map(accept).collect();
+        if field == "proxy.kind" && new.iter().any(|(_, (_, from))| *from == From::You) {
+            // They belong to the old one.
+            self.typed.retain(|f, _| !f.starts_with("proxy."));
+            self.draft.retain(|f, _| !f.starts_with("proxy."));
         }
+        self.typed.extend(new);
         self.resolve();
         self.keep();
         self.problem(field).map_or(Ok(()), Err)
@@ -490,14 +551,118 @@ impl Wizard {
     /// Remembers what has been answered, for when the wizard is left half way.
     pub fn keep(&mut self) {
         let mut all = self.draft.clone();
-        all.extend(self.typed.iter().map(|(f, v)| (*f, v.clone())));
-        all.retain(|f, _| applies(&self.answers, f));
+        all.extend(self.typed.iter().map(|(f, (v, _))| (*f, v.clone())));
+        // Nothing for a name that follows from the domain.
+        all.retain(|f, v| {
+            applies(&self.answers, f) && !(v.is_empty() && settings::DERIVED.contains(f))
+        });
         self.memory.keep(&self.dir, &all);
+    }
+
+    /// The summary was accepted, and with it what it suggested.
+    pub fn accept(&mut self) {
+        for s in &SETTINGS {
+            let from = self.from(s.field);
+            let is_known = from == From::Default
+                || (from == From::LastTime && self.saved.is_some())
+                || self.locked(s.field).is_some();
+            if is_known || !applies(&self.answers, s.field) {
+                continue;
+            }
+            if let Some(value) = settings::chosen(&self.answers, s.field) {
+                self.typed.entry(s.field).or_insert((value, from));
+            }
+        }
+        self.keep();
     }
 
     /// The files are written and have it all.
     pub fn written(&mut self) {
+        self.forget();
+    }
+
+    /// Back to what the files have, without the changes that are not applied.
+    pub fn forget(&mut self) {
         self.memory.keep(&self.dir, &BTreeMap::new());
+        self.typed.clear();
+        self.draft.clear();
+        self.given.clear();
+        self.read_again();
+    }
+
+    /// Something has changed in the folder. What cannot be read now is read when it is needed.
+    pub fn read_again(&mut self) {
+        if let Ok(saved) = plan::saved_answers(&self.dir) {
+            self.saved = saved;
+        }
+        if let Ok(installed) = Installed::find(&self.dir, false) {
+            self.installed = installed;
+        }
+        self.resolve();
+    }
+
+    /// Whether something differs from the files.
+    pub fn has_changes(&self) -> bool {
+        self.lines(true).iter().any(|l| l.now.is_some())
+    }
+
+    /// What the files have, when it is not what the wizard shows.
+    fn now(&self, field: &'static str) -> Option<String> {
+        let saved = self
+            .saved
+            .as_ref()
+            .filter(|_| self.locked(field).is_none())?;
+        let was = get(saved, field);
+        if was == self.value(field) || (!applies(saved, field) && !self.own.contains(field)) {
+            return None;
+        }
+        Some(match was.is_empty() || !applies(saved, field) {
+            true => "not set".into(),
+            false => words(field, was),
+        })
+    }
+
+    /// Whether a name has nothing to do with the domain, or a setting was changed before there
+    /// are files: both must be seen without looking for them.
+    fn stands_out(&self, field: &'static str) -> bool {
+        let is_name = ["web_host", "auth_host", "voice.turn_host"].contains(&field);
+        let domain = &self.answers.domain;
+        (is_name && !self.value(field).ends_with(&**domain))
+            || (self.saved.is_none() && self.own.contains(field) && !self.value(field).is_empty())
+    }
+
+    pub fn leave_word(&mut self, text: &str) {
+        self.memory.leave_word(text);
+    }
+
+    pub fn take_word(&mut self) -> Option<String> {
+        self.memory.take_word()
+    }
+
+    /// Whether the suggestion for this question is still being looked for.
+    pub fn waits_for_look(&self, field: &str) -> bool {
+        field == "proxy.kind"
+            && !self.looked
+            && self.saved.is_none()
+            && self.from(field) == From::Default
+            && !self.typed.contains_key(field)
+    }
+
+    /// What is special about this question here.
+    pub fn hint(&self, field: &str) -> Option<String> {
+        if field != "proxy.network" || !self.value(field).is_empty() {
+            return None;
+        }
+        let mut found = self.look.proxies.iter();
+        let p = found.find(|p| p.kind == Kind::Container && p.network.is_none())?;
+        let engine = self.look.engine.as_deref().unwrap_or("docker");
+        Some(format!(
+            "{0} is only on the default network, where containers do not find each other by name. \
+             Make one for it in another window, and type proxy here:\n\
+             {engine} network create proxy\n\
+             {engine} network connect proxy {0}",
+            p.name
+        ))
     }
 
     /// The lines of the summary; `more`: every setting that means something.
@@ -520,14 +685,20 @@ impl Wizard {
             from: self.from(DIR),
             problem: self.dir_problem(),
             locked: false,
+            now: None,
         }];
         let rest = SETTINGS
             .iter()
             .map(|s| s.field)
             .filter(|f| !first.contains(f));
         for field in first.into_iter().chain(rest) {
-            let problem = self.problem(field);
-            let shown = more || first.contains(&field) || problem.is_some();
+            let problem = self.problem(field).or_else(|| self.taken(field));
+            let now = self.now(field);
+            let shown = more
+                || first.contains(&field)
+                || problem.is_some()
+                || now.is_some()
+                || self.stands_out(field);
             if !shown || !(applies(&self.answers, field) || problem.is_some()) {
                 continue;
             }
@@ -538,6 +709,7 @@ impl Wizard {
                 from: self.from(field),
                 problem,
                 locked: self.locked(field).is_some(),
+                now,
             });
         }
         all
@@ -545,15 +717,7 @@ impl Wizard {
 
     /// The value in words.
     fn label(&self, field: &str) -> String {
-        let value = self.value(field);
-        if field == "proxy.kind" && value == "caddy" {
-            return "Harmony's own web server".into();
-        }
-        let label = match settings::setting(field).shape {
-            Shape::Choice(all) => all.iter().find(|(v, ..)| *v == value).map(|(_, l, _)| *l),
-            _ => None,
-        };
-        label.map_or(value, str::to_owned)
+        words(field, self.value(field))
     }
 
     /// For somebody without a terminal: what `init` still needs.
@@ -570,6 +734,17 @@ impl Wizard {
         }
         s
     }
+}
+
+fn words(field: &str, value: String) -> String {
+    if field == "proxy.kind" && value == "caddy" {
+        return "Harmony's own web server".into();
+    }
+    let label = match settings::setting(field).shape {
+        Shape::Choice(all) => all.iter().find(|(v, ..)| *v == value).map(|(_, l, _)| *l),
+        _ => None,
+    };
+    label.map_or(value, str::to_owned)
 }
 
 /// The messages name flags in brackets; on a screen with fields those are only in the way.
@@ -617,6 +792,7 @@ mod tests {
                 ..Pretend::default()
             },
             None,
+            true,
         ));
         // The command line wins over what was found, and nothing of the found one gets mixed in.
         assert_eq!(w.value("proxy.kind"), "host");

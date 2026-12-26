@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::Duration;
 
 use ratatui::crossterm::event::{
@@ -14,7 +15,9 @@ use ratatui::crossterm::event::{
     KeyModifiers,
 };
 use ratatui::crossterm::execute;
+use rustix::event::{PollFd, PollFlags, Timespec};
 
+use crate::ops::start::{Started, by_hand};
 use crate::ops::{Stack, reset};
 use crate::proxy::Kind;
 use crate::wizard::{DIR, From, Wizard};
@@ -47,6 +50,26 @@ enum Screen {
         backup: bool,
     },
     ResetDone,
+    /// What was left to say when the terminal went away the last time.
+    Word,
+}
+
+/// What has been done to the server, for the words at the end.
+enum Outcome {
+    Nothing,
+    Reset(String),
+    ResetFailed(String),
+    Written,
+    StartFailed(String),
+    Started,
+}
+
+/// What is below the lines of the summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Below {
+    More,
+    Forget,
+    On,
 }
 
 /// A button under a text.
@@ -68,6 +91,7 @@ enum Action {
     ResetWithBackup,
     ResetWithoutBackup,
     Reopen,
+    Begin,
 }
 
 impl Action {
@@ -88,6 +112,7 @@ impl Action {
             Self::ResetWithBackup => "Make a backup, then reset",
             Self::ResetWithoutBackup => "Reset without a backup",
             Self::Reopen => "Set up the new server",
+            Self::Begin => "Go on",
         }
     }
 }
@@ -113,9 +138,11 @@ pub struct App {
     log: Vec<String>,
     ready: Option<Arc<Ready>>,
     start: bool,
-    started: bool,
+    /// Somebody stopped the work, or a signal did: nothing new is begun.
+    cancelled: bool,
+    outcome: Outcome,
     written: Option<PathBuf>,
-    link: Option<String>,
+    started: Option<Started>,
     checks: Option<Vec<Check>>,
     /// What to say in [`Screen::Failed`] and [`Screen::ResetDone`].
     message: String,
@@ -125,7 +152,9 @@ pub struct App {
 
 impl App {
     pub fn new(wizard: Wizard, mut worker: Box<dyn Worker>, colours: bool) -> Self {
-        worker.begin(Task::Look);
+        worker.begin(Task::Look {
+            address: wizard.needs_address(),
+        });
         let mut app = Self {
             wizard,
             worker,
@@ -144,15 +173,22 @@ impl App {
             log: Vec::new(),
             ready: None,
             start: false,
-            started: false,
+            cancelled: false,
+            outcome: Outcome::Nothing,
             written: None,
-            link: None,
+            started: None,
             checks: None,
             message: String::new(),
             retry: Screen::Summary,
             turns: 0,
         };
-        app.first_screen();
+        match app.wizard.take_word() {
+            Some(text) => {
+                app.message = text;
+                app.go(Screen::Word);
+            }
+            None => app.first_screen(),
+        }
         app
     }
 
@@ -168,6 +204,8 @@ impl App {
                 field: DIR,
                 short: true,
             });
+            // Before somebody presses Enter on a folder that cannot be used.
+            self.error = self.wizard.problem(DIR);
         }
     }
 
@@ -177,21 +215,70 @@ impl App {
 
     /// What stays in the terminal afterwards, where it can be copied.
     pub fn last_words(&self) -> String {
-        let mut s = String::new();
+        let mut s = self.state() + "\n";
         if let Some(file) = &self.written {
-            s += if self.started {
-                "The server is running.\n"
-            } else {
-                "The files are written. The server has not been started.\n"
-            };
             s += &format!("What to do now is in {}\n", file.display());
-        } else {
-            s += "Nothing was written. Your answers are remembered: run harmony-deploy again to go on.\n";
         }
-        if let Some(link) = &self.link {
-            s += &format!("Open this link to become the administrator (it works once):\n{link}\n");
+        if let Some(Started {
+            link: Some(link),
+            is_old,
+        }) = &self.started
+        {
+            s += &format!("{}\n{link}\n", link_title(*is_old));
         }
         s
+    }
+
+    /// How the server is left.
+    fn state(&self) -> String {
+        match &self.outcome {
+            Outcome::Nothing => "Nothing was written. Your answers are remembered: run \
+                                 harmony-deploy again to go on."
+                .into(),
+            Outcome::Reset(text) => format!(
+                "The old server is stopped and put aside, and there is no new one yet. Run \
+                 harmony-deploy again to set it up.\n{text}"
+            ),
+            Outcome::ResetFailed(why) if why.contains("was not reset") => why.clone(),
+            Outcome::ResetFailed(why) => format!("The server was not reset.\n{why}"),
+            Outcome::Written if self.ready.as_ref().is_some_and(|r| r.runs) => {
+                "The files are written. The server still runs with the old ones: run \
+                 harmony-deploy again to start it with the new ones."
+                    .into()
+            }
+            Outcome::Written => "The files are written. The server has not been started.".into(),
+            Outcome::StartFailed(why) => {
+                let engine = self.ready.as_ref().map_or("docker", |r| &r.engine);
+                format!(
+                    "The files are written, but the start did not come to its end. A part of the \
+                     server may be running, or none of it.\n{why}\nTo start it, run \
+                     harmony-deploy again, or:\n{}",
+                    by_hand(&self.wizard.dir, engine)
+                )
+            }
+            Outcome::Started => "The server is running.".into(),
+        }
+    }
+
+    /// Ends it from outside. What has begun stops at a safe point first; the reset, for example,
+    /// does not leave a server that is stopped and half moved.
+    fn stop(&mut self, mut draw: impl FnMut(&mut Self)) {
+        self.cancelled = true;
+        self.worker.cancel();
+        let was_working = matches!(self.screen, Screen::Working(_));
+        if was_working {
+            self.log.push("Stopping. This can take a moment".into());
+        }
+        while matches!(self.screen, Screen::Working(_)) {
+            self.tick();
+            draw(self);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Perhaps nobody sees the last words.
+        if was_working && !matches!(self.outcome, Outcome::Nothing) {
+            let state = self.state();
+            self.wizard.leave_word(&state);
+        }
     }
 
     fn go(&mut self, screen: Screen) {
@@ -215,6 +302,14 @@ impl App {
         }
     }
 
+    fn below(&self) -> Vec<Below> {
+        let forget = self.wizard.has_changes().then_some(Below::Forget);
+        [Some(Below::More), forget, Some(Below::On)]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
     /// The summary, with the cursor on what is wrong or on the way forward.
     fn summary(&mut self) {
         self.go(Screen::Summary);
@@ -222,16 +317,18 @@ impl App {
         self.at = lines
             .iter()
             .position(|l| l.problem.is_some())
-            .unwrap_or(lines.len() + 1);
+            .unwrap_or(lines.len() + self.below().len() - 1);
     }
 
     fn work(&mut self, title: &'static str, task: Task) {
         self.log.clear();
+        self.cancelled = false;
         self.go(Screen::Working(title));
         self.worker.begin(task);
     }
 
     fn plan(&mut self) {
+        self.wizard.accept();
         let answers = Box::new(self.wizard.answers.clone());
         self.work("Preparing", Task::Plan(self.wizard.dir.clone(), answers));
     }
@@ -261,7 +358,21 @@ impl App {
     fn take(&mut self, news: News) {
         match news {
             News::Look(look) => {
+                // What was found comes first in the list, so the chosen one moves.
+                let chosen = match self.screen {
+                    Screen::Ask { field, .. } if self.touched => {
+                        let chosen = self.wizard.choices(field).get(self.at).cloned();
+                        chosen.map(|c| (field, c.value))
+                    }
+                    _ => None,
+                };
                 self.wizard.found(look);
+                if let Some((field, value)) = chosen {
+                    let choices = self.wizard.choices(field);
+                    let at = choices.iter().position(|c| c.value == value);
+                    self.at = at.unwrap_or(self.at);
+                }
+                self.error = self.error.take().filter(|e| e != STILL_LOOKING);
                 self.refresh();
             }
             News::Program(s) => {
@@ -275,16 +386,19 @@ impl App {
             }
             News::Step(text) => self.log.push(text),
             News::Planned(Ok(ready)) => {
+                self.wizard.set_taken(&ready.taken);
                 self.ready = Some(ready);
                 self.go(Screen::Plan);
             }
             News::Written(Ok(file)) => {
                 self.written = Some(file);
+                self.outcome = Outcome::Written;
                 self.wizard.written();
+                self.ask_about_volumes();
                 let Some(ready) = self.ready.clone() else {
                     return;
                 };
-                if !self.start {
+                if !self.start || self.cancelled {
                     self.finish_up();
                 } else if ready.needs_firewall {
                     self.go(Screen::Firewall);
@@ -292,20 +406,36 @@ impl App {
                     self.work("Starting the server", Task::Start(ready));
                 }
             }
-            News::Started(Ok(link)) => {
-                self.started = true;
-                self.link = link;
+            News::Started(Ok(started)) => {
+                self.started = Some(started);
+                self.outcome = Outcome::Started;
+                self.after_start();
                 self.finish_up();
             }
             News::Checked(all) => self.checks = Some(all),
             News::Reset(Ok(text)) => {
+                self.outcome = Outcome::Reset(text.clone());
                 self.message = text;
                 self.go(Screen::ResetDone);
             }
             News::Planned(Err(e)) | News::Written(Err(e)) => self.fail(e, Screen::Summary),
-            News::Started(Err(e)) => self.fail(e, Screen::Firewall),
-            News::Reset(Err(e)) => self.fail(e, Screen::ResetWarning),
+            News::Started(Err(e)) => {
+                self.started = None;
+                self.outcome = Outcome::StartFailed(e.0.clone());
+                self.after_start();
+                self.fail(e, Screen::Firewall);
+            }
+            News::Reset(Err(e)) => {
+                self.outcome = Outcome::ResetFailed(e.0.clone());
+                self.fail(e, Screen::ResetWarning);
+            }
         }
+    }
+
+    /// The first start fixes some settings, also when it failed.
+    fn after_start(&mut self) {
+        self.wizard.read_again();
+        self.ask_about_volumes();
     }
 
     /// A late suggestion shows in the open question.
@@ -365,6 +495,7 @@ impl App {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control && key.code == KeyCode::Char('c') {
             if let Screen::Working(_) = self.screen {
+                self.cancelled = true;
                 self.worker.cancel();
                 self.log.push("Stopping. This can take a moment".into());
             } else if self.leaving {
@@ -413,7 +544,7 @@ impl App {
         let count = match self.screen {
             _ if !self.actions().is_empty() => self.actions().len(),
             Screen::Ask { field, .. } => self.wizard.choices(field).len(),
-            Screen::Summary => self.wizard.lines(self.more).len() + 2,
+            Screen::Summary => self.wizard.lines(self.more).len() + self.below().len(),
             _ => 0,
         };
         if count > 0 {
@@ -449,6 +580,7 @@ impl App {
                 Action::ResetWithoutBackup,
             ],
             Screen::ResetDone => vec![Action::Reopen],
+            Screen::Word => vec![Action::Begin],
             _ => Vec::new(),
         }
     }
@@ -473,6 +605,7 @@ impl App {
             Screen::Firewall => self.finish_up(),
             Screen::Done => self.leave(),
             Screen::ResetDone => self.act(Action::Reopen),
+            Screen::Word => self.first_screen(),
             _ => self.summary(),
         }
     }
@@ -490,25 +623,33 @@ impl App {
             Screen::Ask { field, short } => self.answer(field, short),
             Screen::Summary => {
                 let lines = self.wizard.lines(self.more);
-                match self.at.checked_sub(lines.len()) {
+                let below = self.at.checked_sub(lines.len());
+                match below.and_then(|i| self.below().get(i).copied()) {
+                    None if lines.len() <= self.at => self.summary(),
                     None if lines[self.at].locked => {
                         self.go(Screen::Locked(lines[self.at].field));
                     }
                     None => {
-                        let field = lines[self.at].field;
+                        let (field, problem) =
+                            (lines[self.at].field, lines[self.at].problem.clone());
                         self.go(Screen::Ask {
                             field,
                             short: false,
                         });
-                        self.error = self.wizard.problem(field);
+                        self.error = problem;
                     }
-                    Some(0) => {
+                    Some(Below::Forget) => {
+                        self.wizard.forget();
+                        self.ask_about_volumes();
+                        self.summary();
+                    }
+                    Some(Below::More) => {
                         self.more = !self.more;
                         self.at = self.wizard.lines(self.more).len();
                         self.touched = true;
                     }
-                    Some(_) if self.wizard.has_problems() => self.summary(),
-                    Some(_) => self.plan(),
+                    Some(Below::On) if self.wizard.has_problems() => self.summary(),
+                    Some(Below::On) => self.plan(),
                 }
             }
             Screen::ResetName { backup } => {
@@ -549,6 +690,10 @@ impl App {
             Some(c) => c.value.clone(),
             None => self.input.text(),
         };
+        if self.wizard.waits_for_look(field) && !self.touched {
+            self.error = Some(STILL_LOOKING.into());
+            return;
+        }
         let old_dir = self.wizard.dir.clone();
         if let Err(why) = self.wizard.answer(field, &value) {
             self.error = Some(why);
@@ -617,9 +762,11 @@ impl App {
             Action::ResetWarning => self.go(Screen::ResetWarning),
             Action::ResetWithBackup => self.go(Screen::ResetName { backup: true }),
             Action::ResetWithoutBackup => self.go(Screen::ResetName { backup: false }),
+            Action::Begin => self.first_screen(),
             Action::Reopen => {
                 self.ready = None;
                 self.written = None;
+                self.started = None;
                 match self.wizard.reopen() {
                     Ok(()) => self.summary(),
                     Err(e) => self.fail(e, Screen::Summary),
@@ -649,38 +796,103 @@ impl App {
             Screen::Failed => "That did not work".into(),
             Screen::Plan => "This is what will be written".into(),
             Screen::Firewall => "First, the firewall".into(),
-            Screen::Done if self.started => "Your server is running".into(),
+            Screen::Done if self.started.is_some() => "Your server is running".into(),
             Screen::Done => "The files are written".into(),
             Screen::AllSteps => "Everything to do".into(),
             Screen::ResetWarning => "Full reset: read this first".into(),
             Screen::ResetName { .. } => "Type the server's domain to reset it".into(),
             Screen::ResetDone => "The old server is put aside".into(),
+            Screen::Word => "This happened the last time".into(),
         }
+    }
+}
+
+const STILL_LOOKING: &str = "Still looking at this machine. Wait a moment, or choose yourself.";
+
+fn link_title(is_old: bool) -> &'static str {
+    if is_old {
+        "If you have not used it yet, open this link to become the administrator (it works once):"
+    } else {
+        "Open this link to become the administrator (it works once):"
     }
 }
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
-/// Runs it on this terminal until it is over. The terminal is as before afterwards, also after a
-/// panic or a stop from outside.
+/// Runs it on this terminal until it is over, or until the terminal is gone. The terminal is as
+/// before afterwards, also after a panic or a stop from outside.
 pub fn run(app: &mut App) -> Result<()> {
     let failed = |e: std::io::Error| Error(format!("Could not use this terminal: {e}"));
     ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))
         .map_err(|e| Error(format!("Could not listen for a stop: {e}")))?;
     let mut terminal = ratatui::try_init().map_err(failed)?;
+    let restore = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+        restore(info);
+    }));
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
-    let done = (|| {
-        while !app.over && !STOP.load(Ordering::Relaxed) {
-            app.tick();
-            terminal.draw(|frame| app.draw(frame))?;
-            if event::poll(Duration::from_millis(120))? {
-                app.event(event::read()?);
-            }
+    let events = read_events();
+    let done = loop {
+        if app.over {
+            break Ok(());
         }
-        Ok(())
-    })();
+        app.tick();
+        let drawn = terminal.draw(|frame| app.draw(frame)).map(drop);
+        // Without its terminal it cannot go on.
+        let is_gone = match events.recv_timeout(Duration::from_millis(120)) {
+            Ok(event) => {
+                app.event(event);
+                false
+            }
+            Err(e) => e == RecvTimeoutError::Disconnected,
+        };
+        if STOP.load(Ordering::Relaxed) || is_gone || drawn.is_err() {
+            app.stop(|app| drop(terminal.draw(|frame| app.draw(frame))));
+            break drawn;
+        }
+    };
     app.worker.cancel();
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
-    ratatui::restore();
+    let _ = ratatui::try_restore();
     done.map_err(failed)
+}
+
+/// The keys, from a thread of its own: when the terminal goes away while crossterm reads, it
+/// tries again for ever. The other end closes when the terminal is gone.
+fn read_events() -> Receiver<Event> {
+    let (send, receive) = channel();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let wait = Timespec {
+            tv_sec: 0,
+            tv_nsec: 100_000_000,
+        };
+        loop {
+            let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+            match rustix::event::poll(&mut fds, Some(&wait)) {
+                // crossterm still wants to hear about a window of another size: when that waits
+                // for the next key, it takes the key's place.
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(_) => return,
+            }
+            let gone = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
+            if fds[0].revents().intersects(gone) {
+                return;
+            }
+            let mut got_any = false;
+            while event::poll(Duration::ZERO).unwrap_or(false) {
+                let Ok(event) = event::read() else { return };
+                got_any = true;
+                if send.send(event).is_err() {
+                    return;
+                }
+            }
+            if !got_any && !fds[0].revents().is_empty() {
+                // A part of a key: the rest comes.
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    });
+    receive
 }

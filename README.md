@@ -55,14 +55,18 @@ docker compose logs harmony | grep "ADMIN SETUP"
 
 It asks for the folder, the domain, your email address and what has ports 80 and 443 today. It looks at the machine
 first (docker or podman, known proxies, the address, who runs your domain's DNS), so the likely answer is chosen already.
-To find the public address behind a router it asks a DNS server of OpenDNS, once. Then one page shows everything, and
-every line can be changed; "More settings" has the rest. You see the files before they are written. Its screens are in
+When the public address is needed for voice and this machine does not have it itself (it is behind a router), it asks a
+DNS server of OpenDNS for it, without telling your domain. Then one page shows everything, and every line can be
+changed; "More settings" has the rest. You see the files before they are written. Its screens are in
 [`docs/wizard/`](docs/wizard).
 
 - **Fill in answers beforehand:** all flags and `HARMONY_DEPLOY_*` variables of `init` work here too, for example
   `harmony-deploy --domain chat.example.org --proxy host`. They are marked, and can still be changed.
 - **It remembers.** Leave with Ctrl-C and go on later. Answers that are not written yet are in
-  `~/.local/state/harmony-deploy/wizard.toml`, without secrets. For a server that is there it starts with its answers.
+  `~/.local/state/harmony-deploy/wizard.toml`, without secrets. For a server that is there it starts with its answers; changes
+  that you have not applied are marked, and can be forgotten. When the files are newer than the changes, the files count.
+- **When the connection is lost** it ends too. A reset or start that has begun comes to a safe point first, and the next
+  time the wizard tells how it ended.
 - **To copy:** everything to do elsewhere (DNS, ports, proxy, firewall) is also in `next-steps.txt` in the stack's
   folder, and the administrator's link stays in the terminal when you finish.
 - It needs a terminal of at least 40 x 12, also over SSH. `NO_COLOR=1` turns colours off. In scripts, use `init`.
@@ -80,7 +84,8 @@ harmony-deploy reset
 It ends the server and makes room for a new, empty one, for example with another domain. It says what is lost, makes a
 [backup](#backup) (`--no-backup` leaves it out; without a running server there can be none) and wants the domain typed
 (`--confirm <domain>` in a script). Nothing is deleted: everything goes to `before-reset-<date>/` in the folder, with
-`HOW-TO-GO-BACK.txt`. Named volumes stay as they are, and the new stack gets another name.
+`HOW-TO-GO-BACK.txt`. If it is cut off while it moves the files (a power cut), `reset-not-finished.txt` in the folder says
+how to put them back. Named volumes stay as they are, and the new stack gets another name.
 
 ## The proxy
 
@@ -276,6 +281,7 @@ login, the output has the command.
 | `proxy/` | For a proxy of your own: snippets, and what to do with them. Copies in your proxy do not follow by themselves. |
 | `data/` | `postgres`, `harmony` (the server's key and the uploads), `pocket-id`, `caddy` (certificates), `coturn`. |
 | `next-steps.txt` | From the wizard: what to do elsewhere, to copy. |
+| `started.txt` | Only with named volumes: the server has been started, so its domain is fixed. |
 | `backups/` | What `harmony-deploy backup` made. Holds all secrets. |
 | `compose.override.yaml` | Yours, for additions such as more Harmony settings. Never touched. With `--proxy container` the services have other names; `init` tells you what to change in it. |
 

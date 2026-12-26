@@ -4,7 +4,7 @@
 //! `harmony-deploy` without a command: the wizard, with the flags of `init` filled in.
 
 use std::ffi::OsString;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use clap::parser::ValueSource;
@@ -102,7 +102,8 @@ pub fn run() -> Result<()> {
     let colours = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
     let mut app = tui::App::new(wizard, Box::new(Threads::new(asked.engine)), colours);
     tui::run(&mut app)?;
-    print!("{}", app.last_words());
+    // The terminal may be gone.
+    let _ = std::io::stdout().write_all(app.last_words().as_bytes());
     Ok(())
 }
 

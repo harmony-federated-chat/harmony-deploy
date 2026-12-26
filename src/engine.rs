@@ -4,10 +4,10 @@
 //! `--up`: runs docker or podman.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
+use harmony_deploy::ops::{mark_started, start::newest_change};
 use harmony_deploy::plan::Plan;
 use harmony_deploy::{Error, Result, env_file, render};
 
@@ -82,6 +82,11 @@ impl Engine {
 
     /// Starts the stack, or brings a running one up to date with its files.
     pub fn up(&self, plan: &Plan) -> Result<()> {
+        self.start(plan)?;
+        mark_started(&plan.dir)
+    }
+
+    fn start(&self, plan: &Plan) -> Result<()> {
         let dir = &plan.dir;
         if !self.is_podman() {
             // Compose cannot change a network that containers with other names are still on.
@@ -251,25 +256,4 @@ fn images(dir: &Path) -> Vec<String> {
             i => Some(i.to_owned()),
         })
         .collect()
-}
-
-/// When a file the stack is made from was last changed, in seconds since 1970.
-fn newest_change(dir: &Path) -> u64 {
-    let mut newest = SystemTime::UNIX_EPOCH;
-    let mut left: Vec<PathBuf> = [
-        render::ENV,
-        render::COMPOSE,
-        "compose.override.yaml",
-        "config",
-    ]
-    .map(|f| dir.join(f))
-    .into();
-    while let Some(path) = left.pop() {
-        if let Ok(entries) = fs::read_dir(&path) {
-            left.extend(entries.flatten().map(|e| e.path()));
-        } else if let Ok(changed) = fs::metadata(&path).and_then(|m| m.modified()) {
-            newest = newest.max(changed);
-        }
-    }
-    newest.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }

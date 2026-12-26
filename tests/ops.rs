@@ -9,6 +9,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use harmony_deploy::ops::{Context, start};
+use harmony_deploy::plan::{Allow, plan, saved_answers};
 use tempfile::TempDir;
 
 struct Env {
@@ -728,6 +730,66 @@ fn volumes_of_another_engine_count() {
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    // The mark of a start is enough.
+    harmony_deploy::ops::mark_started(&dir).unwrap();
+    refused(init("one.example.org", "both"));
+}
+
+/// Starts it like the wizard, with an engine called podman.
+fn start_with_podman(e: &Env) -> start::Started {
+    let engine = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/engine.py");
+    let bin = e.tmp.path().join("bin");
+    let script = format!("FAKE={} exec {engine} \"$@\"", e.fake().display());
+    program(&bin, "podman", &script);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let podman = bin.join("podman");
+    let cx = Context {
+        engine: podman.to_str(),
+        cancel: &cancel,
+        progress: &|_| {},
+        patience: std::time::Duration::from_secs(5),
+    };
+    let answers = saved_answers(&e.dir()).unwrap().unwrap();
+    let plan = plan(&e.dir(), &answers, Allow::default()).unwrap();
+    assert!(!plan.has_changes());
+    start::up(&cx, &plan).unwrap()
+}
+
+const LINK: &str = "https://auth.example.org/lc/abc";
+
+#[test]
+fn a_start_replaces_containers_that_are_older_than_the_files() {
+    let e = Env::new();
+    e.state("says", &format!("ADMIN SETUP: open {LINK} once\n"));
+    e.state("created", "1000");
+    let started = start_with_podman(&e);
+    assert!(e.log().contains("compose down"), "{}", e.log());
+    assert_eq!(
+        (started.link.as_deref(), started.is_old),
+        (Some(LINK), false)
+    );
+    // Up to date now: it stays, and its link is an old one.
+    fs::remove_file(e.fake().join("log")).unwrap();
+    e.state("created", "99999999999");
+    let started = start_with_podman(&e);
+    assert!(!e.log().contains("compose down"), "{}", e.log());
+    assert_eq!(
+        (started.link.as_deref(), started.is_old),
+        (Some(LINK), true)
+    );
+}
+
+#[test]
+fn a_link_that_nobody_used_is_not_lost_with_its_container() {
+    let e = Env::new();
+    e.state("harmony-says", &format!("ADMIN SETUP: open {LINK} once\n"));
+    e.state("created", "1000");
+    let started = start_with_podman(&e);
+    assert!(e.log().contains("compose down"), "{}", e.log());
+    assert_eq!(
+        (started.link.as_deref(), started.is_old),
+        (Some(LINK), true)
     );
 }
 

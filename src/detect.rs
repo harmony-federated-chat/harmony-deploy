@@ -100,6 +100,8 @@ pub struct Suggestion {
 pub struct Look {
     /// docker or podman, when it answers.
     pub engine: Option<String>,
+    /// Installed, but they do not answer this user.
+    pub silent: Vec<String>,
     /// Which of 80 and 443 are taken.
     pub taken: Vec<u16>,
     /// The likeliest first.
@@ -108,17 +110,24 @@ pub struct Look {
     pub outside_ip: Option<Ipv4Addr>,
 }
 
-/// Looks at the machine. `engine`: the one that was asked for.
-pub fn look(m: &dyn Machine, engine: Option<&str>) -> Look {
+/// Looks at the machine. `engine`: the one that was asked for. `address`: whether the address that
+/// others see has to be found out, which may need a question to a server outside.
+pub fn look(m: &dyn Machine, engine: Option<&str>, address: bool) -> Look {
     let candidates = engine.map_or(vec!["docker", "podman"], |e| vec![e]);
     let format = "{{.Names}}|{{.Image}}|{{.Ports}}|{{.Networks}}";
     let mut found = Look::default();
+    // The first that answers is the one that starts the server. A proxy in another one cannot
+    // join its networks.
     for engine in candidates {
         if let Some(list) = m.run(engine, &["ps", "--format", format]) {
-            found.engine.get_or_insert(engine.to_owned());
+            found.engine = Some(engine.to_owned());
             found
                 .proxies
                 .extend(list.lines().filter_map(container_proxy));
+            break;
+        }
+        if m.run(engine, &["--version"]).is_some() {
+            found.silent.push(engine.to_owned());
         }
     }
     found.taken = [80, 443]
@@ -157,10 +166,10 @@ pub fn look(m: &dyn Machine, engine: Option<&str>) -> Look {
         .retain(|p| p.has_web_ports || p.kind == Kind::Tunnel);
     found.proxies.sort_by_key(|p| !p.has_web_ports);
     found.local_ip = m.local_ip();
-    found.outside_ip = found
-        .local_ip
-        .filter(|ip| net::is_public(*ip))
-        .or_else(|| m.outside_ip().filter(|ip| net::is_public(*ip)));
+    found.outside_ip = found.local_ip.filter(|ip| net::is_public(*ip)).or_else(|| {
+        let ip = address.then(|| m.outside_ip()).flatten();
+        ip.filter(|ip| net::is_public(*ip))
+    });
     found
 }
 
@@ -188,7 +197,7 @@ impl Look {
             let why = if self.local_ip == Some(ip) {
                 "this machine's own address"
             } else {
-                "how others see this machine"
+                "how others see this machine, a server of OpenDNS says"
             };
             add("voice.public_ips", ip.to_string(), why.into());
         }
@@ -202,11 +211,27 @@ impl Look {
     /// What somebody should know before the first question is answered.
     pub fn warnings(&self) -> Vec<String> {
         let mut all = Vec::new();
-        if self.engine.is_none() {
+        if let Some(silent) = self.silent.first() {
+            let mut text = format!(
+                "{silent} is installed, but it does not answer you. Is it running, and may you use \
+                 it? "
+            );
+            if silent == "docker" {
+                text += "On most machines only root and the members of the group docker may: run \
+                         this with sudo, or add yourself (sudo usermod -aG docker \"$(id -un)\") \
+                         and log in again. ";
+            }
+            text += &match &self.engine {
+                Some(used) => format!("Until then the server gets {used}."),
+                None => "You can answer the questions and get the files, but starting the server \
+                         has to wait."
+                    .to_owned(),
+            };
+            all.push(text);
+        } else if self.engine.is_none() {
             all.push(
                 "Neither docker nor podman answers here. The server needs one of them. You can \
-                 answer the questions and get the files, but starting it has to wait. If it is \
-                 installed: is it running, and may you use it (try sudo)?"
+                 answer the questions and get the files, but starting it has to wait."
                     .to_owned(),
             );
         }
@@ -501,6 +526,9 @@ fn dns_name(data: &[u8], mut at: usize) -> Option<(String, usize)> {
 pub struct Pretend {
     /// The answers of `docker ps`; `None` when there is no docker.
     pub docker: Option<&'static str>,
+    pub podman: Option<&'static str>,
+    /// docker is installed, and refuses this user.
+    pub docker_refuses: bool,
     pub programs: Vec<&'static str>,
     pub taken: Vec<u16>,
     pub local: Option<&'static str>,
@@ -515,8 +543,16 @@ impl Machine for Pretend {
         (path == "/proc/net/tcp")
             .then(|| "header\n".to_owned() + &self.taken.iter().map(line).collect::<String>())
     }
-    fn run(&self, program: &str, _: &[&str]) -> Option<String> {
-        self.docker.filter(|_| program == "docker").map(Into::into)
+    fn run(&self, program: &str, args: &[&str]) -> Option<String> {
+        if self.docker_refuses && program == "docker" {
+            return (args == ["--version"]).then(String::new);
+        }
+        let says = match program {
+            "docker" => self.docker,
+            "podman" => self.podman,
+            _ => None,
+        };
+        says.map(Into::into)
     }
     fn programs(&self) -> Vec<String> {
         self.programs.iter().map(|p| (*p).to_owned()).collect()
@@ -541,8 +577,47 @@ mod tests {
     use super::*;
 
     fn values(m: &Pretend) -> Vec<(&'static str, String)> {
-        let all = look(m, None).suggestions().into_iter();
+        let all = look(m, None, true).suggestions().into_iter();
         all.map(|s| (s.field, s.value)).collect()
+    }
+
+    #[test]
+    fn one_engine_is_used() {
+        let mut m = Pretend {
+            docker: Some(""),
+            podman: Some("npm|jc21/nginx-proxy-manager|0.0.0.0:80->80/tcp|edge"),
+            ..Pretend::default()
+        };
+        // docker starts the server, and a proxy in podman cannot reach it by a network.
+        let found = look(&m, None, true);
+        assert_eq!(
+            (found.engine.as_deref(), found.proxies.len()),
+            (Some("docker"), 0)
+        );
+        m.docker_refuses = true;
+        let found = look(&m, None, true);
+        assert_eq!(
+            (found.engine.as_deref(), found.proxies.len()),
+            (Some("podman"), 1)
+        );
+        let says = found.warnings().join("\n");
+        assert!(
+            says.contains("group docker") && says.contains("gets podman"),
+            "{says}"
+        );
+        m.podman = None;
+        let says = look(&m, None, true).warnings().join("\n");
+        assert!(says.contains("has to wait"), "{says}");
+    }
+
+    #[test]
+    fn nobody_outside_is_asked_without_need() {
+        let m = Pretend {
+            outside: Some("203.0.113.10"),
+            ..Pretend::default()
+        };
+        assert!(look(&m, None, true).outside_ip.is_some());
+        assert!(look(&m, None, false).outside_ip.is_none());
     }
 
     #[test]
@@ -556,8 +631,8 @@ mod tests {
             values(&m),
             [("voice.public_ips", "203.0.113.10".to_owned())]
         );
-        assert!(look(&m, None).warnings().is_empty());
-        assert!(look(&Pretend::default(), None).warnings()[0].contains("docker"));
+        assert!(look(&m, None, true).warnings().is_empty());
+        assert!(look(&Pretend::default(), None, true).warnings()[0].contains("docker"));
     }
 
     #[test]
@@ -661,7 +736,7 @@ mod tests {
             local: Some("100.70.1.1"),
             ..Pretend::default()
         };
-        assert!(look(&m, None).warnings()[0].contains("CGNAT"));
+        assert!(look(&m, None, true).warnings()[0].contains("CGNAT"));
     }
 
     #[test]
