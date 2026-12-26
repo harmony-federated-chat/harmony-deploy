@@ -77,7 +77,7 @@ struct Given {
     /// The server image
     #[arg(long, env = "HARMONY_DEPLOY_IMAGE")]
     image: Option<String>,
-    /// The compose project name [default: harmony]
+    /// The compose project name [default: the name of the folder]
     #[arg(long, env = "HARMONY_DEPLOY_PROJECT")]
     project: Option<String>,
     /// Where the data lives: data/ in the folder, or named volumes [default: bind]

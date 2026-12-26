@@ -27,6 +27,8 @@ pub struct Answers {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_host: Option<String>,
     pub image: String,
+    /// The compose project. Empty: the folder's name, see [`crate::plan::project`].
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub project: String,
     pub storage: Storage,
     pub allow_invite_signups: bool,
@@ -91,7 +93,7 @@ impl Default for Answers {
             admin_email: String::new(),
             auth_host: None,
             image: "ghcr.io/harmony-federated-chat/harmony-server:main".to_owned(),
-            project: "harmony".to_owned(),
+            project: String::new(),
             storage: Storage::Bind,
             allow_invite_signups: true,
             proxy: Proxy::default(),
@@ -258,10 +260,11 @@ impl Answers {
         }
         let project_char =
             |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c);
-        if !self
-            .project
-            .starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
-            || !self.project.chars().all(project_char)
+        if !self.project.is_empty()
+            && (!self
+                .project
+                .starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+                || !self.project.chars().all(project_char))
         {
             add(
                 "project",
@@ -520,6 +523,7 @@ mod tests {
             .join("\n");
         let mut full = Answers::parse(&all).unwrap();
         assert_eq!(full.auth_host.take(), Some(a.auth_host()));
+        assert_eq!(std::mem::take(&mut full.project), "harmony");
         assert_eq!(full.voice.turn_host.take(), Some(a.turn_host()));
         assert_eq!(full, a);
     }

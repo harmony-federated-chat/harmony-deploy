@@ -25,6 +25,8 @@ pub struct Allow {
 
 pub struct Plan {
     pub dir: PathBuf,
+    /// The compose project name.
+    pub project: String,
     pub new_folder: bool,
     /// Folders to make, relative to `dir`.
     pub new_dirs: Vec<&'static str>,
@@ -103,7 +105,44 @@ pub fn saved_answers(dir: &Path) -> Result<Option<Answers>> {
     }
 }
 
+/// The project name when the answers have none: an existing folder keeps its own, and a new one
+/// gets it from its name. Compose goes by this name, so two servers must not share one.
+pub fn project(dir: &Path) -> Result<String> {
+    if let Some(compose) = read(&dir.join(render::COMPOSE))?
+        && let Some(name) = project_of(&compose)
+    {
+        return Ok(name.to_owned());
+    }
+    if let Some(saved) = saved_answers(dir)?
+        && !saved.project.is_empty()
+    {
+        return Ok(saved.project);
+    }
+    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+    let name: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | '0'..='9' | '_' => c,
+            _ => '-',
+        })
+        .collect();
+    let name = name.trim_start_matches(['-', '_']).trim_end_matches('-');
+    Ok(if name.is_empty() { "harmony" } else { name }.to_owned())
+}
+
+/// The name in a compose file, with or without quotes.
+fn project_of(compose: &str) -> Option<&str> {
+    let name = compose.lines().find_map(|l| l.strip_prefix("name:"))?;
+    Some(name.trim().trim_matches(['"', '\''])).filter(|n| !n.is_empty())
+}
+
 pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
+    let mut answers = answers.clone();
+    if answers.project.is_empty() {
+        answers.project = project(dir)?;
+    }
+    let answers = &answers;
     let problems = answers.problems();
     if !problems.is_empty() {
         let list: Vec<_> = problems
@@ -146,6 +185,7 @@ pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
 
     Ok(Plan {
         dir: dir.to_owned(),
+        project: answers.project.clone(),
         new_folder,
         new_dirs: render::data_dirs(answers)
             .into_iter()
@@ -221,8 +261,8 @@ fn refuse_new_identity(
                  The domain is part of everybody's address. With another one, all accounts on \
                  this server become strangers to the people and servers that know them, and every \
                  passkey stops working.\n\
-                 To keep the server, set the domain back to {old}. For a second server, use \
-                 another folder (--dir).\n\
+                 To keep the server, set the domain back to {old}. A second server needs \
+                 another folder (--dir), other ports and another voice.subnet.\n\
                  If you really want this, run again with --change-domain.",
                 a.domain
             )));
@@ -238,8 +278,7 @@ fn refuse_new_identity(
         }
     }
 
-    let old_project = compose.lines().find_map(|l| l.strip_prefix("name: "));
-    if let Some(old) = old_project.filter(|old| old.trim() != a.project) {
+    if let Some(old) = project_of(compose).filter(|old| *old != a.project) {
         return Err(Error(format!(
             "This stack is called {old}, and the answers now say {}. Nothing was changed.\n\
              Compose would start a second stack next to the old one.\n\

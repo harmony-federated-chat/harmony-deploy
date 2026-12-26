@@ -11,7 +11,7 @@ admin_email = "admin@example.org"
 #auth_host = "auth.example.org"
 # The server image. Pin a release tag once there are releases.
 #image = "ghcr.io/harmony-federated-chat/harmony-server:main"
-# The compose project name.
+# The compose project name. Default: the name of the folder. Two servers need two names.
 #project = "harmony"
 # "bind": the data lives in data/ in the folder. "volumes": in named volumes.
 #storage = "bind"

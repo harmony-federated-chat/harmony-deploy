@@ -45,8 +45,11 @@ impl Env {
         fs::write(self.tmp.path().join("answers.toml"), text).unwrap();
     }
     fn command(&self, args: &[&str]) -> Command {
+        self.command_in(&self.dir(), args)
+    }
+    fn command_in(&self, dir: &Path, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_harmony-deploy"));
-        c.arg("init").arg("--dir").arg(self.dir()).args(args);
+        c.arg("init").arg("--dir").arg(dir).args(args);
         c.stdin(std::process::Stdio::null());
         c
     }
@@ -55,10 +58,13 @@ impl Env {
     }
     /// With the answers file and `--yes`.
     fn init(&self, args: &[&str]) -> Out {
+        self.init_in(&self.dir(), args)
+    }
+    fn init_in(&self, dir: &Path, args: &[&str]) -> Out {
         let answers = self.tmp.path().join("answers.toml");
         let mut all = vec!["--answers", answers.to_str().unwrap(), "--yes"];
         all.extend(args);
-        self.run(&all)
+        run(&mut self.command_in(dir, &all))
     }
     fn read(&self, name: &str) -> String {
         fs::read_to_string(self.dir().join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
@@ -120,7 +126,7 @@ fn writes_a_stack_with_bind_mounts() {
     let out = e.init(&[]);
     assert!(out.ok, "{}", out.text);
     let compose = e.read("compose.yaml");
-    assert!(compose.contains("name: harmony\n"));
+    assert!(compose.contains("\nname: \"harmony\"\n"));
     for name in ["postgres", "harmony", "pocket-id", "caddy", "coturn"] {
         assert!(e.dir().join("data").join(name).is_dir(), "data/{name}");
         assert!(
@@ -353,6 +359,52 @@ fn another_storage_or_project_is_refused() {
     let out = e.init(&["--storage", "volumes"]);
     assert!(!out.ok && out.text.contains("empty"), "{}", out.text);
     assert!(!e.init(&["--project", "chat"]).ok);
+}
+
+/// Compose goes by the project name: with the same one, a second server would replace the first.
+#[test]
+fn a_second_folder_is_a_second_project() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    let out = e.init(&["--domain", "other.example"]);
+    for part in ["--dir", "ports", "voice.subnet"] {
+        assert!(out.text.contains(part), "no {part} in:\n{}", out.text);
+    }
+    let second = e.tmp.path().join("stacks/My Friends.org");
+    assert!(e.init_in(&second, &[]).ok);
+    let compose = |dir: &Path| fs::read_to_string(dir.join("compose.yaml")).unwrap();
+    assert!(compose(&second).contains("\nname: \"my-friends-org\"\n"));
+    // A folder keeps the name it was written with, also when it is moved.
+    let moved = e.tmp.path().join("stacks/moved");
+    fs::rename(&second, &moved).unwrap();
+    let out = e.init_in(&moved, &[]);
+    assert!(
+        out.ok && out.text.contains("Nothing to change"),
+        "{}",
+        out.text
+    );
+    fs::remove_file(moved.join("compose.yaml")).unwrap();
+    assert!(e.init_in(&moved, &[]).ok);
+    assert!(compose(&moved).contains("\nname: \"my-friends-org\"\n"));
+    assert!(!e.init_in(&moved, &["--project", "moved"]).ok);
+}
+
+/// YAML reads `true` and `123` as something else than a name.
+#[test]
+fn the_project_name_is_a_string() {
+    for name in ["true", "123", "null"] {
+        let e = Env::new();
+        assert!(e.init(&["--project", name]).ok);
+        assert!(
+            e.read("compose.yaml")
+                .contains(&format!("\nname: \"{name}\"\n"))
+        );
+        // Written by hand without quotes, it is still the same name.
+        e.edit("compose.yaml", &format!("\"{name}\""), name);
+        let out = e.init(&["--project", name]);
+        assert!(out.ok, "{}", out.text);
+        assert!(!e.init(&["--project", "chat"]).ok);
+    }
 }
 
 #[test]

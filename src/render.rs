@@ -287,7 +287,7 @@ fn compose(a: &Answers, config: &[Generated]) -> String {
 # Start it with `docker compose up -d` or `podman compose up -d`. The settings are in .env.
 # Put changes and additions of your own in compose.override.yaml: harmony-deploy never
 # touches that file.
-name: {}
+name: \"{}\"
 
 services:
 ",
