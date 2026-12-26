@@ -154,7 +154,7 @@ renew() { # number
     chmod 600 "$work/le/archive/turn/privkey$1.pem"
     for f in privkey fullchain; do ln -sf "../../archive/turn/$f$1.pem" "$work/le/live/turn/$f.pem"; done
 }
-turn_has() { openssl s_client -connect 127.0.0.1:5349 </dev/null 2>/dev/null | openssl x509 -noout -subject | grep -q "serialNumber *= *$1"; }
+turn_has() { openssl s_client -connect 127.0.0.1:5349 </dev/null 2>/dev/null | openssl x509 -noout -subject | grep "serialNumber *= *$1" >/dev/null; }
 firewall_check() {
     grep -o 'iptables .*DOCKER-USER.*' "$work/init.log" > "$work/rules.sh"
     [ "$(wc -l < "$work/rules.sh")" = 4 ] || fail "firewall rules"
@@ -183,24 +183,24 @@ for entry in $CHOICE; do
         # Without an account: the program itself says which rule a request gets.
         rule() { docker run --rm -v "$stack/proxy:/p:ro" "$CLOUDFLARED_IMAGE" tunnel --config /p/cloudflared.yml ingress rule "$1" 2>&1; }
         for path in /setup /signup/setup /api/signup/setup /API//signup/setup/x /api/signup/%73etup; do
-            rule "https://$AUTH$path" | grep -q http_status:404 || fail "$path is open"
+            rule "https://$AUTH$path" | grep http_status:404 >/dev/null || fail "$path is open"
         done
-        rule "https://$AUTH/authorize" | grep -q 127.0.0.1:1411 || fail "sign-in"
-        rule "https://$WEB/" | grep -q 127.0.0.1:8080 || fail "web client"
-        rule "https://$DOMAIN/.well-known/polyproto-core" | grep -q 127.0.0.1:8080 || fail "discovery"
-        rule "https://$DOMAIN/" | grep -q http_status:404 || fail "the domain itself"
+        rule "https://$AUTH/authorize" | grep 127.0.0.1:1411 >/dev/null || fail "sign-in"
+        rule "https://$WEB/" | grep 127.0.0.1:8080 >/dev/null || fail "web client"
+        rule "https://$DOMAIN/.well-known/polyproto-core" | grep 127.0.0.1:8080 >/dev/null || fail "discovery"
+        rule "https://$DOMAIN/" | grep http_status:404 >/dev/null || fail "the domain itself"
         echo "ok: $kind:$software: the rules (no tunnel was made)"
         continue
     fi
     [ "$kind" != remote ] || firewall_check
     start_proxy
     wait_until "https://$WEB/readyz" https -fsS "https://$WEB/readyz"
-    https -fsS "https://$WEB/" | grep -q Harmony || fail "no web client"
+    https -fsS "https://$WEB/" | grep Harmony >/dev/null || fail "no web client"
     wait_until "Pocket ID" https -fsS "https://$AUTH/.well-known/openid-configuration"
     [ "$(https -fsS "https://$AUTH/.well-known/openid-configuration" | json "d['issuer']")" = "https://$AUTH" ] || fail "issuer"
-    https -fsS "https://$AUTH/login" | grep -qi "<html" || fail "no sign-in page"
+    https -fsS "https://$AUTH/login" | grep -i "<html" >/dev/null || fail "no sign-in page"
     wait_until "discovery on the domain" https -fsS "https://$DOMAIN/.well-known/polyproto-core"
-    https -fsS "https://$DOMAIN/.well-known/polyproto-core" | grep -q "\"$WEB/.p2/core/\"" || fail "discovery"
+    https -fsS "https://$DOMAIN/.well-known/polyproto-core" | grep "\"$WEB/.p2/core/\"" >/dev/null || fail "discovery"
     status=$(https --http1.1 -s -o /dev/null -w '%{http_code}' --max-time 5 -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
         -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "https://$WEB$GATEWAY" || true)
     [ "$status" = 101 ] || fail "WebSocket: $status"
@@ -230,7 +230,7 @@ for entry in $CHOICE; do
         done
     fi
     for name in "$WEB" "$AUTH"; do
-        is_echo() { https -fsS "https://$name/x" | grep -q '"echo"'; }
+        is_echo() { https -fsS "https://$name/x" | grep '"echo"' >/dev/null; }
         wait_until "the echo behind $name" is_echo
         https -fsS -H "X-Forwarded-For: $FAKE" -H "X-Real-IP: $FAKE" -H "X-Forwarded-Proto: http" -H "Forwarded: for=$FAKE" "https://$name/x" > "$work/echo.json"
         python3 - "$name" "$FAKE" "$work/echo.json" <<'PY' || fail "forwarded headers of $name: $(cat "$work/echo.json")"
