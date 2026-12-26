@@ -71,8 +71,10 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut all = Vec::new();
     for line in text.lines() {
         let indent = line.len() - line.trim_start().len();
-        let pad = " ".repeat(indent.min(width / 2));
-        let mut now = pad.clone();
+        let first = " ".repeat(indent.min(width / 2));
+        let list = line.trim_start().starts_with("- ");
+        let pad = first.clone() + if list { "  " } else { "" };
+        let mut now = first;
         let mut empty = true;
         for word in line.trim_start().split(' ') {
             let mut word = word;
@@ -102,6 +104,46 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
     all
 }
 
+/// The texts for a plain terminal have lines of about 80 characters. Those that go on are put
+/// together, so that they can be broken anew. Commands and tables stay as they are.
+pub fn reflow(text: &str) -> String {
+    let programs = [
+        "iptables",
+        "docker",
+        "podman",
+        "sudo",
+        "cd",
+        "systemctl",
+        "loginctl",
+    ];
+    let is_prose = |line: &str| {
+        let words = line.trim_start();
+        !words.is_empty()
+            && !words.contains("  ")
+            && !words.starts_with(['-', '+', '@', '#'])
+            && !programs.iter().any(|p| words.split(' ').next() == Some(p))
+    };
+    let indent = |line: &str| line.len() - line.trim_start().len();
+    let mut out = String::new();
+    let mut last: Option<&str> = None;
+    for line in text.lines() {
+        let goes_on = last.is_some_and(|l| {
+            l.chars().count() > 68 && indent(l) == indent(line) && is_prose(l) && is_prose(line)
+        });
+        if goes_on {
+            out.push(' ');
+            out += line.trim_start();
+        } else {
+            if last.is_some() {
+                out.push('\n');
+            }
+            out += line;
+        }
+        last = Some(line);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,9 +165,17 @@ mod tests {
     }
 
     #[test]
+    fn puts_prose_together_but_not_commands() {
+        let long = "x".repeat(70);
+        let text = format!("{long}\nand on.\n  iptables {long}\n  iptables {long}\n  a  b\n");
+        let want = format!("{long} and on.\n  iptables {long}\n  iptables {long}\n  a  b");
+        assert_eq!(reflow(&text), want);
+    }
+
+    #[test]
     fn wraps() {
         assert_eq!(wrap("one two three", 8), ["one two", "three"]);
-        assert_eq!(wrap("  - one two", 8), ["  - one", "  two"]);
+        assert_eq!(wrap("  - one two", 8), ["  - one", "    two"]);
         assert_eq!(wrap("abcdefghij", 4), ["abcd", "efgh", "ij"]);
         assert_eq!(wrap("a\n\nb", 4), ["a", "", "b"]);
     }

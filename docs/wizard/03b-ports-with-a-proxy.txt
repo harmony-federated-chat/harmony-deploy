@@ -1,0 +1,24 @@
+ What answers on ports 80 and 443 today?                        Question 4 of 4
+
+ Those are the two ports of every website. Only one program can have them.
+
+ > Nginx Proxy Manager, in the container npm
+     Found on this machine. Harmony goes behind it.
+   Nothing yet
+     Careful: something has port 80 already.
+   A program installed on this machine
+     Such as nginx, Caddy, Apache or HAProxy.
+   A program in a container on this machine
+     Such as Nginx Proxy Manager or Traefik.
+   Another machine
+     It passes the websites on to this one.
+   A tunnel
+     Such as Cloudflare Tunnel or Pangolin. No open web ports needed.
+
+ Filled in: found Nginx Proxy Manager, in the container npm.
+
+
+
+
+
+ Up/Down choose   Enter go on   Esc back   Ctrl-C leave

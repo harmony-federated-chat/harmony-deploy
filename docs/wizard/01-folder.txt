@@ -1,0 +1,24 @@
+ Where should the server's files go?                            Question 1 of 4
+
+ Settings and data are kept together in one folder. A new one is made for you.
+
+ > /opt/harmony
+ ----------------------------------------------------------------------
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ Enter go on   Esc back   Ctrl-U clear the line   Ctrl-C leave

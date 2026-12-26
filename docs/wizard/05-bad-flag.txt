@@ -1,0 +1,24 @@
+ Is this right?                                                   Harmony setup
+
+   Folder                       /opt/harmony
+   Domain                       chat.example.org
+     from the command line
+   Your email address           admin@example.org
+   Web traffic goes through     Harmony's own web server
+   Voice and video              Yes, for everybody
+   Public address               203.0.113.10
+ > Voice port                   many
+     "many" is not a number from 1 to 65535
+
+   More settings
+   Go on (first fill in what is missing)
+
+ Nothing is written yet. You see the files first.
+
+
+
+
+
+
+
+ Up/Down choose   Enter change or go on   Esc back   Ctrl-C leave

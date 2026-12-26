@@ -1,0 +1,24 @@
+ Which domain is your server for?                               Question 2 of 4
+
+ A name you own, such as chat.example.org. People get addresses like
+ anna@chat.example.org.
+
+ >
+ ----------------------------------------------------------------------
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ Enter go on   Esc back   Ctrl-U clear the line   Ctrl-C leave

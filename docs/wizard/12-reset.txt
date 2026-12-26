@@ -1,0 +1,24 @@
+ Full reset: read this first                                      Harmony setup
+
+ A full reset ends the server chat.example.org. The new one starts empty,
+ without:
+ - all accounts, passkeys and sign-ins
+ - all messages, files and pictures
+ - all communities and their settings
+ - the server's keys and secrets
+ Other servers may still know the old chat.example.org with its old keys. If
+ the new one has the same name, they may refuse it, and old conversations do
+ not come back.
+ Nothing is deleted: the data and the settings are moved to a folder with
+ today's date. So it takes no less space than before.
+
+
+
+
+
+
+ > Back
+   Make a backup, then reset
+   Reset without a backup
+
+ Up/Down choose   Enter go on   Esc back   Ctrl-C leave

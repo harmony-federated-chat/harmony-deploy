@@ -1,0 +1,24 @@
+ This is what will be written                                     Harmony setup
+
+ Nothing is written before you choose below. These are the settings of your
+ server, and the folders for its data:
+
+ Folder: /opt/harmony
+   .env                           new
+   config/caddy/Caddyfile         new
+   config/caddy/run.sh            new
+   config/coturn/turnserver.conf  new
+   config/coturn/run.sh           new
+   compose.yaml                   new
+   harmony-deploy.toml            new
+   data/postgres/                 new folder
+   data/harmony/                  new folder
+   data/pocket-id/                new folder
+   data/caddy/                    new folder
+   data/coturn/                   new folder
+ -- 25 more lines below --
+ > Write the files and start the server
+   Only write the files
+   Back
+
+ Up/Down read   Tab next choice   Enter do it   Esc back   Ctrl-C leave

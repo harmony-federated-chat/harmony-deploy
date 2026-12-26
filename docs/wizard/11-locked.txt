@@ -1,0 +1,24 @@
+ Domain cannot be changed                                         Harmony setup
+
+ It is chat.example.org, and it stays that way.
+
+ The domain is part of everybody's address. With another one, all accounts on
+ this server become strangers to the people and servers that know them, and
+ every passkey stops working.
+
+ It was fixed when the server started for the first time. The only way to
+ another one is a full reset: a new, empty server. The old data is kept.
+
+
+
+
+
+
+
+
+
+
+ > Back
+   Full reset ...
+
+ Up/Down choose   Enter go on   Esc back   Ctrl-C leave

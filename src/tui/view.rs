@@ -9,7 +9,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
-use super::input::wrap;
+use super::input::{reflow, wrap};
 use super::{App, Screen};
 use crate::report;
 use crate::wizard::DIR;
@@ -230,7 +230,7 @@ impl App {
                         &format!("To copy the commands: {}", self.steps_file()),
                     );
                     b.gap();
-                    b.add(w, Look::Plain, &report::firewall(f, ready.podman));
+                    b.add(w, Look::Plain, &reflow(&report::firewall(f, ready.podman)));
                 }
             }
             Screen::Done => self.show_done(&mut b, w),
@@ -242,7 +242,7 @@ impl App {
                 );
                 b.gap();
                 if let Some(ready) = &self.ready {
-                    b.add(w, Look::Plain, &ready.steps());
+                    b.add(w, Look::Plain, &reflow(&ready.steps()));
                 }
             }
             Screen::ResetWarning => b.add(w, Look::Plain, &self.losses()),
@@ -351,7 +351,11 @@ impl App {
             if chosen {
                 b.focus = Some(b.rows.len());
             }
+            let is_cut = chosen && short != text;
             b.rows.push(Row { text: short, look });
+            if is_cut {
+                b.add(w, Look::Plain, &format!("    {value}"));
+            }
             if let Some(problem) = &line.problem {
                 b.add(w, Look::Bad, &format!("    {problem}"));
             } else if chosen {
@@ -425,13 +429,20 @@ impl App {
             b.add(w, Look::Plain, why);
             b.gap();
         }
+        b.add(
+            w,
+            Look::Plain,
+            "Nothing is written before you choose below. These are the settings of your server, \
+             and the folders for its data:",
+        );
+        b.gap();
         b.add(w, Look::Plain, &report::changes(&ready.plan));
         if !ready.plan.warnings.is_empty() {
             b.gap();
             b.add(w, Look::Bold, &report::warnings(&ready.plan));
         }
         b.gap();
-        b.add(w, Look::Plain, &report::network(&ready.plan));
+        b.add(w, Look::Plain, &reflow(&report::network(&ready.plan)));
     }
 
     fn steps_file(&self) -> String {
@@ -454,7 +465,7 @@ impl App {
                 b.add(
                     w,
                     Look::Dim,
-                    "It works when the website answers, see below. It is shown again when you finish.",
+                    "It opens once the website answers. You see it again when you finish.",
                 );
                 b.gap();
             }
@@ -462,10 +473,17 @@ impl App {
             b.add(
                 w,
                 Look::Bold,
-                "The server has not been started. How to is in the file below.",
+                "The server has not been started. The file below says how.",
             );
             b.gap();
         }
+        let file = self.steps_file();
+        b.add(
+            w,
+            Look::Plain,
+            &format!("Everything to do, ready to copy: {file}"),
+        );
+        b.gap();
         b.add(w, Look::Bold, "Does it work from outside?");
         match &self.checks {
             None => b.add(w, Look::Plain, "  Checking ..."),
@@ -524,11 +542,5 @@ impl App {
                 "  - Give your proxy its settings, see \"Show everything to do\".",
             );
         }
-        b.gap();
-        b.add(
-            w,
-            Look::Plain,
-            &format!("All of it, ready to copy: {}", self.steps_file()),
-        );
     }
 }

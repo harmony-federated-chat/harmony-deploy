@@ -14,6 +14,7 @@ use harmony_deploy::proxy::{Kind, Proxy, Software};
 use harmony_deploy::{Error, Result, apply::apply, local, net, render, report};
 
 mod engine;
+mod launch;
 mod maintain;
 
 /// Where a stack goes without `--dir`. An existing one stays where it is, also when somebody
@@ -29,7 +30,12 @@ fn default_dir(opt: &Path) -> PathBuf {
 
 /// Sets up a Harmony server. It writes plain compose files that you own.
 #[derive(Parser)]
-#[command(version)]
+#[command(
+    version,
+    after_help = "Without a command it starts a wizard that asks for everything. The answers of `init` can be \
+                  given to it as flags and variables too, for example: harmony-deploy --domain \
+                  chat.example.org"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Cmd,
@@ -381,12 +387,11 @@ impl Given {
 }
 
 fn main() -> ExitCode {
-    let done = match Cli::parse().command {
-        Cmd::Init(init) => run(*init),
-        Cmd::Backup(args) => maintain::backup(args),
-        Cmd::Restore(args) => maintain::restore(args),
-        Cmd::Upgrade(args) => maintain::upgrade(args),
-        Cmd::Reset(args) => maintain::reset(args),
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let done = if launch::is_for_wizard(&args) {
+        launch::run()
+    } else {
+        command(Cli::parse().command)
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -394,6 +399,16 @@ fn main() -> ExitCode {
             eprintln!("{e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn command(command: Cmd) -> Result<()> {
+    match command {
+        Cmd::Init(init) => run(*init),
+        Cmd::Backup(args) => maintain::backup(args),
+        Cmd::Restore(args) => maintain::restore(args),
+        Cmd::Upgrade(args) => maintain::upgrade(args),
+        Cmd::Reset(args) => maintain::reset(args),
     }
 }
 

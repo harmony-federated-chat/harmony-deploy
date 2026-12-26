@@ -1,0 +1,24 @@
+ First, the firewall                                              Harmony setup
+
+ The files are written, and the server is not started yet.
+
+ To copy the commands: /opt/harmony/next-steps.txt
+
+ FIRST, before the server starts: let only your proxy (192.168.1.2) reach ports
+ 8080 and 1411. Anybody else who does can pretend to be somebody else, and at
+ the first start can become the administrator. Docker goes past ufw and
+ firewalld, so it needs rules of its own (as root, with docker running; put
+ them where they run after each start of docker):
+   iptables -I DOCKER-USER -p tcp -m conntrack --ctstate DNAT --ctdir ORIGINAL
+   --ctorigdst 192.168.1.5 --ctorigdstport 8080 -j DROP
+   iptables -I DOCKER-USER -s 192.168.1.2 -p tcp -m conntrack --ctstate DNAT
+   --ctdir ORIGINAL --ctorigdst 192.168.1.5 --ctorigdstport 8080 -j RETURN
+   iptables -I DOCKER-USER -p tcp -m conntrack --ctstate DNAT --ctdir ORIGINAL
+   --ctorigdst 192.168.1.5 --ctorigdstport 1411 -j DROP
+   iptables -I DOCKER-USER -s 192.168.1.2 -p tcp -m conntrack --ctstate DNAT
+   --ctdir ORIGINAL --ctorigdst 192.168.1.5 --ctorigdstport 1411 -j RETURN
+ -- 4 more lines below --
+ > Do not start it now
+   The rules are in place, start the server
+
+ Up/Down read   Tab next choice   Enter do it   Esc back   Ctrl-C leave

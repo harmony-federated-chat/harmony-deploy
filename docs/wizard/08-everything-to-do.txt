@@ -1,0 +1,24 @@
+ Everything to do                                                 Harmony setup
+
+ To copy from: /opt/harmony/next-steps.txt
+
+ DNS records (type A) to make at your domain provider:
+   chat.example.org                   203.0.113.10
+   auth.chat.example.org              203.0.113.10
+   turn.chat.example.org              203.0.113.10
+   Only type A: the server has no IPv6 yet. Remove AAAA records of these names,
+   they break the certificate or make all visitors look like one.
+   When 203.0.113.10 changes (most home connections), change the records and
+   run init again with the new --public-ips. Until then voice does not work
+   from outside. Better: give
+   --public-ips a name that follows the address (dynamic DNS).
+ Ports to open in the firewall, and to forward in the router if there is one:
+   80/tcp                             certificates, redirect to HTTPS
+   443/tcp                            web client, API, sign-in
+   443/udp                            the same over HTTP/3 (optional)
+   7882/udp                           voice and video
+   7882/tcp                           voice and video without UDP
+ -- 10 more lines below --
+ > Back
+
+ Up/Down read   Tab next choice   Enter do it   Esc back   Ctrl-C leave

@@ -1,0 +1,24 @@
+ Is this right?                                                   Harmony setup
+
+     from the command line
+   Your email address           admin@example.org
+   Web traffic goes through     Harmony's own web server
+   Voice and video              Yes, for everybody
+   Public address               203.0.113.10
+   Web port (HTTP)              80
+   Web port (HTTPS)             443
+   Name for sign-in             auth.chat.example.org
+   Name of the website          chat.example.org
+   Name of the voice helper     turn.chat.example.org
+   Certificate for the helper   caddy
+   Voice port                   7000
+   Port of the helper           3478
+   Encrypted helper port        5349
+   Inner network for voice      10.213.77.0/24
+   Invited people can join      Yes
+ > Where the data is kept       In the folder
+     Messages, files and accounts.
+   Name of the stack            harmony
+   Version of Harmony           ghcr.io/harmony-federated-chat/harmony-server:m
+ -- 5 more lines below --
+ Up/Down choose   Enter change or go on   Esc back   Ctrl-C leave

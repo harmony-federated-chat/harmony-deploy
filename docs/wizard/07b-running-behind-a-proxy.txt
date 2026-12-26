@@ -1,0 +1,24 @@
+ Your server is running                                           Harmony setup
+
+ Open this link to become the administrator (it works once):
+ https://auth.chat.example.org/lc/AbCdEf0123456789
+ It opens once the website answers. You see it again when you finish.
+
+ Everything to do, ready to copy: /opt/harmony/next-steps.txt
+
+ Does it work from outside?
+   [not yet] chat.example.org: no record yet; it should be 203.0.113.10
+   [not yet] auth.chat.example.org: no record yet; it should be 203.0.113.10
+   [not yet] turn.chat.example.org: no record yet; it should be 203.0.113.10
+   [?]       The website: open https://chat.example.org in a browser
+   [?]       Sign-in: open https://auth.chat.example.org in a browser
+   [?]       Voice: try a call from a phone that is not on your own network
+
+ If something is not ready yet:
+   - Make the DNS records at your domain provider. New ones can take an hour.
+ -- 3 more lines below --
+ > Finish
+   Check again
+   Show everything to do
+
+ Up/Down read   Tab next choice   Enter do it   Esc back   Ctrl-C leave

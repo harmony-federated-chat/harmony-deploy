@@ -1,0 +1,24 @@
+ Leave the wizard?                                                Harmony setup
+
+ Nothing has been written. Your answers are remembered, so you can go on later:
+ just run harmony-deploy again.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ > Leave
+   Stay
+
+ Up/Down choose   Enter go on   Esc stay
