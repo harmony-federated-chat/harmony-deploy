@@ -502,3 +502,92 @@ fn broken_and_newer_backups_are_refused() {
     let third = e.tmp.path().join("third");
     restore(&e, &third, &backup, &[]).bad(&["login ghcr.io"]);
 }
+
+const PINNED: &str = "ghcr.io/harmony-federated-chat/harmony-server:main@sha256:";
+
+#[test]
+fn an_upgrade_pins_the_new_version() {
+    let e = Env::new();
+    let one = "1".repeat(64);
+    let three = "3".repeat(64);
+    // The same version: only its digest is noted, and nothing is stopped.
+    e.run("upgrade", &["--yes"])
+        .good()
+        .says(&["nothing to upgrade", &one]);
+    assert!(
+        e.read(".env")
+            .contains(&format!("HARMONY_IMAGE={PINNED}{one}\n"))
+    );
+    assert!(e.backups().is_empty() && !e.log().contains("stop c"));
+    // The tag has a new one.
+    e.state("newer", &format!("{MAIN} sha256:three sha256:{three} 8\n"));
+    e.run("upgrade", &[]).bad(&["--yes", &one, &three]);
+    assert_eq!(e.read("data/postgres/db"), "7 hello");
+    let out = e.run("upgrade", &["--yes"]).good();
+    out.says(&["The new version is running", "harmony-backup-"]);
+    has_server(&e.dir(), "8 hello");
+    for file in [".env", "harmony-deploy.toml"] {
+        assert!(e.read(file).contains(&format!("{PINNED}{three}")), "{file}");
+    }
+    assert_eq!(e.backups().len(), 1);
+    assert!(!e.dir().join(".harmony-deploy-trial.yaml").exists());
+    // `init` with the tag keeps the version.
+    let out = e.run("init", &["--yes", "--image", MAIN]).good();
+    assert!(out.text.contains("Nothing to change"), "{}", out.text);
+}
+
+#[test]
+fn a_version_that_does_not_come_up_is_taken_back() {
+    let e = Env::new();
+    e.state(
+        "images",
+        &format!(
+            "{MAIN} sha256:one sha256:{} 7\nx/broken:3 sha256:three - broken\nx/old:1 sha256:old - 5\n",
+            "1".repeat(64)
+        ),
+    );
+    e.state("fails", "-q x/");
+    let out = e.run("upgrade", &["--yes", "--image", "x/broken:3"]);
+    out.bad(&["old version is running again", "rm -rf", "main@sha256:1"]);
+    has_server(&e.dir(), "7 hello");
+    assert!(e.read(".env").contains(&format!("HARMONY_IMAGE={PINNED}1")));
+    assert!(e.fake().join("stack").exists());
+    e.run("upgrade", &["--yes", "--image", "x/old:1"])
+        .bad(&["old version is running again"]);
+    has_server(&e.dir(), "7 hello");
+}
+
+#[test]
+fn an_upgrade_that_cannot_begin_leaves_the_server_open() {
+    let e = Env::new();
+    e.state("fails", "pg_dump");
+    let new = ["--yes", "--image", "x/new:2"];
+    e.run("upgrade", &new).bad(&["not begun", "runs as before"]);
+    assert!(e.log().contains("start c2 c3"));
+    assert!(!e.read(".env").contains("x/new"));
+    e.state("fails", "");
+    e.state("private", "x/new:3");
+    e.run("upgrade", &["--yes", "--image", "x/new:3"])
+        .bad(&["login docker.io", "Nothing was changed"]);
+    e.state("stopped", "harmony");
+    e.run("upgrade", &new)
+        .bad(&["not running", "compose up -d"]);
+    e.state("stopped", "");
+    let env = e.read(".env").replace("TURN_PORT=3478", "TURN_PORT=3479");
+    e.write(".env", &env);
+    e.run("upgrade", &new).bad(&["You edited .env", "init"]);
+}
+
+/// Once people may have used the new version, only they decide what is lost.
+#[test]
+fn an_open_server_is_not_taken_back() {
+    let e = Env::new();
+    e.state("fails-open", "yes");
+    let out = e.run("upgrade", &["--yes", "--image", "x/new:2"]);
+    out.bad(&[
+        "nothing was put back",
+        "harmony-deploy restore",
+        "harmony-backup-",
+    ]);
+    assert_eq!(e.read("data/postgres/db"), "9 hello");
+}

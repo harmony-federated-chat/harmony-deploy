@@ -204,6 +204,29 @@ Restoring needs room for the data next to the old one, with named volumes three 
 
 Try it once before you need it, on another machine or in a virtual one.
 
+## Upgrade
+
+```sh
+harmony-deploy upgrade                       # the newest of the tag in use
+harmony-deploy upgrade --image ghcr.io/harmony-federated-chat/harmony-server:v1.2.0
+```
+
+It fetches the new image, shows from what to what, and asks (`--yes` does not). Then it closes the server, makes a
+[backup](#backup) and starts the new version closed to everybody, while it makes its changes to the database.
+
+- **It comes up:** the server opens again.
+- **It does not come up:** the old version is put back with the data from before. Nobody could write in between, so
+  nothing is lost.
+- **Something goes wrong after it has opened:** people may have written, so the tool stops and says what you can run.
+  Going back is `harmony-deploy restore` with the backup, and loses what was written since.
+
+A newer harmony-deploy also brings newer versions of Pocket ID, PostgreSQL, Caddy and coturn; `upgrade` takes them along.
+A large database may need more time than 15 minutes: `--timeout 60`.
+
+A tag such as `main` moves, so `init --up` and `upgrade` write down the exact version behind it
+(`...:main@sha256:...`), and it changes only with `upgrade`. When an image cannot be fetched because its registry wants a
+login, the output has the command.
+
 ## Files
 
 | In the stack's folder | |
@@ -263,11 +286,8 @@ when it points to this machine, docker gives all visitors over IPv6 one address 
 - Harmony and its database do not start when a folder in `data/` is missing, for example because a disk is not mounted.
 - **Rootless podman** may not use ports below 1024: `sudo sysctl net.ipv4.ip_unprivileged_port_start=80`, and put it in
   `/etc/sysctl.d/` to keep it. The files in `data/` belong to the containers' users; `podman unshare` lets you reach them.
-- The server image is `ghcr.io/harmony-federated-chat/harmony-server:main` until there are releases. That tag moves, so
-  give the exact one: `docker pull` it, then
-  `docker image inspect --format '{{index .RepoDigests 0}}' ghcr.io/harmony-federated-chat/harmony-server:main` prints
-  what goes in `--image`. `--up` never fetches a newer image for a tag that is already there. To upgrade, make a backup
-  and run `init` with the new image. While the image is private, log in first: `docker login ghcr.io`.
+- The server image is `ghcr.io/harmony-federated-chat/harmony-server:main` until there are releases. While it is private,
+  log in first: `docker login ghcr.io`. See [Upgrade](#upgrade) for newer versions.
 - Sign-in codes by email need a mail server: sign in on `https://auth.example.org` as the administrator and fill in
   Application Configuration, Email.
 - As a container: `podman run --rm -it -v /opt/harmony:/out:z <image> init --project harmony ...` with an image

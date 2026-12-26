@@ -34,8 +34,8 @@ SERVICES = {"c1": "postgres", "c2": "harmony", "c3": "pocket-id", "c4": "caddy"}
 def images(): return [l.split() for l in read("images").splitlines() if l.strip()]
 def image(name):
     for i in images():
-        tag_digest = f"{i[0]}@{i[2]}"; bare = i[0].rsplit(":", 1)[0] + "@" + i[2]
-        if name in (i[0], i[1], tag_digest, bare): return i
+        if name in (i[0], i[1]): return i
+        if "@" in name and i[2] == name.split("@")[1]: return i
 def env_image():
     m = re.search(r"^HARMONY_IMAGE=(.*)$", open(f"{stack}/.env").read(), re.M)
     return m.group(1)
@@ -78,7 +78,7 @@ elif args[0] == "pull":
     if args[-1] in read("private").split(): die("Error response from daemon: denied")
     new = read("newer")  # what the registry has now
     if new:
-        write("images", "".join(l + "\n" for l in read("images").splitlines()).replace(args[-1] + " ", "old:tag ") + new)
+        write("images", "".join(l + "\n" for l in read("images").splitlines()).replace(args[-1] + " ", args[-1].rsplit(":", 1)[0] + ":old ") + new)
         write("newer", "")
 elif args[0] == "exec":
     rest = [a for a in args[1:] if a != "-i"]

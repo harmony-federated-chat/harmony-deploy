@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::Args;
-use harmony_deploy::ops::{Context, Progress, backup, restore, size};
+use harmony_deploy::ops::{Context, Progress, backup, restore, size, upgrade};
 use harmony_deploy::{Error, Result};
 
 #[derive(Args)]
@@ -53,6 +53,22 @@ pub struct Restore {
     /// Another image for Harmony than the one in the backup
     #[arg(long)]
     image: Option<String>,
+    #[command(flatten)]
+    patience: Patience,
+}
+
+/// Brings the server to a new version. It makes a backup first, and when the new version does not
+/// come up, it puts the old one back.
+#[derive(Args)]
+pub struct Upgrade {
+    #[command(flatten)]
+    common: Common,
+    /// The new version [default: the newest of the tag in use]
+    #[arg(long)]
+    image: Option<String>,
+    /// Do not ask
+    #[arg(long, short)]
+    yes: bool,
     #[command(flatten)]
     patience: Patience,
 }
@@ -218,4 +234,53 @@ fn ask(question: &str, without: &str) -> Result<String> {
         .read_line(&mut line)
         .map_err(|e| Error(format!("Could not read your answer: {e}")))?;
     Ok(line)
+}
+
+pub fn upgrade(args: Upgrade) -> Result<()> {
+    with(&args.common, args.patience.get(), |cx, dir| {
+        let offer = upgrade::check(cx, dir, args.image.as_deref())?;
+        println!(
+            "From {} ({})\nto   {} ({})",
+            offer.from.image, offer.from.about, offer.to.image, offer.to.about
+        );
+        if offer.up_to_date {
+            upgrade::run(cx, &offer)?;
+            println!("This is the version that is running. There is nothing to upgrade.");
+            return Ok(());
+        }
+        println!("Files that change: {}", offer.changed_files().join(", "));
+        if !args.yes {
+            println!(
+                "\nThe server is away while it makes a backup and starts the new version: usually a \
+                 minute or two, longer with much data."
+            );
+            let typed = ask(
+                "Upgrade now? [y/N] ",
+                "Add --yes to upgrade without a question.",
+            )?;
+            if !matches!(typed.trim().to_lowercase().as_str(), "y" | "yes") {
+                return Err(Error("Nothing was changed.".into()));
+            }
+        }
+        let done = upgrade::run(cx, &offer)?;
+        println!("The new version is running.");
+        if let Some(backup) = done.backup {
+            println!(
+                "The backup from before is {}. Going back to it loses everything written since.",
+                backup.display()
+            );
+        }
+        Ok(())
+    })
+}
+
+/// The exact version for `init`, see [`upgrade::pin`].
+pub fn pin(dir: &Path, image: &str, start: bool, engine: Option<&str>) -> Result<String> {
+    let cx = Context {
+        engine,
+        cancel: &CANCEL,
+        progress: &|_| {},
+        patience: Duration::ZERO,
+    };
+    upgrade::pin(&cx, dir, image, start)
 }

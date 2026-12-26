@@ -41,6 +41,7 @@ enum Cmd {
     Init(Box<Init>),
     Backup(maintain::Backup),
     Restore(maintain::Restore),
+    Upgrade(maintain::Upgrade),
 }
 
 #[derive(Args)]
@@ -383,6 +384,7 @@ fn main() -> ExitCode {
         Cmd::Init(init) => run(*init),
         Cmd::Backup(args) => maintain::backup(args),
         Cmd::Restore(args) => maintain::restore(args),
+        Cmd::Upgrade(args) => maintain::upgrade(args),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -433,6 +435,11 @@ fn run(mut init: Init) -> Result<()> {
         answers.voice.public_ips.push(ip.to_string());
     }
 
+    let moving = answers.image.clone();
+    answers.image = maintain::pin(&dir, &moving, init.up, init.engine.as_deref())?;
+    if init.up && answers.image != moving {
+        println!("The version is {}.", answers.image);
+    }
     let allow = Allow {
         change_domain: init.change_domain,
     };
