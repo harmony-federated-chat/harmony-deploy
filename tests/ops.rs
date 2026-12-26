@@ -1,0 +1,313 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `backup`, `restore` and `upgrade` as an administrator runs them, with `engine.py` instead of
+//! docker. What a real engine does with them is in `scripts/smoke-backup.sh`.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use tempfile::TempDir;
+
+struct Env {
+    tmp: TempDir,
+}
+
+struct Out {
+    ok: bool,
+    text: String,
+}
+
+impl Out {
+    #[track_caller]
+    fn good(self) -> Self {
+        assert!(self.ok, "{}", self.text);
+        self
+    }
+    #[track_caller]
+    fn bad(self, parts: &[&str]) -> Self {
+        assert!(!self.ok, "{}", self.text);
+        self.says(parts)
+    }
+    #[track_caller]
+    fn says(self, parts: &[&str]) -> Self {
+        for part in parts {
+            assert!(self.text.contains(part), "no {part:?} in:\n{}", self.text);
+        }
+        self
+    }
+}
+
+const MAIN: &str = "ghcr.io/harmony-federated-chat/harmony-server:main";
+
+impl Env {
+    /// A server that runs, with something in it.
+    fn new() -> Self {
+        let e = Self {
+            tmp: TempDir::new().unwrap(),
+        };
+        fs::create_dir(e.fake()).unwrap();
+        e.state(
+            "images",
+            &format!("{MAIN} sha256:one sha256:d1 7\nx/new:2 sha256:two sha256:d2 9\n"),
+        );
+        e.run(
+            "init",
+            &[
+                "--yes",
+                "--domain",
+                "example.org",
+                "--admin-email",
+                "a@example.org",
+                "--public-ips",
+                "203.0.113.10",
+            ],
+        )
+        .good();
+        e.write("data/postgres/db", "7 hello");
+        e.write("data/harmony/server-key.pem", "the key");
+        e.write("data/pocket-id/pocket-id.db", "SQLite passkeys");
+        e.write("data/pocket-id/pocket-id.db-wal", "newest passkey");
+        e.write("compose.override.yaml", "# mine\n");
+        e.state("stack", e.dir().to_str().unwrap());
+        e
+    }
+    fn fake(&self) -> PathBuf {
+        self.tmp.path().join("fake")
+    }
+    fn dir(&self) -> PathBuf {
+        self.tmp.path().join("harmony")
+    }
+    fn state(&self, name: &str, text: &str) {
+        fs::write(self.fake().join(name), text).unwrap();
+    }
+    fn write(&self, name: &str, text: &str) {
+        fs::write(self.dir().join(name), text).unwrap();
+    }
+    #[track_caller]
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.dir().join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
+    }
+    fn command(&self, what: &str, dir: &Path, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_harmony-deploy"));
+        c.arg(what).arg("--dir").arg(dir).args(args);
+        if what != "init" {
+            let engine = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/engine.py");
+            c.args(["--engine", engine]).env("FAKE", self.fake());
+        }
+        c.stdin(Stdio::null());
+        c
+    }
+    fn run(&self, what: &str, args: &[&str]) -> Out {
+        self.run_in(what, &self.dir(), args)
+    }
+    fn run_in(&self, what: &str, dir: &Path, args: &[&str]) -> Out {
+        let out = self.command(what, dir, args).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        for key in [
+            "POSTGRES_PASSWORD",
+            "POCKET_ID_ENCRYPTION_KEY",
+            "POCKET_ID_API_KEY",
+        ] {
+            let env = fs::read_to_string(self.dir().join(".env")).unwrap_or_default();
+            let value = env.lines().find_map(|l| l.strip_prefix(&format!("{key}=")));
+            if let Some(value) = value.filter(|_| what != "init") {
+                assert!(!text.contains(value), "{key} was shown");
+                assert!(!self.log().contains(value), "{key} was on a command line");
+            }
+        }
+        Out {
+            ok: out.status.success(),
+            text,
+        }
+    }
+    fn log(&self) -> String {
+        fs::read_to_string(self.fake().join("log")).unwrap_or_default()
+    }
+    fn backups(&self) -> Vec<PathBuf> {
+        files(&self.dir().join("backups"))
+    }
+    fn backup(&self) -> PathBuf {
+        let before = self.backups();
+        self.run("backup", &[]).good();
+        self.backups()
+            .into_iter()
+            .find(|b| !before.contains(b))
+            .unwrap()
+    }
+    /// Makes the names one day older, as if the backups were from another day.
+    fn yesterday(&self) {
+        for (n, b) in self.backups().iter().enumerate() {
+            let to = b.with_file_name(format!("harmony-backup-2020-01-0{}T00-00-00Z.tar", n + 1));
+            fs::rename(b, to).unwrap();
+        }
+    }
+}
+
+fn files(dir: &Path) -> Vec<PathBuf> {
+    let mut all: Vec<_> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .map(|e| e.unwrap().path())
+        .collect();
+    all.sort();
+    all
+}
+
+fn names(tar: &Path) -> Vec<String> {
+    let out = Command::new("tar").arg("tf").arg(tar).output().unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn a_backup_has_everything_and_is_private() {
+    let e = Env::new();
+    let out = e
+        .run("backup", &[])
+        .good()
+        .says(&["secrets", "another machine"]);
+    let backup = &e.backups()[0];
+    assert!(out.text.contains(backup.to_str().unwrap()), "{}", out.text);
+    assert_eq!(
+        fs::metadata(backup).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let names = names(backup);
+    for name in [
+        "files/.env",
+        "files/compose.yaml",
+        "files/compose.override.yaml",
+        "files/harmony-deploy.toml",
+        "files/config/caddy/Caddyfile",
+        "database.dump",
+        "harmony.tar",
+        "pocket-id.tar",
+        "manifest.toml",
+    ] {
+        assert!(names.contains(&name.to_owned()), "no {name} in {names:?}");
+    }
+    assert!(!names.iter().any(|n| n.contains("backups")));
+}
+
+#[test]
+fn a_backup_that_fails_leaves_nothing() {
+    for (call, says) in [
+        ("pg_dump", "failed"),
+        ("/dev/null", "read back"),
+        ("/tmp/copy", "failed"),
+        ("ps -a", "failed"),
+    ] {
+        let e = Env::new();
+        e.state("fails", call);
+        e.run("backup", &[]).bad(&[says]);
+        assert_eq!(e.backups(), Vec::<PathBuf>::new(), "{call}");
+    }
+}
+
+#[test]
+fn a_backup_says_what_does_not_run() {
+    let e = Env::new();
+    e.state("stopped", "postgres");
+    e.run("backup", &[])
+        .bad(&["database is not running", "compose up -d"]);
+    fs::remove_file(e.fake().join("stack")).unwrap();
+    e.run("backup", &[])
+        .bad(&["not started", "sudo", "compose up -d"]);
+    e.state("stack", "/another/folder");
+    e.run("backup", &[]).bad(&["/another/folder"]);
+    let nothing = e.tmp.path().join("nothing");
+    e.run_in("backup", &nothing, &[])
+        .bad(&["no Harmony server", "--dir"]);
+    // A disk that is not there is not made into a folder.
+    let away = e.tmp.path().join("away");
+    e.state("stack", e.dir().to_str().unwrap());
+    e.state("stopped", "");
+    e.run("backup", &["--to", away.to_str().unwrap()])
+        .bad(&["not mounted"]);
+    assert!(!away.exists());
+}
+
+#[test]
+fn keep_removes_only_own_backups() {
+    let e = Env::new();
+    let to = e.tmp.path().join("elsewhere");
+    fs::create_dir(&to).unwrap();
+    let args = ["--to", to.to_str().unwrap(), "--keep", "2"];
+    e.run("backup", &[]).good();
+    let one = fs::read(&e.backups()[0]).unwrap();
+    let day = |n: u32| to.join(format!("harmony-backup-2020-01-0{n}T00-00-00Z.tar"));
+    // Two of ours, one of another server, one that is broken, and files of other people.
+    fs::write(day(1), &one).unwrap();
+    fs::write(day(2), &one).unwrap();
+    let other = e.tmp.path().join("other");
+    fs::create_dir(&other).unwrap();
+    let run = |args: &[&str]| assert!(Command::new("tar").args(args).status().unwrap().success());
+    fs::write(e.tmp.path().join("one.tar"), &one).unwrap();
+    run(&[
+        "xf",
+        e.tmp.path().join("one.tar").to_str().unwrap(),
+        "-C",
+        other.to_str().unwrap(),
+    ]);
+    let manifest = fs::read_to_string(other.join("manifest.toml")).unwrap();
+    fs::write(
+        other.join("manifest.toml"),
+        manifest.replace("example.org", "example.net"),
+    )
+    .unwrap();
+    run(&[
+        "cf",
+        day(3).to_str().unwrap(),
+        "-C",
+        other.to_str().unwrap(),
+        "manifest.toml",
+    ]);
+    fs::write(day(4), &one[..one.len() / 2]).unwrap();
+    fs::write(to.join("harmony-backup-old.tar"), &one).unwrap();
+    fs::write(
+        to.join("harmony-backup-2020-01-05T00-00-00Z.tar.unfinished"),
+        "x",
+    )
+    .unwrap();
+    let out = e.run("backup", &args).good();
+    assert!(out.text.contains("2020-01-01"), "{}", out.text);
+    let left = files(&to);
+    assert!(!day(1).exists() && day(2).exists() && day(3).exists() && day(4).exists());
+    assert_eq!(left.len(), 5, "{left:?}");
+    e.run("backup", &["--keep", "0"]).bad(&[]);
+}
+
+#[test]
+fn ctrl_c_during_a_backup() {
+    let e = Env::new();
+    e.state("hangs", "pg_dump");
+    let mut c = e.command("backup", &e.dir(), &[]);
+    let child = c
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    while !e.log().contains("pg_dump") {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(e.backups().len(), 1);
+    let kill = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status();
+    assert!(kill.unwrap().success());
+    let out = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && text.contains("Stopped. No backup was made."),
+        "{text}"
+    );
+    assert_eq!(e.backups(), Vec::<PathBuf>::new());
+}

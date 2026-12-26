@@ -10,7 +10,7 @@ Sets up a Harmony server on your own machine: the server with its web client, si
 into a folder that you own. It needs no Docker socket, and you can stop using it at any time.
 Part of [harmony-federated-chat](https://github.com/harmony-federated-chat).
 
-> **Early.** Setting up works. Upgrades, backups and a check of your DNS and firewall are not built yet.
+> **Early.** Setting up works. A check of your DNS and firewall is not built yet.
 
 ## Set up a server
 
@@ -141,6 +141,49 @@ connects again.
   as certbot does, in `live/npm-<number>/` in the folder it has as `/etc/letsencrypt`.
 - An answer that would have no effect with the chosen kind is refused.
 
+## Backup
+
+```sh
+harmony-deploy backup
+```
+
+This makes one file in `backups/` in the stack's folder with everything that brings the server back, also on another
+machine: the database with messages and uploads, the server's key, accounts and passkeys, `.env`, your answers and your
+own compose and env files. The server keeps running. The file is read back before it gets its name, so a file called
+`harmony-backup-<date>.tar` is complete.
+
+**It holds all secrets**: whoever has the file has the server. Only you may read it. Keep a copy on another machine; one
+on the same disk does not help when the disk breaks.
+
+- `--to /mnt/backup` puts it in another folder, which has to exist.
+- `--keep 14` removes this server's older backups in that folder afterwards, except the newest 14. It removes nothing else.
+- Not in it: the certificates (Caddy gets new ones), a proxy of your own, and folders you mounted yourself.
+- It needs docker or podman, as the user the server runs as.
+
+Every night, with cron (`crontab -e`):
+
+```
+17 3 * * * /usr/local/bin/harmony-deploy backup --dir /opt/harmony --keep 14 >/tmp/harmony-backup.log 2>&1 || cat /tmp/harmony-backup.log
+```
+
+Or with systemd, `/etc/systemd/system/harmony-backup.service` and `harmony-backup.timer`
+(`systemctl enable --now harmony-backup.timer`):
+
+```ini
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/harmony-deploy backup --dir /opt/harmony --keep 14
+```
+
+```ini
+[Timer]
+OnCalendar=03:17
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
 ## Files
 
 | In the stack's folder | |
@@ -151,6 +194,7 @@ connects again.
 | `config/` | Configuration of Caddy and coturn. |
 | `proxy/` | For a proxy of your own: snippets, and what to do with them. Copies in your proxy do not follow by themselves. |
 | `data/` | `postgres`, `harmony` (the server's key), `pocket-id`, `caddy` (certificates), `coturn`. |
+| `backups/` | What `harmony-deploy backup` made. Holds all secrets. |
 | `compose.override.yaml` | Yours, for additions such as more Harmony settings. Never touched. With `--proxy container` the services have other names; `init` tells you what to change in it. |
 
 You can run `init` as often as you like. Secrets are made once and kept. Files you edited are left alone: when there is

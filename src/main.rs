@@ -14,6 +14,7 @@ use harmony_deploy::proxy::{Kind, Proxy, Software};
 use harmony_deploy::{Error, Result, apply::apply, net, render, report};
 
 mod engine;
+mod maintain;
 
 /// Where a stack goes without `--dir`. An existing one stays where it is, also when somebody
 /// makes `/opt/stacks` (the folder of Dockge) later.
@@ -38,6 +39,7 @@ struct Cli {
 enum Cmd {
     /// Write the files of a server into a folder, or bring them up to date. Safe to run again.
     Init(Box<Init>),
+    Backup(maintain::Backup),
 }
 
 #[derive(Args)]
@@ -376,8 +378,11 @@ impl Given {
 }
 
 fn main() -> ExitCode {
-    let Cmd::Init(init) = Cli::parse().command;
-    match run(*init) {
+    let done = match Cli::parse().command {
+        Cmd::Init(init) => run(*init),
+        Cmd::Backup(args) => maintain::backup(args),
+    };
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");

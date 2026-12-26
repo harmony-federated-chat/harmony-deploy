@@ -4,12 +4,14 @@
 //! The engine of harmony-deploy: [`answers`] are validated, [`plan`] turns them into the files
 //! of a folder and compares those with what is there, [`apply`] writes. Nothing here prints or
 //! asks, so a command line and a terminal UI can both drive it. [`report`] has the texts.
+//! [`ops`] has what is done with a server that is there: backup, restore, upgrade.
 
 pub mod answers;
 pub mod apply;
 pub mod env_file;
 pub mod managed;
 pub mod net;
+pub mod ops;
 pub mod plan;
 pub mod proxy;
 pub mod render;

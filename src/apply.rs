@@ -15,7 +15,7 @@ use crate::{Error, Result, io_error};
 pub(crate) const UNFINISHED: &str = ".harmony-deploy-tmp";
 
 /// A user and group id.
-type Owner = Option<(u32, u32)>;
+pub(crate) type Owner = Option<(u32, u32)>;
 
 pub fn apply(plan: &Plan) -> Result<()> {
     if plan.new_folder {
@@ -31,9 +31,15 @@ pub fn apply(plan: &Plan) -> Result<()> {
             }
         })?;
     }
-    // Run with sudo, the files still belong to the person who owns the folder.
+    let _lock = lock_folder(&plan.dir)?;
+    write_files(plan)
+}
+
+/// For whoever holds the folder's lock.
+pub(crate) fn write_files(plan: &Plan) -> Result<()> {
+    check_unchanged(plan)?;
     let folder = fs::metadata(&plan.dir).map_err(|e| io_error("open", &plan.dir, &e))?;
-    let _lock = lock(plan)?;
+    // Run with sudo, the files still belong to the person who owns the folder.
     let owner = is_root().then(|| (folder.uid(), folder.gid()));
 
     // `.env` comes first: with it the folder is ours. Then the data folders, so that they are
@@ -59,21 +65,22 @@ pub fn apply(plan: &Plan) -> Result<()> {
     Ok(())
 }
 
-/// Keeps other runs out until the returned file is closed, and refuses when something is not as
-/// it was when the plan was made.
-fn lock(plan: &Plan) -> Result<File> {
-    let folder = File::open(&plan.dir).map_err(|e| io_error("open", &plan.dir, &e))?;
+/// Keeps other runs out until the returned file is closed.
+pub(crate) fn lock_folder(dir: &Path) -> Result<File> {
+    let folder = File::open(dir).map_err(|e| io_error("open", dir, &e))?;
     match folder.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => {
-            return Err(Error(format!(
-                "Another harmony-deploy is writing to {}. Nothing was written. Run again when it \
-                 is done.",
-                plan.dir.display()
-            )));
-        }
-        Err(TryLockError::Error(e)) => return Err(io_error("lock", &plan.dir, &e)),
+        Ok(()) => Ok(folder),
+        Err(TryLockError::WouldBlock) => Err(Error(format!(
+            "Another harmony-deploy is writing to {}. Nothing was written. Run again when it is \
+             done.",
+            dir.display()
+        ))),
+        Err(TryLockError::Error(e)) => Err(io_error("lock", dir, &e)),
     }
+}
+
+/// Refuses when something is not as it was when the plan was made.
+fn check_unchanged(plan: &Plan) -> Result<()> {
     for file in &plan.files {
         let path = plan.dir.join(file.path);
         let now = match fs::read_to_string(&path) {
@@ -88,7 +95,7 @@ fn lock(plan: &Plan) -> Result<File> {
             )));
         }
     }
-    Ok(folder)
+    Ok(())
 }
 
 /// Whether this process is root.
@@ -96,7 +103,7 @@ pub fn is_root() -> bool {
     fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
 }
 
-fn make_dirs(base: &Path, relative: &Path, mode: u32, owner: Owner) -> Result<()> {
+pub(crate) fn make_dirs(base: &Path, relative: &Path, mode: u32, owner: Owner) -> Result<()> {
     let mut path = base.to_owned();
     for part in relative.components() {
         path.push(part);
@@ -113,7 +120,7 @@ fn make_dirs(base: &Path, relative: &Path, mode: u32, owner: Owner) -> Result<()
     Ok(())
 }
 
-fn give(path: &Path, owner: Owner) -> Result<()> {
+pub(crate) fn give(path: &Path, owner: Owner) -> Result<()> {
     match owner {
         Some((uid, gid)) => {
             chown(path, Some(uid), Some(gid)).map_err(|e| io_error("set the owner of", path, &e))

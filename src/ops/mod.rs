@@ -1,0 +1,278 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! What is done with a server that is there: [`backup`], [`restore`] and [`upgrade`]. Like the
+//! rest of the library this prints nothing and asks nothing: what happens is told through
+//! [`Context::progress`], and [`Context::cancel`] stops it at a safe point.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::answers::Storage;
+use crate::plan::{project_of, read};
+use crate::{Error, Result, apply, env_file, managed, render, secrets};
+
+pub mod archive;
+pub mod backup;
+pub mod engine;
+pub mod restore;
+pub mod upgrade;
+
+use engine::{Container, Engine};
+
+/// What somebody at the screen wants to know while it runs.
+pub enum Progress<'a> {
+    /// What is done now.
+    Step(&'a str),
+    /// How far a long copy is, of about how much.
+    Bytes { done: u64, about: u64 },
+}
+
+/// How the work is done, for all of `ops`.
+#[derive(Clone, Copy)]
+pub struct Context<'a> {
+    /// docker, podman or a path. Without it, the one that has the stack is used.
+    pub engine: Option<&'a str>,
+    /// Set it to stop. What was begun is undone or finished first.
+    pub cancel: &'a AtomicBool,
+    pub progress: &'a (dyn Fn(Progress<'_>) + Sync),
+    /// How long a server may take to come up. Changes to a large database take a while.
+    pub patience: Duration,
+}
+
+impl Context<'_> {
+    pub(crate) fn step(&self, text: &str) {
+        (self.progress)(Progress::Step(text));
+    }
+
+    pub(crate) fn check_cancel(&self) -> Result<()> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(Error("Stopped.".into()));
+        }
+        Ok(())
+    }
+}
+
+/// A folder with a server of ours.
+pub struct Stack {
+    pub dir: PathBuf,
+    pub project: String,
+    pub domain: String,
+    pub storage: Storage,
+    pub(crate) env: BTreeMap<String, String>,
+    pub(crate) compose: String,
+}
+
+impl Stack {
+    pub fn open(dir: &Path) -> Result<Self> {
+        Self::find(dir)?.ok_or_else(|| {
+            Error(format!(
+                "There is no Harmony server in {}. Nothing was changed.\n\
+                 Give its folder with --dir.",
+                dir.display()
+            ))
+        })
+    }
+
+    /// `None` when there is no server of ours.
+    pub fn find(dir: &Path) -> Result<Option<Self>> {
+        let (Some(compose), Some(env)) = (
+            read(&dir.join(render::COMPOSE))?,
+            read(&dir.join(render::ENV))?,
+        ) else {
+            return Ok(None);
+        };
+        if !managed::is_ours(&compose) && !managed::is_ours(&env) {
+            return Ok(None);
+        }
+        let env = env_file::parse(&env);
+        let project = project_of(&compose).map(str::to_owned);
+        let (Some(project), Some(domain)) = (project, env.get("HARMONY_DOMAIN").cloned()) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            dir: dir.to_owned(),
+            project,
+            domain,
+            storage: if compose.contains("postgres-data:/var/lib/postgresql/data") {
+                Storage::Volumes
+            } else {
+                Storage::Bind
+            },
+            env,
+            compose,
+        }))
+    }
+
+    /// The name of the volume compose makes for `store` ("postgres", "harmony", "pocket-id").
+    pub(crate) fn volume(&self, store: &str) -> String {
+        format!("{}_{store}-data", self.project)
+    }
+
+    /// The values that must never be shown.
+    pub(crate) fn hidden(&self) -> Vec<String> {
+        secrets::ALL
+            .iter()
+            .filter_map(|k| self.env.get(k.key))
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .collect()
+    }
+
+    /// The engine that has this stack, and the stack's containers.
+    pub(crate) fn engine<'a>(&self, cx: &Context<'a>) -> Result<(Engine<'a>, Vec<Container>)> {
+        let mut engine = Engine::with_project(cx, &self.project)?;
+        engine.hide(self.hidden());
+        let containers = engine.containers(&self.project)?;
+        if let Some(other) = containers.iter().find(|c| !c.is_from(&self.dir)) {
+            return Err(Error(format!(
+                "The stack called {} that {} runs is from {}, and not from {}. Nothing was \
+                 changed.\nUse that folder, or stop that stack first: {} compose -p {} down",
+                self.project,
+                engine.name(),
+                other.folder,
+                self.dir.display(),
+                engine.name(),
+                self.project
+            )));
+        }
+        Ok((engine, containers))
+    }
+
+    pub(crate) fn how_to_start(&self, engine: &Engine) -> String {
+        format!(
+            "  cd {}\n  {} compose up -d",
+            self.dir.display(),
+            engine.name()
+        )
+    }
+
+    /// Whether `service` is Harmony or Pocket ID by the name it has in this stack.
+    pub(crate) fn is(&self, service: &str, what: Service) -> bool {
+        match what {
+            Service::Postgres => service == "postgres",
+            Service::Harmony => {
+                service == "harmony" || service == format!("{}-server", self.project)
+            }
+            Service::PocketId => {
+                service == "pocket-id" || service == format!("{}-pocket-id", self.project)
+            }
+        }
+    }
+
+    /// The container of a service; one that runs, if there are more.
+    pub(crate) fn container<'c>(
+        &self,
+        all: &'c [Container],
+        what: Service,
+    ) -> Option<&'c Container> {
+        let mut found: Vec<_> = all.iter().filter(|c| self.is(&c.service, what)).collect();
+        found.sort_by_key(|c| !c.running);
+        found.first().copied()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Service {
+    Postgres,
+    Harmony,
+    PocketId,
+}
+
+/// The files next to `compose.yaml` that make up the stack, relative to `dir`: the ones we
+/// wrote, and the administrator's own compose, env and TOML files.
+pub(crate) fn stack_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let list = |at: &Path| -> Result<Vec<PathBuf>> {
+        let entries = fs::read_dir(at).map_err(|e| crate::io_error("read", at, &e))?;
+        Ok(entries.flatten().map(|e| e.path()).collect())
+    };
+    let skip = |p: &Path| p.to_string_lossy().ends_with(apply::UNFINISHED);
+    for path in list(dir)? {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let counts = [".env", ".yaml", ".yml", ".toml"]
+            .iter()
+            .any(|e| name.ends_with(e));
+        if counts && path.is_file() && !skip(&path) && name != upgrade::TRIAL {
+            files.push(path);
+        }
+    }
+    let mut left: Vec<_> = STACK_DIRS.iter().map(|d| dir.join(d)).collect();
+    while let Some(path) = left.pop() {
+        if path.is_dir() {
+            left.extend(list(&path)?);
+        } else if path.is_file() && !skip(&path) {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files
+        .into_iter()
+        .filter_map(|p| p.strip_prefix(dir).ok().map(Path::to_owned))
+        .collect())
+}
+
+pub(crate) const STACK_DIRS: [&str; 2] = ["config", "proxy"];
+
+/// The time now, in UTC: `2026-12-26T15-30-12Z`. It sorts by date and is a good file name.
+pub(crate) fn stamp() -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    stamp_of(now.map_or(0, |d| d.as_secs()))
+}
+
+pub(crate) fn stamp_of(seconds: u64) -> String {
+    // Days to a date, from March, so that the leap day comes last (Howard Hinnant's algorithm).
+    let (days, time) = (seconds / 86400 + 719_468, seconds % 86400);
+    let era = days / 146_097;
+    let doe = days % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}-{:02}-{:02}Z",
+        time / 3600,
+        time / 60 % 60,
+        time % 60
+    )
+}
+
+/// `1.5 GB`
+pub fn size(bytes: u64) -> String {
+    let mut value = bytes as f64;
+    for unit in ["bytes", "kB", "MB", "GB"] {
+        if value < 1000.0 {
+            return if unit == "bytes" {
+                format!("{bytes} bytes")
+            } else {
+                format!("{value:.1} {unit}")
+            };
+        }
+        value /= 1000.0;
+    }
+    format!("{value:.1} TB")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates() {
+        assert_eq!(stamp_of(0), "1970-01-01T00-00-00Z");
+        assert_eq!(stamp_of(951_782_400), "2000-02-29T00-00-00Z");
+        assert_eq!(stamp_of(1_798_761_599), "2026-12-31T23-59-59Z");
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(size(999), "999 bytes");
+        assert_eq!(size(1_500_000), "1.5 MB");
+        assert_eq!(size(2_500_000_000_000), "2.5 TB");
+    }
+}

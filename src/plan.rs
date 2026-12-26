@@ -164,7 +164,7 @@ pub fn project(dir: &Path) -> Result<String> {
 }
 
 /// The name in a compose file, with or without quotes.
-fn project_of(compose: &str) -> Option<&str> {
+pub(crate) fn project_of(compose: &str) -> Option<&str> {
     let name = compose.lines().find_map(|l| l.strip_prefix("name:"))?;
     Some(name.trim().trim_matches(['"', '\''])).filter(|n| !n.is_empty())
 }
@@ -530,7 +530,7 @@ fn refuse_missing_data(dir: &Path, a: &Answers, compose: &str) -> Result<()> {
 }
 
 /// The file's text, or `None` if there is no such file.
-fn read(path: &Path) -> Result<Option<String>> {
+pub(crate) fn read(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),

@@ -13,10 +13,16 @@ publish = false
 [dependencies]
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
+# Ctrl-C and a stop from cron or systemd leave nothing half done.
+ctrlc = { version = "3", features = ["termination"] }
 getrandom = "0.3"
+# Free disk space, and stopping the programs we started.
+rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 similar = "2"
+# A backup is a plain tar file, so that it can be opened without this tool.
+tar = { version = "0.4", default-features = false }
 toml = "1"
 
 [dev-dependencies]
