@@ -236,7 +236,7 @@ login, the output has the command.
 | `harmony-deploy.toml` | Your answers, without secrets. Change them here and run `init` again. |
 | `config/` | Configuration of Caddy and coturn. |
 | `proxy/` | For a proxy of your own: snippets, and what to do with them. Copies in your proxy do not follow by themselves. |
-| `data/` | `postgres`, `harmony` (the server's key), `pocket-id`, `caddy` (certificates), `coturn`. |
+| `data/` | `postgres`, `harmony` (the server's key and the uploads), `pocket-id`, `caddy` (certificates), `coturn`. |
 | `backups/` | What `harmony-deploy backup` made. Holds all secrets. |
 | `compose.override.yaml` | Yours, for additions such as more Harmony settings. Never touched. With `--proxy container` the services have other names; `init` tells you what to change in it. |
 

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use rustix::process::{Pid, Signal, kill_process_group};
 
 use super::Context;
-use crate::{Error, Result};
+use crate::{Error, Result, render, secrets};
 
 /// Something that hangs must not hang forever.
 const LIMIT: Duration = Duration::from_secs(600);
@@ -99,6 +99,13 @@ impl<'a> Engine<'a> {
     pub fn call(&self, args: &[&str]) -> Call<'_> {
         let mut command = Command::new(&self.program);
         command.args(args).env("NO_COLOR", "1");
+        // For compose, a variable of the shell wins over .env: only the file counts.
+        for key in render::SETTINGS
+            .into_iter()
+            .chain(secrets::ALL.iter().map(|k| k.key))
+        {
+            command.env_remove(key);
+        }
         Call {
             engine: self,
             what: args.iter().take(2).copied().collect::<Vec<_>>().join(" "),
@@ -151,6 +158,16 @@ impl<'a> Engine<'a> {
     pub fn has_image(&self, name: &str) -> bool {
         self.ask(&["image", "inspect", "-f", "{{.Id}}", name])
             .is_ok()
+    }
+
+    /// Where a container that may end at once writes its log. In the journal, the default of many
+    /// machines, its last words get lost.
+    pub fn log_driver(&self) -> &'static str {
+        if self.is_podman() {
+            "k8s-file"
+        } else {
+            "json-file"
+        }
     }
 
     /// The last lines a container wrote.

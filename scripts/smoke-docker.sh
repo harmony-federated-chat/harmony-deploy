@@ -37,4 +37,4 @@ for image in "$IMAGE" "${images[@]}"; do
     podman save "$image" | podman exec -i "$name" docker load
 done
 podman exec -e ENGINE=docker -e HARMONY_IMAGE="$IMAGE" -e SMOKE_STORAGE="${SMOKE_STORAGE:-bind}" \
-    -e SMOKE_PROXY="${SMOKE_PROXY:-}" "$name" bash "/src/${SMOKE_SCRIPT:-scripts/smoke.sh}"
+    -e HARMONY_NEW="${HARMONY_NEW:-$IMAGE}" -e SMOKE_PROXY="${SMOKE_PROXY:-}" "$name" bash "/src/${SMOKE_SCRIPT:-scripts/smoke.sh}"

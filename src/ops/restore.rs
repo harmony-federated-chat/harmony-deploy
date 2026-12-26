@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::archive::{self, Image, Manifest};
 use super::engine::{Container, Engine, Temporary, mount};
@@ -284,7 +284,16 @@ impl<'a> Job<'a> {
         })?;
         self.cx.step("Trying it out, without a network");
         self.try_harmony(&harmony, &postgres)?;
-        self.try_pocket_id(&pocket_id)?;
+        // A copy of a running Pocket ID says for half a minute that another one is running.
+        let begin = Instant::now();
+        while let Err(e) = self.try_pocket_id(&pocket_id) {
+            let lock = e.0.contains("one instance of Pocket ID running");
+            if !lock || begin.elapsed() > Duration::from_secs(120) {
+                return Err(e);
+            }
+            std::thread::sleep(Duration::from_secs(3));
+            self.cx.check_cancel()?;
+        }
         // It writes everything down before it ends.
         self.engine.ask(&["stop", "-t", "120", &postgres.name])?;
         Ok(())
@@ -455,6 +464,8 @@ impl<'a> Job<'a> {
             .call(&[
                 "run",
                 "-d",
+                "--log-driver",
+                self.engine.log_driver(),
                 "--name",
                 &postgres.name,
                 "--network",
@@ -497,6 +508,8 @@ impl<'a> Job<'a> {
             .call(&[
                 "run",
                 "-d",
+                "--log-driver",
+                self.engine.log_driver(),
                 "--name",
                 &trial.name,
                 "--network",
@@ -560,6 +573,8 @@ impl<'a> Job<'a> {
             .call(&[
                 "run",
                 "-d",
+                "--log-driver",
+                self.engine.log_driver(),
                 "--name",
                 &trial.name,
                 "--network",
@@ -894,7 +909,7 @@ pub(crate) fn wait(
                 engine.log(container)
             )));
         }
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 

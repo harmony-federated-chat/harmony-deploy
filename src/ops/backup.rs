@@ -52,6 +52,15 @@ done
 exec tar -C /tmp/copy --numeric-owner --exclude='*-shm' -cf - .
 "#;
 
+/// Harmony's folder: the key, and uploads, of which there may be very many. An upload is written
+/// under `tmp` and then never changed. The database is copied before, so every upload it knows is
+/// here; one that somebody deletes meanwhile (exit code 1) is no loss.
+const STREAM: &str = r#"
+code=0
+tar -C "$1" --numeric-owner --exclude='*/attachments/tmp/*' -cf - . || code=$?
+[ "$code" -le 1 ]
+"#;
+
 /// Makes the backup.
 pub fn make(cx: &Context, dir: &Path, options: &Options) -> Result<Backup> {
     let stack = Stack::open(dir)?;
@@ -89,7 +98,7 @@ pub(crate) fn make_held(cx: &Context, stack: &Stack, options: &Options) -> Resul
             stack.how_to_start(&engine)
         )));
     }
-    let image = |c: &Container| image_of(&engine, c);
+    let image = |c: &Container| image_of(&engine, stack, c);
     let mut manifest = Manifest {
         format: 1,
         tool: env!("CARGO_PKG_VERSION").to_owned(),
@@ -114,9 +123,12 @@ pub(crate) fn make_held(cx: &Context, stack: &Stack, options: &Options) -> Resul
         });
     let folder = target(stack, options, owner)?;
     archive::remove_unfinished(&folder);
-    let data = [(harmony, HARMONY_DATA), (pocket_id, POCKET_ID_DATA)];
-    let mut needed = manifest.database_size;
-    for (container, path) in data {
+    let data = [
+        (harmony, HARMONY_DATA, archive::HARMONY, STREAM),
+        (pocket_id, POCKET_ID_DATA, archive::POCKET_ID, COPY),
+    ];
+    let mut sizes = Vec::new();
+    for (container, path, _, _) in data {
         let from = ["--volumes-from".to_owned(), format!("{}:ro", container.id)];
         let size = engine
             .script(
@@ -127,8 +139,9 @@ pub(crate) fn make_held(cx: &Context, stack: &Stack, options: &Options) -> Resul
             )
             .on(&engine)
             .output()?;
-        needed += size.trim().parse::<u64>().unwrap_or(0);
+        sizes.push(size.trim().parse::<u64>().unwrap_or(0));
     }
+    let needed = manifest.database_size + sizes.iter().sum::<u64>();
     let free = rustix::fs::statvfs(&folder)
         .map(|s| s.f_bavail * s.f_frsize)
         .map_err(|e| io_error("look at", &folder, &e.into()))?;
@@ -170,12 +183,12 @@ pub(crate) fn make_held(cx: &Context, stack: &Stack, options: &Options) -> Resul
             .run(&mut std::io::empty(), out)
             .map(drop)
     })?;
-    cx.step("Copying the server's key and the data of Pocket ID");
-    for ((container, path), part) in data.into_iter().zip([archive::HARMONY, archive::POCKET_ID]) {
+    cx.step("Copying the server's key, the uploads and the data of Pocket ID");
+    for ((container, path, part, script), about) in data.into_iter().zip(sizes) {
         let from = ["--volumes-from".to_owned(), format!("{}:ro", container.id)];
-        writer.stream(cx, part, 0, |out| {
+        writer.stream(cx, part, about, |out| {
             engine
-                .script(&manifest.postgres.exact, &from, COPY, &[path])
+                .script(&manifest.postgres.exact, &from, script, &[path])
                 .on(&engine)
                 .run(&mut std::io::empty(), out)
                 .map(drop)
@@ -258,7 +271,7 @@ fn target(stack: &Stack, options: &Options, owner: apply::Owner) -> Result<PathB
 }
 
 /// The image of a container.
-pub(crate) fn image_of(engine: &Engine, container: &Container) -> Result<Image> {
+pub(crate) fn image_of(engine: &Engine, stack: &Stack, container: &Container) -> Result<Image> {
     let answer = engine.ask(&[
         "container",
         "inspect",
@@ -267,9 +280,19 @@ pub(crate) fn image_of(engine: &Engine, container: &Container) -> Result<Image> 
         &container.id,
     ])?;
     let (name, id) = answer.trim().split_once('|').unwrap_or((answer.trim(), ""));
+    let same =
+        |a: &str, b: &str| a.trim_start_matches("sha256:") == b.trim_start_matches("sha256:");
+    // podman gives any name that the image has here.
+    let name = stack
+        .image(&container.service)
+        .filter(|written| {
+            let there = engine.ask(&["image", "inspect", "-f", "{{.Id}}", written]);
+            there.is_ok_and(|there| same(there.trim(), id))
+        })
+        .unwrap_or_else(|| name.to_owned());
     Ok(Image {
-        name: name.to_owned(),
-        exact: exact(engine, name, id)?,
+        exact: exact(engine, &name, id)?,
+        name,
     })
 }
 

@@ -112,6 +112,18 @@ impl Stack {
         format!("{}_{store}-data", self.project)
     }
 
+    /// The image that the files give a service.
+    pub(crate) fn image(&self, service: &str) -> Option<String> {
+        let (_, rest) = self.compose.split_once(&format!("\n  {service}:\n"))?;
+        let image = rest
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("image: "))?;
+        if image.contains("HARMONY_IMAGE") {
+            return self.env.get("HARMONY_IMAGE").cloned();
+        }
+        Some(image.to_owned())
+    }
+
     /// The values that must never be shown.
     pub(crate) fn hidden(&self) -> Vec<String> {
         secrets::ALL

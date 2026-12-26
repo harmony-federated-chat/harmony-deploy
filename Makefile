@@ -9,7 +9,7 @@ MUSL = $(shell uname -m)-unknown-linux-musl
 RUN = $(PODMAN) run --rm --cpus 3 --cpu-shares 16 --memory 4g --security-opt label=disable \
 	-v "$(CURDIR)":/src -v $(TARGET_VOL):/target $(TOOLCHAIN)
 
-.PHONY: check toolchain test lint fmt build config-check smoke smoke-docker smoke-proxy image
+.PHONY: check toolchain test lint fmt build config-check smoke smoke-docker smoke-proxy smoke-backup image
 check: test lint
 
 toolchain:
@@ -45,6 +45,11 @@ smoke-docker: build
 # SMOKE_PROXY chooses: "container:nginx-proxy-manager host:nginx"
 smoke-proxy: build
 	SMOKE_SCRIPT=scripts/smoke-proxy.sh SMOKE_IMAGES="$$(sed -n 's/^[A-Z]*_IMAGE=\(docker.io.*\)$$/\1/p' scripts/smoke-proxy.sh | tr '\n' ' ')" scripts/smoke-docker.sh
+
+# Backup, restore and upgrade (to HARMONY_NEW) with a real stack; see scripts/smoke-backup.sh. With
+# docker: SMOKE_SCRIPT=scripts/smoke-backup.sh SMOKE_IMAGES=<HARMONY_NEW> make smoke-docker
+smoke-backup: build
+	scripts/smoke-backup.sh
 
 image:
 	$(PODMAN) build -t localhost/harmony-deploy .

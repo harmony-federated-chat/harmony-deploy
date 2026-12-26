@@ -74,7 +74,7 @@ pub fn check(cx: &Context, dir: &Path, image: Option<&str>) -> Result<Offer> {
             dir.display()
         ))
     })?;
-    let now = image_of(&engine, harmony)?;
+    let now = image_of(&engine, &stack, harmony)?;
     let wanted = match image {
         Some(image) => image.to_owned(),
         None => match split_tag(&answers.image) {
@@ -315,8 +315,10 @@ fn try_new(cx: &Context, engine: &Engine, offer: &Offer) -> Result<()> {
     let text = format!(
         "# Made by harmony-deploy for the first start of a new version. It can be removed.\n\
          services:\n  {}:\n    restart: \"no\"\n    environment:\n      \
-         HARMONY_LISTEN: \"127.0.0.1:8080\"\n  {}:\n    environment:\n      HOST: \"127.0.0.1\"\n",
-        offer.harmony, offer.pocket_id
+         HARMONY_LISTEN: \"127.0.0.1:8080\"\n    logging:\n      driver: {}\n  {}:\n    environment:\n      HOST: \"127.0.0.1\"\n",
+        offer.harmony,
+        engine.log_driver(),
+        offer.pocket_id
     );
     fs::write(&trial, text).map_err(|e| io_error("write", &trial, &e))?;
     if engine.is_podman() {

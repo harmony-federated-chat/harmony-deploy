@@ -248,7 +248,10 @@ pub fn upgrade(args: Upgrade) -> Result<()> {
             println!("This is the version that is running. There is nothing to upgrade.");
             return Ok(());
         }
-        println!("Files that change: {}", offer.changed_files().join(", "));
+        let files = offer.changed_files();
+        if !files.is_empty() {
+            println!("Files that change: {}", files.join(", "));
+        }
         if !args.yes {
             println!(
                 "\nThe server is away while it makes a backup and starts the new version: usually a \
