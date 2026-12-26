@@ -9,7 +9,7 @@ MUSL = $(shell uname -m)-unknown-linux-musl
 RUN = $(PODMAN) run --rm --cpus 3 --cpu-shares 16 --memory 4g --security-opt label=disable \
 	-v "$(CURDIR)":/src -v $(TARGET_VOL):/target $(TOOLCHAIN)
 
-.PHONY: check toolchain test lint fmt build smoke image
+.PHONY: check toolchain test lint fmt build config-check smoke image
 check: test lint
 
 toolchain:
@@ -28,6 +28,10 @@ fmt: toolchain
 # The static binary: dist/harmony-deploy
 build: toolchain
 	$(RUN) sh -c 'cargo build --release --locked --target $(MUSL) && mkdir -p dist && cp /target/$(MUSL)/release/harmony-deploy dist/'
+
+# Docker Compose accepts the generated files.
+config-check: build
+	scripts/config-check.sh
 
 # Starts a real stack from the generated files; see scripts/smoke.sh.
 smoke: build
