@@ -107,11 +107,6 @@ impl Stack {
         }))
     }
 
-    /// The name of the volume compose makes for `store` ("postgres", "harmony", "pocket-id").
-    pub(crate) fn volume(&self, store: &str) -> String {
-        format!("{}_{store}-data", self.project)
-    }
-
     /// The image that the files give a service.
     pub(crate) fn image(&self, service: &str) -> Option<String> {
         let (_, rest) = self.compose.split_once(&format!("\n  {service}:\n"))?;

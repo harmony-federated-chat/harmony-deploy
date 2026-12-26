@@ -278,31 +278,51 @@ fn keep_removes_only_own_backups() {
     e.run("backup", &["--keep", "0"]).bad(&[]);
 }
 
-#[test]
-fn ctrl_c_during_a_backup() {
-    let e = Env::new();
-    e.state("hangs", "pg_dump");
-    let mut c = e.command("backup", &e.dir(), &[]);
+/// Runs until the engine is asked for `at`, and then presses Ctrl-C.
+fn interrupted(e: &Env, at: &str, what: &str, args: &[&str]) -> Out {
+    e.state("hangs", at);
+    let mut c = e.command(what, &e.dir(), args);
     let child = c
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    while !e.log().contains("pg_dump") {
+    while !e.log().contains(at) {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    assert_eq!(e.backups().len(), 1);
     let kill = Command::new("kill")
         .args(["-INT", &child.id().to_string()])
         .status();
     assert!(kill.unwrap().success());
     let out = child.wait_with_output().unwrap();
-    let text = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !out.status.success() && text.contains("Stopped. No backup was made."),
-        "{text}"
-    );
+    e.state("hangs", "");
+    Out {
+        ok: out.status.success(),
+        text: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+#[test]
+fn ctrl_c_leaves_everything_in_order() {
+    let e = Env::new();
+    interrupted(&e, "pg_dump", "backup", &[]).bad(&["Stopped. No backup was made."]);
     assert_eq!(e.backups(), Vec::<PathBuf>::new());
+
+    let new = ["--yes", "--image", "x/new:2"];
+    fs::remove_file(e.fake().join("log")).unwrap();
+    interrupted(&e, "pg_dump", "upgrade", &new).bad(&["runs as before"]);
+    assert_eq!(e.backups(), Vec::<PathBuf>::new());
+    // The new version has already changed the database.
+    interrupted(&e, "trial.yaml up", "upgrade", &new).bad(&["old version is running again"]);
+    has_server(&e.dir(), "7 hello");
+
+    let e = Env::new();
+    let backup = e.backup();
+    e.write("data/postgres/db", "7 later");
+    let args = [backup.to_str().unwrap(), "--replace", "example.org"];
+    interrupted(&e, "pg_restore -U", "restore", &args).bad(&["Stopped", "is as it was"]);
+    assert_eq!(e.read("data/postgres/db"), "7 later");
+    assert_eq!(left_overs(&e.dir()), Vec::<PathBuf>::new());
 }
 
 fn restore(e: &Env, dir: &Path, backup: &Path, args: &[&str]) -> Out {

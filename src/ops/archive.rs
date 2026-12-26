@@ -479,3 +479,35 @@ pub(crate) fn remove_unfinished(folder: &Path) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_disk_says_what_to_do() {
+        let full = io::Error::from_raw_os_error(28);
+        let text = write_error(Path::new("/backups/x.tar"), &full).0;
+        assert!(
+            text.contains("/backups is full") && text.contains("--to"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn names_stay_inside() {
+        for good in ["files/.env", "files/config/caddy/run.sh", DATABASE] {
+            assert!(is_known(good), "{good}");
+        }
+        for bad in [
+            "files/",
+            "files/../x",
+            "files//etc/x",
+            "x",
+            "/etc/x",
+            "files/a/../../x",
+        ] {
+            assert!(!is_known(bad), "{bad}");
+        }
+    }
+}

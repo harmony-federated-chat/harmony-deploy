@@ -36,5 +36,6 @@ for image in "$IMAGE" "${images[@]}"; do
     podman image exists "$image" || podman pull -q "$image" >/dev/null
     podman save "$image" | podman exec -i "$name" docker load
 done
-podman exec -e ENGINE=docker -e HARMONY_IMAGE="$IMAGE" -e SMOKE_STORAGE="${SMOKE_STORAGE:-bind}" \
+if [ -n "${FED_PROBE:-}" ]; then podman cp "$FED_PROBE" "$name":/fed_probe; fi
+podman exec ${FED_PROBE:+-e FED_PROBE=/fed_probe} -e ENGINE=docker -e HARMONY_IMAGE="$IMAGE" -e SMOKE_STORAGE="${SMOKE_STORAGE:-bind}" \
     -e HARMONY_NEW="${HARMONY_NEW:-$IMAGE}" -e SMOKE_PROXY="${SMOKE_PROXY:-}" "$name" bash "/src/${SMOKE_SCRIPT:-scripts/smoke.sh}"

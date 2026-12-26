@@ -165,7 +165,7 @@ fn moves(image: &str) -> bool {
 
 /// The name with the digest of what it stands for on this machine; without one if it is from no
 /// registry.
-fn pinned(engine: &Engine, image: &str) -> Result<String> {
+pub(crate) fn pinned(engine: &Engine, image: &str) -> Result<String> {
     let id = engine.ask(&["image", "inspect", "-f", "{{.Id}}", image])?;
     let exact = exact(engine, image, id.trim())?;
     Ok(if exact.starts_with("sha256:") {

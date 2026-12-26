@@ -6,7 +6,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -236,7 +236,7 @@ impl<'a> Job<'a> {
         let harmony = match &options.image {
             Some(name) => {
                 fetch(&self.engine, name)?;
-                name.clone()
+                super::upgrade::pinned(&self.engine, name)?
             }
             None => self.image(&m.harmony)?,
         };
