@@ -511,6 +511,27 @@ pub fn get(a: &Answers, field: &str) -> String {
     }
 }
 
+/// The settings whose default follows from other answers, such as `auth.<domain>`.
+pub const DERIVED: [&str; 4] = [
+    "web_host",
+    "auth_host",
+    "voice.turn_host",
+    "voice.certificate",
+];
+
+/// Like [`get`], but `None` for a default that follows from other answers: with other answers it
+/// is another one, so nobody has chosen it.
+pub fn chosen(a: &Answers, field: &str) -> Option<String> {
+    let is_chosen = match field {
+        "web_host" => a.web_host.is_some(),
+        "auth_host" => a.auth_host.is_some(),
+        "voice.turn_host" => a.voice.turn_host.is_some(),
+        "voice.certificate" => a.voice.certificate.is_some(),
+        _ => true,
+    };
+    is_chosen.then(|| get(a, field))
+}
+
 /// Sets the value as the flag takes it. The error says what is wrong with it; what
 /// [`Answers::problems`] finds is not looked for here.
 pub fn put(a: &mut Answers, field: &str, value: &str) -> std::result::Result<(), String> {
@@ -665,9 +686,10 @@ impl Installed {
         let postgres = dir.join(render::SERVER_DATA[0]);
         let started = match storage {
             // The folders are made before compose.yaml: a missing one had data.
-            Some(Storage::Bind) => {
-                (managed::is_ours(&compose) && !postgres.exists()) || has_content(&postgres)
-            }
+            Some(Storage::Bind) => render::SERVER_DATA.iter().any(|d| {
+                let at = dir.join(d);
+                (managed::is_ours(&compose) && !at.exists()) || has_content(&at)
+            }),
             Some(Storage::Volumes) => !no_volumes,
             None => has_content(&postgres),
         };

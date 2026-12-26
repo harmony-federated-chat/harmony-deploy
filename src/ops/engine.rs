@@ -43,26 +43,44 @@ impl Container {
 }
 
 impl<'a> Engine<'a> {
-    /// The engine to use. When several are installed, the one that has the stack.
-    pub fn with_project(cx: &Context<'a>, project: &str) -> Result<Self> {
-        let new = |program: &str| Self {
+    fn new(cx: &Context<'a>, program: &str) -> Self {
+        Self {
             program: program.to_owned(),
             cancel: Some(cx.cancel),
             hidden: Vec::new(),
-        };
-        if let Some(program) = cx.engine {
-            return Ok(new(program));
         }
+    }
+
+    /// The one that was asked for, and all that are installed.
+    pub fn all(cx: &Context<'a>) -> Vec<Self> {
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let installed: Vec<_> = ["docker", "podman"]
+        let installed = ["docker", "podman"]
             .into_iter()
-            .filter(|name| std::env::split_paths(&path).any(|d| d.join(name).is_file()))
-            .map(new)
-            .collect();
-        let has_stack = |e: &Engine| e.containers(project).is_ok_and(|c| !c.is_empty());
+            .filter(|name| Some(*name) != cx.engine)
+            .filter(|name| std::env::split_paths(&path).any(|d| d.join(name).is_file()));
+        let all = cx.engine.into_iter().chain(installed);
+        all.map(|name| Self::new(cx, name)).collect()
+    }
+
+    /// The engine to use. When several are installed, the one that has the stack or its data, or
+    /// else the first that answers; [`crate::detect::look`] takes the same one.
+    pub fn with_project(cx: &Context<'a>, project: &str) -> Result<Self> {
+        if let Some(program) = cx.engine {
+            return Ok(Self::new(cx, program));
+        }
+        let installed = Self::all(cx);
         let mut best = 0;
         if installed.len() > 1 {
-            best = installed.iter().position(has_stack).unwrap_or(0);
+            let running: Vec<_> = installed.iter().map(|e| e.containers(project)).collect();
+            best = running
+                .iter()
+                .position(|c| c.as_ref().is_ok_and(|c| !c.is_empty()))
+                .or_else(|| {
+                    let has = |e: &Self| e.has_volumes_of(project).unwrap_or(false);
+                    installed.iter().position(has)
+                })
+                .or_else(|| running.iter().position(Result::is_ok))
+                .unwrap_or(0);
         }
         installed.into_iter().nth(best).ok_or_else(|| {
             Error(
@@ -153,6 +171,13 @@ impl<'a> Engine<'a> {
             .ask(&["volume", "ls", "-q"])?
             .lines()
             .any(|v| v == name))
+    }
+
+    /// Whether there are volumes that compose made for this stack.
+    pub fn has_volumes_of(&self, project: &str) -> Result<bool> {
+        let prefix = format!("{project}_");
+        let all = self.ask(&["volume", "ls", "-q"])?;
+        Ok(all.lines().any(|v| v.starts_with(&prefix)))
     }
 
     pub fn has_image(&self, name: &str) -> bool {
@@ -380,7 +405,7 @@ impl Call<'_> {
             return Err(Error(why));
         }
         copied.map_err(|e| Error(e.to_string()))?;
-        let mut said = said;
+        let mut said = without_colours(&said);
         for secret in &self.engine.hidden {
             said = said.replace(secret.as_str(), "***");
         }
@@ -431,6 +456,21 @@ impl Call<'_> {
         }
         why.map(|(text, _)| text)
     }
+}
+
+/// Without the codes for a terminal, which some programs write also when there is none.
+fn without_colours(text: &str) -> String {
+    let mut parts = text.split('\u{1b}');
+    let mut plain = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        plain += match part.strip_prefix('[') {
+            Some(code) => code
+                .find(|c: char| ('@'..='~').contains(&c))
+                .map_or("", |end| &code[end + 1..]),
+            None => part,
+        };
+    }
+    plain
 }
 
 /// To the program and what it started. Not when it has ended: its number may be another's.
@@ -491,6 +531,12 @@ mod tests {
         let e = e.ask(&["-c", "echo bad geheim word >&2; exit 3"]);
         let text = e.unwrap_err().0;
         assert!(text.contains("bad *** word"), "{text}");
+    }
+
+    #[test]
+    fn plain_text() {
+        let text = "\u{1b}[4m>>>> \u{1b}[0mError: \u{1b}[1;31mno\u{1b}[m\n";
+        assert_eq!(without_colours(text), ">>>> Error: no\n");
     }
 
     #[test]

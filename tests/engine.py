@@ -5,6 +5,10 @@
 
 log         what it was asked
 stack       the folder the containers were made from; no file: no containers
+created     when the containers were made, in seconds since 1970
+volumes     the names of the volumes (one per line)
+says        what Harmony writes when it starts
+slow        a call that contains this text takes three seconds
 stopped     services that do not run (one per line)
 db          the "database": one line, `<schema> <content>`. A stack's own is in data/postgres/db
 images      `<name> <id> <digest or -> <highest schema it knows, or "broken">`
@@ -29,6 +33,8 @@ fails = read("fails").strip()
 if fails and fails in line: die(f"told to fail; the secret is {os.environ.get('POSTGRES_PASSWORD', '')}")
 hangs = read("hangs").strip()
 if hangs and hangs in line: time.sleep(60)
+slow = read("slow").strip()
+if slow and slow in line: time.sleep(3)
 stack = read("stack").strip()
 SERVICES = {"c1": "postgres", "c2": "harmony", "c3": "pocket-id", "c4": "caddy"}
 def images(): return [l.split() for l in read("images").splitlines() if l.strip()]
@@ -61,6 +67,8 @@ if args[0] == "ps":
         for id, service in SERVICES.items():
             state = "exited" if service in read("stopped").split() else "running"
             print(f"{id}|{state}|{service}|{stack}")
+elif args[0] == "inspect": print(read("created") or 0)
+elif args[0] == "volume": sys.stdout.write(read("volumes"))
 elif args[0] == "container":
     if args[-1] in SERVICES:
         i = image(read("runs").strip() or env_image()) if args[-1] == "c2" else None
@@ -132,7 +140,7 @@ elif args[0] == "compose":
         for d in ("postgres", "harmony", "pocket-id"):
             if not os.path.isdir(f"{cwd}/data/{d}"): die(f"data/{d} is missing")
         why = migrate(f"{cwd}/data/postgres", image(env_image()))
-        write("harmony-says", why or "")
+        write("harmony-says", why or read("says"))
         if not why and "trial" not in line and read("fails-open"): why = "x"
         write("health", "bad" if why else "")
         if why: die("dependency failed to start")

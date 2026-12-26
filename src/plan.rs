@@ -426,6 +426,9 @@ fn answers_file(dir: &Path, answers: &Answers) -> Result<FileChange> {
 
 /// Whether the folder exists. An error if it holds something that is not ours.
 pub(crate) fn check_folder(dir: &Path) -> Result<bool> {
+    if let Some(why) = ops::reset::interrupted(dir) {
+        return Err(Error(why));
+    }
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),

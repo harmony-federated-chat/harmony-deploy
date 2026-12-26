@@ -15,6 +15,9 @@ use crate::{Error, Result, apply, io_error, memory, net, plan, render};
 /// The beginning of the name of a folder that a reset or a restore puts aside.
 pub const ASIDE: &str = "before-";
 
+/// In the stack's folder while its parts are moved, with what to do if it stays there.
+const UNFINISHED: &str = "reset-not-finished.txt";
+
 pub struct Reset {
     /// Where everything is now.
     pub aside: PathBuf,
@@ -46,6 +49,11 @@ pub fn losses(stack: &Stack) -> String {
                  data stay. The new server gets another stack name, so it does not touch them.",
         }
     )
+}
+
+/// What to do when a reset ended halfway, for example because the power went.
+pub(crate) fn interrupted(dir: &Path) -> Option<String> {
+    fs::read_to_string(dir.join(UNFINISHED)).ok()
 }
 
 /// `typed` must be the server's domain.
@@ -84,36 +92,52 @@ pub fn run(cx: &Context, dir: &Path, typed: &str, with_backup: bool) -> Result<R
     };
 
     let _lock = apply::lock_folder(dir)?;
-    cx.check_cancel()?;
-    cx.step("Stopping the server");
-    let engine = engine.to_the_end();
-    super::restore::down(&engine, dir, &containers)?;
-    if !engine.containers(&stack.project)?.is_empty() {
-        return Err(Error(
-            "The server could not be stopped, so nothing was moved.".into(),
-        ));
-    }
-
-    cx.step("Moving everything aside");
-    let aside = dir.join(format!("{ASIDE}reset-{}", stamp()));
-    fs::create_dir(&aside).map_err(|e| io_error("make", &aside, &e))?;
-    if let Err(e) = move_all(dir, &aside) {
-        // Back to where it was; whatever cannot go back stays where the message says.
-        let back = move_all(&aside, dir)
-            .and_then(|()| fs::remove_dir(&aside).map_err(|e| io_error("remove", &aside, &e)));
-        let state = match back {
-            Ok(()) => "Everything is where it was, but the server is stopped. To start it:",
-            Err(_) => "A part is still in the folder named before-reset. Move it back, then:",
-        };
-        return Err(Error(format!(
-            "{e}\n{state}\n{}",
-            stack.how_to_start(&engine)
-        )));
-    }
     if !volumes.is_empty() {
         answers.project = free_project(&engine, &stack.project)?;
     } else if stack.storage == Storage::Bind {
         answers.project = stack.project.clone();
+    }
+    cx.check_cancel()
+        .map_err(|e| Error(format!("{e} The server was not reset.")))?;
+    // From here on it goes to the end, also when somebody stops it.
+    cx.step("Stopping the server");
+    let engine = engine.to_the_end();
+    let how_to_start = stack.how_to_start(&engine);
+    let stopped = super::restore::down(&engine, dir, &containers)
+        .and_then(|()| engine.containers(&stack.project));
+    let why = match stopped {
+        Ok(left) if left.is_empty() => None,
+        Ok(_) => Some("Some of its containers are still there.".to_owned()),
+        Err(e) => Some(e.0),
+    };
+    if let Some(why) = why {
+        return Err(Error(format!(
+            "The server could not be stopped completely, so nothing was moved.\n{why}\n\
+             To start it again:\n{how_to_start}"
+        )));
+    }
+
+    cx.step("Moving everything aside");
+    let aside = dir.join(format!("{ASIDE}reset-{}", stamp()));
+    let text = half_moved(&stack, &aside, &how_to_start);
+    let begun = apply::write_note(dir, UNFINISHED, &text)
+        .and_then(|_| fs::create_dir(&aside).map_err(|e| io_error("make", &aside, &e)))
+        .and_then(|()| move_all(dir, &aside));
+    if let Err(e) = begun {
+        // Back to where it was. If that fails, the text says what is left to do.
+        let mut back = Ok(());
+        if aside.exists() {
+            back = move_all(&aside, dir)
+                .and_then(|()| fs::remove_dir(&aside).map_err(|e| io_error("remove", &aside, &e)));
+        }
+        if back.is_err() {
+            return Err(Error(format!("{e}\n{text}")));
+        }
+        let _ = fs::remove_file(dir.join(UNFINISHED));
+        return Err(Error(format!(
+            "{e}\nEverything is where it was, but the server is stopped. To start it:\n\
+             {how_to_start}"
+        )));
     }
     let how_to_go_back = aside.join("HOW-TO-GO-BACK.txt");
     let text = go_back(&stack, &engine, &aside);
@@ -125,6 +149,8 @@ pub fn run(cx: &Context, dir: &Path, typed: &str, with_backup: bool) -> Result<R
             apply::give(path, Some((owner.uid(), owner.gid())))?;
         }
     }
+    let unfinished = dir.join(UNFINISHED);
+    fs::remove_file(&unfinished).map_err(|e| io_error("remove", &unfinished, &e))?;
     // The next wizard starts with them.
     memory::Memory::load().remember(dir, &answers);
     Ok(Reset {
@@ -140,7 +166,8 @@ pub fn run(cx: &Context, dir: &Path, typed: &str, with_backup: bool) -> Result<R
 fn move_all(from: &Path, to: &Path) -> Result<()> {
     let entries = fs::read_dir(from).map_err(|e| io_error("read", from, &e))?;
     for entry in entries.flatten() {
-        if is_kept(&entry.file_name().to_string_lossy()) {
+        let name = entry.file_name();
+        if is_kept(&name.to_string_lossy()) || name == UNFINISHED {
             continue;
         }
         let path = entry.path();
@@ -174,18 +201,39 @@ fn free_project(engine: &Engine, project: &str) -> Result<String> {
     Err(Error("There is no free name for the new stack.".into()))
 }
 
+fn half_moved(stack: &Stack, aside: &Path, how_to_start: &str) -> String {
+    format!(
+        "A full reset of {domain} was interrupted while it moved the server's files. The server is\n\
+         stopped. Nothing is lost: a part is still in {dir},\n\
+         and the rest is in {aside}.\n\
+         Move that back, and the server is as before:\n  \
+           cd {dir}\n  \
+           mv -n {aside}/.[!.]* {aside}/* .\n  \
+           rmdir {aside} && rm {UNFINISHED}\n\
+         (a message that .[!.]* is not there is fine)\n\
+         Then start it, or do the reset again:\n{how_to_start}\n",
+        domain = stack.domain,
+        dir = stack.dir.display(),
+        aside = aside.display(),
+    )
+}
+
 fn go_back(stack: &Stack, engine: &Engine, aside: &Path) -> String {
     let (dir, e) = (stack.dir.display(), engine.name());
     format!(
         "The server {domain} as it was before the full reset. Whoever has these files has its\n\
          secrets.\n\n\
          To go back to it (as the user who ran harmony-deploy):\n\n\
-         1. If there is a new server in {dir}, stop it and move its files to another folder:\n   \
+         1. If there is a new server in {dir}, stop it and put its files aside, in a\n   \
+            folder named before-return next to this one:\n   \
             cd {dir} && {e} compose down\n   \
-            mkdir ../new-server && mv .env *.yaml *.toml config proxy data ../new-server/\n   \
+            new=before-return-$(date +%Y-%m-%dT%H-%M-%S)\n   \
+            mkdir $new && mv .env *.yaml *.yml *.toml *.txt config proxy data $new/\n   \
             (what is not there gives a message; that is fine)\n\
-         2. Move the old files back and start:\n   \
-            mv {aside}/.env {aside}/* {dir}/\n   \
+         2. Move the old files back and start. This replaces nothing that is still there:\n   \
+            mv -n {aside}/.[!.]* {aside}/* {dir}/\n   \
+            ls -A {aside}\n   \
+            (it must be empty now. If it is not, step 1 left something: move that away first)\n   \
             cd {dir} && {e} compose up -d\n\n\
          When you are sure that you do not need it any more, delete this folder{volumes}.\n",
         domain = stack.domain,
@@ -196,4 +244,45 @@ fn go_back(stack: &Stack, engine: &Engine, aside: &Path) -> String {
             String::new()
         }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    /// As after a power cut between two moves.
+    #[test]
+    fn a_reset_that_was_cut_off_says_where_everything_is() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("harmony");
+        let mut a = Answers {
+            domain: "chat.example.org".into(),
+            admin_email: "a@example.org".into(),
+            ..Answers::default()
+        };
+        a.voice.public_ips = vec!["203.0.113.10".into()];
+        let make = || plan::plan(&dir, &a, plan::Allow::default());
+        apply::apply(&make().unwrap()).unwrap();
+        let aside = dir.join("before-reset-1");
+        let text = half_moved(&Stack::open(&dir).unwrap(), &aside, "  START");
+        apply::write_note(&dir, UNFINISHED, &text).unwrap();
+        fs::create_dir(&aside).unwrap();
+        for moved in [render::ENV, "config"] {
+            fs::rename(dir.join(moved), aside.join(moved)).unwrap();
+        }
+        // Whoever comes next is told, and nobody makes a new server over it.
+        for e in [make().err(), Stack::open(&dir).err()] {
+            let said = e.unwrap().0;
+            assert!(said.contains(&*aside.to_string_lossy()), "{said}");
+        }
+        let commands = text.lines().filter_map(|l| l.strip_prefix("  "));
+        let commands: Vec<_> = commands.filter(|l| *l != "START").collect();
+        let done = Command::new("sh")
+            .args(["-c", &commands.join("\n")])
+            .status();
+        assert!(done.unwrap().success(), "{commands:?}");
+        assert!(Stack::open(&dir).is_ok() && !aside.exists());
+        assert!(!make().unwrap().has_changes());
+    }
 }

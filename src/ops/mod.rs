@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -70,6 +71,9 @@ pub struct Stack {
 
 impl Stack {
     pub fn open(dir: &Path) -> Result<Self> {
+        if let Some(why) = reset::interrupted(dir) {
+            return Err(Error(why));
+        }
         Self::find(dir)?.ok_or_else(|| {
             Error(format!(
                 "There is no Harmony server in {}. Nothing was changed.\n\
@@ -190,11 +194,37 @@ pub fn no_volumes(cx: &Context, dir: &Path) -> bool {
     let Ok(Some(stack)) = Stack::find(dir) else {
         return false;
     };
-    let prefix = format!("{}_", stack.project);
-    stack.storage == Storage::Volumes
-        && Engine::with_project(cx, &stack.project)
-            .and_then(|e| e.ask(&["volume", "ls", "-q"]))
-            .is_ok_and(|all| !all.lines().any(|v| v.starts_with(&prefix)))
+    if stack.storage != Storage::Volumes || dir.join(STARTED).exists() {
+        return false;
+    }
+    // Every user can have volumes of their own, and another one may have started it.
+    let owner = |path: &Path| fs::metadata(path).map(|m| m.uid()).ok();
+    if owner(dir) != owner(Path::new("/proc/self")) {
+        return false;
+    }
+    // The stack may belong to any engine. One that does not answer may have it.
+    let engines = Engine::all(cx);
+    !engines.is_empty()
+        && engines
+            .iter()
+            .all(|e| e.has_volumes_of(&stack.project).is_ok_and(|has| !has))
+}
+
+/// In the folder of a stack with named volumes that has been started. Without it nothing is
+/// certain: somebody may have started the stack by hand.
+const STARTED: &str = "started.txt";
+
+/// Call it when a start has worked.
+pub fn mark_started(dir: &Path) -> Result<()> {
+    let is_new = Stack::find(dir)?.is_some_and(|s| s.storage == Storage::Volumes)
+        && !dir.join(STARTED).exists();
+    if is_new {
+        let text = "This server has been started, so it has data in its volumes. harmony-deploy \
+                    keeps this file\nto know that, also when the volumes cannot be seen. Leave it \
+                    here.\n";
+        apply::write_note(dir, STARTED, text)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

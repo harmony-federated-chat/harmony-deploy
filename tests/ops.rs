@@ -658,6 +658,7 @@ fn a_full_reset_moves_everything_aside() {
     )
     .good();
     assert_ne!(old, e.read(".env"));
+    assert!(!e.dir().join("reset-not-finished.txt").exists());
     let state = fs::read_to_string(e.tmp.path().join("state/harmony-deploy/wizard.toml")).unwrap();
     assert!(state.contains("domain = \"example.org\""), "{state}");
 }
@@ -671,4 +672,131 @@ fn a_reset_without_a_running_server_needs_no_backup() {
     assert_eq!(e.read("data/postgres/db"), "7 hello");
     e.run("reset", &["--confirm", "example.org", "--no-backup"])
         .good();
+}
+
+/// A program that answers like this, in a folder for `PATH`.
+fn program(at: &Path, name: &str, script: &str) {
+    fs::create_dir_all(at).unwrap();
+    let file = at.join(name);
+    fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// "No volumes" needs an answer from everybody who could have them.
+#[test]
+fn volumes_of_another_engine_count() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("harmony");
+    let init = |domain: &str, engines: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_harmony-deploy"));
+        c.args(["init", "--yes", "--storage", "volumes", "--domain", domain])
+            .args([
+                "--admin-email",
+                "a@example.org",
+                "--public-ips",
+                "203.0.113.10",
+            ])
+            .arg("--dir")
+            .arg(&dir)
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", tmp.path().join(engines).display()),
+            );
+        c.output().unwrap()
+    };
+    let refused = |out: std::process::Output| {
+        let text = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            !out.status.success() && text.contains("This server is"),
+            "{text}"
+        );
+    };
+    let has = "[ \"$1\" = volume ] && echo harmony_postgres-data; true";
+    for (folder, docker, podman) in [
+        ("both", "true", "true"),
+        ("podman-has-it", "true", has),
+        ("podman-is-silent", "true", "exit 1"),
+    ] {
+        program(&tmp.path().join(folder), "docker", docker);
+        program(&tmp.path().join(folder), "podman", podman);
+    }
+    assert!(init("one.example.org", "both").status.success());
+    refused(init("two.example.org", "podman-has-it"));
+    refused(init("two.example.org", "podman-is-silent"));
+    let out = init("two.example.org", "both");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Runs the commands in a text: the lines that are set in and are not in brackets.
+fn run_commands(e: &Env, text: &str) {
+    let lines = text.lines().filter_map(|l| l.strip_prefix("  "));
+    let lines = lines.map(str::trim).filter(|l| !l.starts_with('('));
+    let commands: Vec<_> = lines.filter(|l| !l.starts_with("folder named")).collect();
+    let out = Command::new("sh")
+        .args(["-c", &commands.join("\n")])
+        .env("FAKE", e.fake())
+        .current_dir(e.tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{commands:?}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn aside(e: &Env) -> PathBuf {
+    let mut all = files_and_folders(&e.dir()).into_iter();
+    let is_aside = |p: &PathBuf| p.to_string_lossy().contains("before-reset-");
+    all.find(is_aside).unwrap()
+}
+
+fn files_and_folders(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .collect()
+}
+
+const NEW: [&str; 7] = [
+    "--yes",
+    "--domain",
+    "other.example.org",
+    "--admin-email",
+    "a@example.org",
+    "--public-ips",
+    "203.0.113.10",
+];
+
+#[test]
+fn the_way_back_keeps_both_servers() {
+    let e = Env::new();
+    e.write(".mine", "a hidden file");
+    let old = e.read(".env");
+    e.run("reset", &["--confirm", "example.org", "--no-backup"])
+        .good();
+    e.run("init", &NEW).good();
+    e.write("data/postgres/db", "7 new");
+    let new = e.read(".env");
+    let text = fs::read_to_string(aside(&e).join("HOW-TO-GO-BACK.txt")).unwrap();
+    run_commands(&e, &text);
+    assert_eq!(
+        (e.read(".env"), e.read("data/postgres/db")),
+        (old, "7 hello".into())
+    );
+    assert_eq!(e.read(".mine"), "a hidden file");
+    assert_eq!(files_and_folders(&aside(&e)), Vec::<PathBuf>::new());
+    let mut all = files_and_folders(&e.dir()).into_iter();
+    let kept = all
+        .find(|p| p.to_string_lossy().contains("before-return-"))
+        .unwrap();
+    assert_eq!(fs::read_to_string(kept.join(".env")).unwrap(), new);
+    assert_eq!(
+        fs::read_to_string(kept.join("data/postgres/db")).unwrap(),
+        "7 new"
+    );
 }
