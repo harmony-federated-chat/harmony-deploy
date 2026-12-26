@@ -13,12 +13,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: fsfe/reuse-action@v5
-  compose:
+  check:
     runs-on: ubuntu-latest
+    env:
+      PODMAN: docker
     steps:
       - uses: actions/checkout@v4
-      - name: compose.yaml is valid
-        run: |
-          cp .env.example .env
-          sed -i 's/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=x/; s/^POCKET_ID_ENCRYPTION_KEY=.*/POCKET_ID_ENCRYPTION_KEY=x/; s/^POCKET_ID_API_KEY=.*/POCKET_ID_API_KEY=x/' .env
-          docker compose config --quiet
+      - name: Tests
+        run: make test
+      - name: Clippy and formatting
+        run: make lint
+      - name: The static binary, and docker compose accepts what it writes
+        run: make config-check
