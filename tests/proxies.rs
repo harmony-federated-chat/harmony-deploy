@@ -138,7 +138,7 @@ fn a_proxy_in_a_container_shares_a_network() {
     // Nothing but voice is published, and there is one way out.
     assert!(!compose.contains(":8080/tcp\"") && !compose.contains(":1411/tcp\""));
     assert!(compose.contains("\n  web:\n    internal: true\n"));
-    assert!(!compose.contains("traefik"));
+    assert!(!compose.contains("traefik.http"));
     assert!(text.contains("logs chat-server | grep"), "{text}");
 
     // Every step for the web page.
@@ -190,7 +190,7 @@ fn traefik_reads_labels() {
         pocket_id.contains("!PathRegexp(") && pocket_id.contains("\"1411\""),
         "{pocket_id}"
     );
-    assert!(!service(&compose, "postgres").contains("traefik"));
+    assert!(!service(&compose, "postgres").contains("traefik.http"));
     e.good(&format!(
         "{flags} --traefik-entrypoint https --traefik-cert-resolver letsencrypt"
     ));
@@ -201,7 +201,7 @@ fn traefik_reads_labels() {
     // Elsewhere it gets a file.
     let e = Env::new();
     e.good("--proxy host --proxy-software traefik");
-    assert!(!e.read("compose.yaml").contains("traefik"));
+    assert!(!e.read("compose.yaml").contains("traefik.http"));
     assert!(
         e.read("proxy/traefik.yml")
             .contains("http://127.0.0.1:8080")
@@ -227,6 +227,8 @@ fn a_proxy_elsewhere_gets_one_address_and_a_firewall_rule() {
         assert!(text.contains(s), "{s}: {text}");
     }
     assert!(text.contains("not encrypted"), "{text}");
+    let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("{s}: {text}"));
+    assert!(at("DOCKER-USER") < at("docker compose up -d"), "{text}");
     let podman = e
         .run("--change-domain --harmony-port 8081 --engine podman")
         .text;
@@ -236,10 +238,16 @@ fn a_proxy_elsewhere_gets_one_address_and_a_firewall_rule() {
     let base = "--proxy remote --proxy-software nginx --trusted-proxies 192.168.1.2";
     let e = Env::new();
     e.bad(base, "proxy.listen");
-    for all in ["0.0.0.0", "::"] {
-        e.bad(&format!("{base} --listen {all}"), "--listen-on-all");
-    }
+    e.bad(&format!("{base} --listen 0.0.0.0"), "--listen-on-all");
     e.bad(&format!("{base} --listen 127.0.0.1"), "\"host\"");
+    // Docker serves IPv6 past the chain that the rules are for.
+    for v6 in ["fd00:9::1", ":: --listen-on-all"] {
+        e.bad(&format!("{base} --listen {v6}"), "IPv4");
+    }
+    e.bad(
+        "--proxy remote --proxy-software nginx --listen 192.168.1.5 --trusted-proxies fd00:9::2",
+        "proxy.trusted_proxies",
+    );
     e.bad(
         "--proxy remote --proxy-software nginx --listen 192.168.1.5",
         "proxy.trusted_proxies",
@@ -415,7 +423,7 @@ fn certificate_files_reach_the_turn_server() {
     ));
     assert!(compose.contains("turns:${TURN_HOST:?}"));
     assert!(text.contains("5349/tcp"));
-    assert!(text.contains(&format!("{live}/privkey.pem")), "{text}");
+    assert!(text.contains("/etc/letsencrypt"), "{text}");
     e.good(&format!("{HOST} --turn-certificate none"));
     assert!(!e.read("compose.yaml").contains("turn-certificate"));
     let e = Env::new();
@@ -522,4 +530,208 @@ fn a_name_for_a_changing_address() {
     let e = Env::new();
     let out = e.run(&format!("{flags} --public-ips http://x.org"));
     assert!(!out.ok && out.text.contains("voice.public_ips"));
+}
+
+/// A program that stands in for docker: it notes what it is asked, and `ps` shows `ps`.
+fn engine(e: &Env, ps: &str) -> (String, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let path = e.tmp.path().join("docker");
+    let log = e.tmp.path().join("docker.log");
+    fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in\nps) printf '{ps}';;\ncompose) echo \"$*\" >> '{}';;\nesac\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = fs::remove_file(&log);
+    (path.display().to_string(), log)
+}
+
+#[test]
+fn up_waits_for_the_firewall() {
+    let e = Env::new();
+    let (docker, log) = engine(&e, "");
+    let out = e.init(&format!("{REMOTE} --up --engine {docker}"));
+    assert!(!out.ok, "{}", out.text);
+    assert!(out.text.contains("DOCKER-USER") && out.text.contains("--firewall-ready"));
+    assert!(e.has("compose.yaml"));
+    assert!(!log.exists(), "it was started: {}", out.text);
+    // Nothing changed, but nothing runs either.
+    let out = e.run(&format!("--up --engine {docker}"));
+    assert!(!out.ok && !log.exists(), "{}", out.text);
+    let out = e.run(&format!("--up --firewall-ready --engine {docker}"));
+    assert!(out.ok && log.exists(), "{}", out.text);
+    // Once it runs, only another address, port or proxy needs other rules.
+    let (docker, log) = engine(&e, "0123 \\n");
+    assert!(e.run(&format!("--up --engine {docker}")).ok && log.exists());
+    for change in [
+        "--harmony-port 8089",
+        "--trusted-proxies 192.168.1.3",
+        "--listen 192.168.1.6",
+    ] {
+        let (docker, log) = engine(&e, "0123 \\n");
+        let out = e.run(&format!("{change} --up --engine {docker}"));
+        assert!(!out.ok && !log.exists(), "{change}: {}", out.text);
+    }
+    let e = Env::new();
+    e.bad(&format!("{HOST} --firewall-ready"), "--firewall-ready");
+}
+
+#[test]
+fn services_with_other_names_need_a_stop_first() {
+    let e = Env::new();
+    e.good("");
+    let text = e.good(&format!("{CONTAINER} --engine docker"));
+    assert!(
+        text.contains("docker compose down --remove-orphans\n  docker compose up -d"),
+        "{text}"
+    );
+    let calls = |log: &PathBuf| fs::read_to_string(log).unwrap();
+    // The containers of before, although the files are new already.
+    let (docker, log) = engine(&e, "harmony\\npostgres\\n");
+    let out = e.run(&format!("--up --engine {docker}"));
+    assert!(out.ok, "{}", out.text);
+    assert_eq!(
+        calls(&log),
+        "compose config -q\ncompose down --remove-orphans\ncompose up -d --remove-orphans\n"
+    );
+    let (docker, log) = engine(&e, "chat-server\\npostgres\\n");
+    assert!(e.run(&format!("--up --engine {docker}")).ok);
+    assert_eq!(calls(&log), "compose up -d --remove-orphans\n");
+}
+
+#[test]
+fn an_override_for_a_service_that_is_gone_gets_a_note() {
+    for file in ["compose.override.yaml", "compose.override.yml"] {
+        let e = Env::new();
+        e.good("");
+        fs::write(
+            e.dir().join(file),
+            "# mine\nservices:\n  harmony:\n    environment:\n      caddy: x\n  mail:\n    image: x\nvolumes:\n  caddy:\n",
+        )
+        .unwrap();
+        assert!(!e.run("").text.contains(file));
+        let text = e.good(CONTAINER);
+        assert!(
+            text.contains(&format!("{file} has settings for harmony"))
+                && text.contains("chat-server"),
+            "{text}"
+        );
+        assert!(!text.contains("settings for mail") && !text.contains("settings for caddy"));
+        // As long as it is wrong.
+        assert!(e.run("").text.contains("settings for harmony"));
+    }
+}
+
+#[test]
+fn traefik_leaves_everything_else_alone() {
+    for flags in [
+        "",
+        HOST,
+        "--proxy host --proxy-software traefik",
+        "--turn-certificate /c/c.pem --turn-key /c/k.pem",
+        "--proxy container --proxy-network edge --proxy-software traefik",
+    ] {
+        let e = Env::new();
+        e.good(flags);
+        let compose = e.read("compose.yaml");
+        let services = compose.split("\nservices:\n").nth(1).unwrap();
+        let services = services.split("\nnetworks:\n").next().unwrap();
+        for name in services
+            .lines()
+            .filter_map(|l| l.strip_prefix("  ")?.strip_suffix(':'))
+            .filter(|l| !l.starts_with([' ', '#']))
+        {
+            let service = service(&compose, name);
+            assert_eq!(service.matches("    labels:\n").count(), 1, "{service}");
+            let ours = flags.contains("edge") && ["chat-server", "chat-pocket-id"].contains(&name);
+            assert!(
+                service.contains(&format!("      traefik.enable: \"{ours}\"\n")),
+                "{flags}: {service}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_certificate_folder_that_is_missing_stops_the_start() {
+    let e = Env::new();
+    let missing = e.tmp.path().join("no/live/turn");
+    let flags = format!(
+        "{HOST} --turn-certificate {0}/fullchain.pem --turn-key {0}/privkey.pem",
+        missing.display()
+    );
+    let text = e.good(&flags);
+    assert!(text.contains("the server does not start"), "{text}");
+    let (docker, log) = engine(&e, "");
+    let out = e.run(&format!("--up --engine {docker}"));
+    assert!(!out.ok && !log.exists(), "{}", out.text);
+    // The folder is enough: the rest is only TURN over TLS.
+    fs::create_dir_all(e.tmp.path().join("no/live")).unwrap();
+    let out = e.run(&format!("--up --engine {docker}"));
+    assert!(out.ok && log.exists(), "{}", out.text);
+    assert!(
+        out.text.contains("there is no TURN over TLS"),
+        "{}",
+        out.text
+    );
+}
+
+#[test]
+fn the_domain_itself_goes_straight_to_harmony() {
+    let e = Env::new();
+    e.good("--proxy host --proxy-software nginx --web-host web.example.org");
+    let s = e.read("proxy/nginx-domain.conf");
+    assert!(s.contains("proxy_pass http://127.0.0.1:8080;"), "{s}");
+    let e = Env::new();
+    let text = e.good(&format!("{CONTAINER} --web-host web.example.org"));
+    let s = e.read("proxy/npm-domain.conf");
+    // A fixed name that is not there would stop the whole proxy.
+    assert!(
+        s.contains("set $harmony_to chat-server:8080;")
+            && s.contains("proxy_pass http://$harmony_to;"),
+        "{s}"
+    );
+    for step in [
+        "Redirection Hosts",
+        "Forward Domain web.example.org",
+        "Preserve Path",
+    ] {
+        assert!(text.contains(step), "{step}: {text}");
+    }
+}
+
+#[test]
+fn small_things_are_said() {
+    let e = Env::new();
+    for network in ["bridge", "host", "none"] {
+        e.bad(
+            &format!("--proxy container --proxy-software caddy --proxy-network {network}"),
+            "docker network create",
+        );
+    }
+    let text = e.good(&format!("{REMOTE} --turn-host chat.example.org"));
+    assert!(text.contains("TURN cannot work"), "{text}");
+    let text = e.good(&format!("{TUNNEL} --web-host web.example.org"));
+    assert!(
+        text.contains("chat.example.org, path ^/.well-known/polyproto-core$"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("type A)") && !text.contains("80 and 443"),
+        "{text}"
+    );
+    // The files of the choice before stay, and must not be taken for the new ones.
+    assert!(
+        text.contains("proxy/haproxy.cfg") && text.contains("no longer"),
+        "{text}"
+    );
+    let e = Env::new();
+    assert!(
+        e.good("--proxy host --proxy-software traefik")
+            .contains("Traefik 3")
+    );
 }

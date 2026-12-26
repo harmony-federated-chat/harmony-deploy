@@ -65,6 +65,9 @@ struct Init {
     /// address and passkeys.
     #[arg(long)]
     change_domain: bool,
+    /// With --up and a proxy on another machine: the firewall rules that init prints are in place
+    #[arg(long)]
+    firewall_ready: bool,
     #[command(flatten)]
     given: Given,
 }
@@ -432,6 +435,12 @@ fn run(mut init: Init) -> Result<()> {
         plan.warnings.extend(local_warnings(&answers));
     }
     let plan = plan;
+    if init.firewall_ready && plan.firewall.is_none() {
+        return Err(Error(
+            "--firewall-ready has no effect: it is for a proxy on another machine (--proxy remote)."
+                .into(),
+        ));
+    }
     print!("{}{}", report::changes(&plan), report::warnings(&plan));
     if init.dry_run {
         print!(
@@ -460,6 +469,25 @@ fn run(mut init: Init) -> Result<()> {
                 "Not started: merge the .new files first, then run again.".into(),
             ));
         }
+        if let Some(folder) = missing_certificate_folder(&answers) {
+            return Err(Error(format!(
+                "Not started: {} is not there, and the server does not start without it. Get the \
+                 certificate first, or run again with --turn-certificate none.",
+                folder.display()
+            )));
+        }
+        if let Some(f) = &plan.firewall
+            && !init.firewall_ready
+            && (f.changed || !engine.has_containers(&plan)?)
+        {
+            print!("\n{}", report::firewall(f, engine.is_podman()));
+            if !ask("Are these rules in place? [y/N] ", init.non_interactive)?.unwrap_or(false) {
+                return Err(Error(
+                    "Not started. When the rules are in place, run again with --up --firewall-ready."
+                        .into(),
+                ));
+            }
+        }
         engine.up(&plan)?;
     }
     if changed || init.up {
@@ -480,10 +508,26 @@ fn run(mut init: Init) -> Result<()> {
     Ok(())
 }
 
+/// Compose must not make a folder for certificates, so it stops when there is none.
+fn missing_certificate_folder(a: &Answers) -> Option<&Path> {
+    let Certificate::Files { certificate, key } = a.certificate() else {
+        return None;
+    };
+    [certificate, key]
+        .into_iter()
+        .map(|file| render::certificate_root(file))
+        .find(|dir| a.has_turns() && matches!(dir.try_exists(), Ok(false)))
+}
+
 /// What this machine shows: files that are not there, an address it does not have.
 fn local_warnings(a: &Answers) -> Vec<String> {
     let mut all = Vec::new();
-    if let Certificate::Files { certificate, key } = a.certificate()
+    if let Some(folder) = missing_certificate_folder(a) {
+        all.push(format!(
+            "{} is not there. Until it is, the server does not start: get the certificate first.",
+            folder.display()
+        ));
+    } else if let Certificate::Files { certificate, key } = a.certificate()
         && a.has_turns()
     {
         for file in [certificate, key] {
@@ -538,22 +582,30 @@ fn check_container(init: &Init, dir: &Path) -> Result<()> {
 }
 
 fn confirm(non_interactive: bool) -> Result<()> {
-    if non_interactive || !std::io::stdin().is_terminal() {
-        return Err(Error(
+    match ask("Write these files? [y/N] ", non_interactive)? {
+        Some(true) => Ok(()),
+        Some(false) => Err(Error("Nothing was written.".into())),
+        None => Err(Error(
             "Nothing was written. Add --yes to write these files without a question.".into(),
-        ));
+        )),
     }
-    print!("Write these files? [y/N] ");
+}
+
+/// `None` when nobody can answer.
+fn ask(question: &str, non_interactive: bool) -> Result<Option<bool>> {
+    if non_interactive || !std::io::stdin().is_terminal() {
+        return Ok(None);
+    }
+    print!("{question}");
     let _ = std::io::stdout().flush();
     let mut line = String::new();
     std::io::stdin()
         .read_line(&mut line)
         .map_err(|e| Error(format!("Could not read your answer: {e}")))?;
-    if matches!(line.trim().to_lowercase().as_str(), "y" | "yes") {
-        Ok(())
-    } else {
-        Err(Error("Nothing was written.".into()))
-    }
+    Ok(Some(matches!(
+        line.trim().to_lowercase().as_str(),
+        "y" | "yes"
+    )))
 }
 
 #[cfg(test)]

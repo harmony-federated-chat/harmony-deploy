@@ -329,7 +329,7 @@ done
 }
 
 /// The folder to mount for a file. certbot's `live/` holds links into `archive/` next to it.
-fn certificate_root(file: &Path) -> &Path {
+pub fn certificate_root(file: &Path) -> &Path {
     file.ancestors()
         .find(|d| d.file_name().is_some_and(|n| n == "live"))
         .and_then(Path::parent)
@@ -559,7 +559,7 @@ fn caddy_service(a: &Answers, config_hash: &str) -> String {
       AUTH_HOST: ${{AUTH_HOST:?}}
       ADMIN_EMAIL: ${{ADMIN_EMAIL:?}}
 {}{}    labels:
-      org.harmony.config: \"{config_hash}\"
+{NOT_FOR_TRAEFIK}      org.harmony.config: \"{config_hash}\"
     volumes:
 {}{}{}    networks:
       web:
@@ -607,7 +607,7 @@ fn certificate_service(a: &Answers, certificate: &Path, key: &Path, config_hash:
     network_mode: none
     read_only: true
     labels:
-      org.harmony.config: \"{config_hash}\"
+{NOT_FOR_TRAEFIK}      org.harmony.config: \"{config_hash}\"
     volumes:
 {}{}{}{}",
         bind("config/turn-certificate", "/etc/turn-certificate", true),
@@ -617,10 +617,13 @@ fn certificate_service(a: &Answers, certificate: &Path, key: &Path, config_hash:
     )
 }
 
+/// Traefik publishes every container it finds, unless told otherwise, and past our rules.
+const NOT_FOR_TRAEFIK: &str = "      traefik.enable: \"false\"\n";
+
 /// What Traefik reads from a container on its network. `rule` is in backticks, as Traefik wants.
 fn traefik_labels(a: &Answers, service: &str, rule: &str, port: u16) -> String {
     if !a.proxy.is_traefik() || a.proxy.shared_network().is_none() {
-        return String::new();
+        return format!("    labels:\n{NOT_FOR_TRAEFIK}");
     }
     let router = format!("traefik.http.routers.{service}");
     let resolver = a.proxy.traefik_cert_resolver.as_ref();
@@ -772,7 +775,8 @@ fn postgres_service(a: &Answers) -> String {
       POSTGRES_USER: harmony
       POSTGRES_PASSWORD: ${{POSTGRES_PASSWORD:?}}
       POSTGRES_DB: harmony
-    volumes:
+    labels:
+{NOT_FOR_TRAEFIK}    volumes:
 {}    networks:
       db:
 {}    healthcheck:
@@ -864,7 +868,7 @@ fn coturn_service(a: &Answers, config_hash: &str) -> String {
       SFU_IP: {}
       RELAY_IP: {}
     labels:
-      org.harmony.config: \"{config_hash}\"
+{NOT_FOR_TRAEFIK}      org.harmony.config: \"{config_hash}\"
     volumes:
 {}{}    networks:
       turn:

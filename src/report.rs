@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 use crate::apply::is_root;
 use crate::managed::Action;
 use crate::plan::{Firewall, Plan};
+use crate::proxy::Kind;
 
 /// What a run would change.
 pub fn changes(plan: &Plan) -> String {
@@ -83,12 +84,22 @@ pub fn conflicts(plan: &Plan) -> String {
 
 /// What the network needs: DNS records and open ports.
 pub fn network(plan: &Plan) -> String {
-    let mut s = "DNS records (type A) to make at your domain provider:\n".to_owned();
+    let tunnel = plan.proxy_kind == Kind::Tunnel;
+    let mut s = if tunnel {
+        "DNS records at your domain provider:\n".to_owned()
+    } else {
+        "DNS records (type A) to make at your domain provider:\n".to_owned()
+    };
     for r in &plan.dns {
         let _ = writeln!(s, "  {:<34} {}", r.name, r.value);
     }
-    s += "  Only type A: the server has no IPv6 yet. Remove AAAA records of these names, they break\n  \
-          the certificate or make all visitors look like one.\n";
+    s += if tunnel {
+        "  The tunnel's records are of the type its provider says, and some providers make them\n  \
+          themselves (cloudflared: cloudflared tunnel route dns <tunnel> <name>). Any other is type A.\n"
+    } else {
+        "  Only type A: the server has no IPv6 yet. Remove AAAA records of these names, they break\n  \
+          the certificate or make all visitors look like one.\n"
+    };
     if let Some(ip) = &plan.voice_ip
         && ip.parse::<std::net::Ipv4Addr>().is_ok()
     {
@@ -111,56 +122,55 @@ pub fn network(plan: &Plan) -> String {
             p.purpose
         );
     }
-    if plan.proxy_steps.is_some() {
+    if plan.proxy_steps.is_some() && !tunnel {
         s += "  Those for the web (80 and 443) are your proxy's.\n";
     }
     s
 }
 
-/// The rules that keep everybody but the proxy away from the services.
-fn firewall(f: &Firewall, podman: bool) -> String {
+/// The rules that keep everybody but the proxy away from the services. They have to be there
+/// before the server starts.
+pub fn firewall(f: &Firewall, podman: bool) -> String {
     let ports = [f.at.harmony.port(), f.at.pocket_id.port()];
     let mut s = format!(
-        "Let only your proxy ({}) reach ports {} and {}. Anybody else who does can pretend to be\n\
-         somebody else, and can open Pocket ID's setup.",
+        "FIRST, before the server starts: let only your proxy ({}) reach ports {} and {}.\n\
+         Anybody else who does can pretend to be somebody else, and at the first start can become\n\
+         the administrator.",
         f.allowed.join(", "),
         ports[0],
         ports[1]
     );
     if podman {
-        s += " In the firewall of this machine (ufw, firewalld), allow\n\
-              these two ports only from there. Podman as root goes past those two: then use the\n\
-              firewall between the machines, or a listen address only the proxy can reach.\n";
+        s += " In the firewall of this machine (ufw, firewalld), allow these two ports\n\
+              only from there. Podman as root goes past those two: then use the firewall between\n\
+              the machines, or a listen address only the proxy can reach.\n";
         return s;
     }
-    s += " Docker goes past ufw and firewalld, so it\n\
-          needs rules of its own (as root; put them where they run after each start of docker):\n";
-    for v6 in [false, true] {
-        let ours = |p: &&String| p.contains(':') == v6;
-        let all = f.at.harmony.ip().is_unspecified();
-        if !all && f.at.harmony.is_ipv6() != v6 {
-            continue;
-        }
-        let to = if all {
-            String::new()
-        } else {
-            format!(" --ctorigdst {}", f.at.harmony.ip())
+    s += " Docker goes past ufw and firewalld, so it needs rules of its\n\
+          own (as root, with docker running; put them where they run after each start of docker):\n";
+    let to = if f.at.harmony.ip().is_unspecified() {
+        String::new()
+    } else {
+        format!(" --ctorigdst {}", f.at.harmony.ip())
+    };
+    for port in ports {
+        // The state DNAT: only what comes in through a published port, not what containers ask
+        // of other machines.
+        let rule = |from: &str, then: &str| {
+            format!(
+                "  iptables -I DOCKER-USER{from} -p tcp -m conntrack --ctstate DNAT \
+                 --ctdir ORIGINAL{to} --ctorigdstport {port} -j {then}\n"
+            )
         };
-        let program = if v6 { "ip6tables" } else { "iptables" };
-        for port in ports {
-            let rule = |from: &str, then: &str| {
-                format!(
-                    "  {program} -I DOCKER-USER{from} -p tcp -m conntrack --ctstate NEW \
-                     --ctdir ORIGINAL{to} --ctorigdstport {port} -j {then}\n"
-                )
-            };
-            // -I puts each before the last, so the one for everybody comes first.
-            s += &rule("", "DROP");
-            for p in f.allowed.iter().filter(ours) {
-                s += &rule(&format!(" -s {p}"), "RETURN");
-            }
+        // -I puts each before the last, so the one for everybody comes first.
+        s += &rule("", "DROP");
+        for p in &f.allowed {
+            s += &rule(&format!(" -s {p}"), "RETURN");
         }
     }
+    s += "If iptables says that there is no such chain, these rules do not work with your docker: do\n\
+          not start the server then. Rules for an earlier proxy or port stay until you remove them\n\
+          (iptables -S DOCKER-USER shows all; -D instead of -I removes one).\n";
     s
 }
 
@@ -183,6 +193,9 @@ pub fn next_steps(plan: &Plan, start: &Start) -> String {
     if start.done {
         s += "Started.\n";
     } else {
+        if let Some(f) = &plan.firewall {
+            s += &firewall(f, start.podman);
+        }
         s += if plan.conflicts().next().is_some() {
             "When you have merged the .new files:\n"
         } else {
@@ -193,7 +206,7 @@ pub fn next_steps(plan: &Plan, start: &Start) -> String {
         } else {
             let _ = writeln!(s, "  cd {}", plan.dir.display());
         }
-        if start.podman && !plan.new_folder {
+        if start.podman && !plan.new_folder || plan.renamed {
             let _ = writeln!(s, "  {engine} compose down --remove-orphans");
         }
         let _ = writeln!(
@@ -218,9 +231,6 @@ pub fn next_steps(plan: &Plan, start: &Start) -> String {
         };
         s += "Without root, podman gives all visitors one address. They share the limits against\n\
               abuse, so one of them can use those up for all.\n";
-    }
-    if let Some(f) = &plan.firewall {
-        s += &firewall(f, start.podman);
     }
     if let Some(steps) = &plan.proxy_steps {
         let _ = write!(

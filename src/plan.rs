@@ -36,6 +36,10 @@ pub struct Plan {
     pub files: Vec<FileChange>,
     pub ports: Vec<Port>,
     pub dns: Vec<DnsRecord>,
+    /// The services had other names, so the running ones have to go before the new ones come.
+    pub renamed: bool,
+    /// The kind of proxy.
+    pub proxy_kind: Kind,
     /// The name of Harmony's service in the compose file.
     pub harmony_service: String,
     /// What to do with a proxy outside the stack.
@@ -80,6 +84,8 @@ pub struct Port {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Firewall {
+    /// Other rules than the files that were there needed.
+    pub changed: bool,
     pub allowed: Vec<String>,
     pub at: Publish,
 }
@@ -229,8 +235,20 @@ pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
     files.push(answers_file(dir, answers)?);
 
     let mut warnings = warnings(answers);
+    let mut saved_proxies = Vec::new();
     if let Some(saved) = saved_answers(dir)? {
         warnings.extend(back_to_default(&saved, answers));
+        saved_proxies = saved.proxy.trusted_proxies;
+    }
+    warnings.extend(override_warnings(dir, answers)?);
+    let new: Vec<_> = files.iter().map(|f| f.path).collect();
+    for old in snippets::ALL {
+        if !new.contains(&old) && dir.join(old).exists() {
+            warnings.push(format!(
+                "{old} is from an earlier choice and is no longer kept up to date. Do not use it; \
+                 you can delete it."
+            ));
+        }
     }
     if let Some(old) = old_env
         .get("ADMIN_EMAIL")
@@ -271,6 +289,9 @@ pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
         files,
         ports: ports(answers),
         dns: dns(answers),
+        renamed: managed::is_ours(old_compose)
+            && !old_compose.contains(&format!("\n  {}:\n", answers.harmony_service())),
+        proxy_kind: answers.proxy.kind,
         harmony_service: answers.harmony_service(),
         proxy_steps: (!answers.proxy.is_caddy()).then(|| snippets::steps(answers)),
         firewall: answers
@@ -278,6 +299,9 @@ pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
             .publish()
             .filter(|_| answers.proxy.kind == Kind::Remote)
             .map(|at| Firewall {
+                changed: old_env.get("HARMONY_LISTEN") != Some(&at.harmony.to_string())
+                    || old_env.get("POCKET_ID_LISTEN") != Some(&at.pocket_id.to_string())
+                    || saved_proxies != answers.proxy.trusted_proxies,
                 allowed: answers.proxy.trusted_proxies.clone(),
                 at,
             }),
@@ -289,6 +313,62 @@ pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
             .cloned(),
         warnings,
     })
+}
+
+/// The names compose reads the administrator's own file by.
+pub const OVERRIDES: [&str; 2] = ["compose.override.yaml", "compose.override.yml"];
+
+/// Settings for a service that has another name now make a new, empty service, and compose
+/// refuses the whole stack.
+fn override_warnings(dir: &Path, a: &Answers) -> Result<Vec<String>> {
+    let mut all = Vec::new();
+    for file in OVERRIDES {
+        let text = read(&dir.join(file))?.unwrap_or_default();
+        for name in services(&text) {
+            let new = if name == "harmony" || name == format!("{}-server", a.project) {
+                Some(a.harmony_service())
+            } else if name == "pocket-id" || name == format!("{}-pocket-id", a.project) {
+                Some(a.pocket_id_service())
+            } else {
+                None
+            };
+            let gone = match (&*name, &new) {
+                (_, Some(new)) => name != *new,
+                ("caddy", _) => !a.proxy.is_caddy(),
+                ("coturn", _) => !a.has_coturn(),
+                _ => false,
+            };
+            if gone {
+                all.push(format!(
+                    "{file} has settings for {name}, and this stack has no service with that name \
+                     any more, so it will not start. {}",
+                    match new {
+                        Some(new) => format!("Change the name to {new} there."),
+                        None => "Remove them there.".to_owned(),
+                    }
+                ));
+            }
+        }
+    }
+    Ok(all)
+}
+
+/// The names under `services:` in a compose file.
+fn services(text: &str) -> Vec<String> {
+    let mut depth = None;
+    text.lines()
+        .skip_while(|l| l.trim_end() != "services:")
+        .skip(1)
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+        .take_while(|l| l.starts_with([' ', '\t']))
+        .filter_map(|l| {
+            let indent = l.len() - l.trim_start().len();
+            (indent == *depth.get_or_insert(indent)).then(|| {
+                let name = l.trim().split(':').next().unwrap_or_default();
+                name.trim_matches(['"', '\'']).to_owned()
+            })
+        })
+        .collect()
 }
 
 /// An answers file replaces the saved answers completely, so what somebody once set with a flag
@@ -588,6 +668,16 @@ fn proxy_warnings(a: &Answers) -> Vec<String> {
                 .into(),
         );
     }
+    if matches!(proxy.kind, Kind::Remote | Kind::Tunnel)
+        && a.has_coturn()
+        && [&*a.domain, a.web_host(), &a.auth_host()].contains(&&*a.turn_host())
+    {
+        all.push(format!(
+            "{} leads to your proxy and not to this machine, so TURN cannot work there. Give \
+             another name with --turn-host.",
+            a.turn_host()
+        ));
+    }
     match proxy.kind {
         Kind::Remote => {
             all.push(
@@ -621,15 +711,6 @@ fn proxy_warnings(a: &Answers) -> Vec<String> {
                     String::new()
                 }
             ));
-            if a.has_coturn()
-                && [&*a.domain, a.web_host(), &a.auth_host()].contains(&&*a.turn_host())
-            {
-                all.push(format!(
-                    "{} goes through the tunnel, so TURN cannot work there. Give another name \
-                     with --turn-host.",
-                    a.turn_host()
-                ));
-            }
         }
         _ => {}
     }

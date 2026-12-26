@@ -324,6 +324,15 @@ impl Proxy {
                  docker network ls"
                     .into(),
             ),
+            // Containers have no names on docker's own networks.
+            Some(n) if ["bridge", "host", "none"].contains(&&**n) => add(
+                "proxy.network",
+                format!(
+                    "{n:?} is one of docker's own networks, where containers do not find each \
+                     other. Make one with docker network create proxy, and connect your proxy's \
+                     container to it with docker network connect proxy <container>"
+                ),
+            ),
             Some(n) if !is_name(n) => add(
                 "proxy.network",
                 format!("{n:?} is not the name of a container network"),
@@ -368,6 +377,16 @@ impl Proxy {
                  VPN (--listen)"
                     .into(),
             ),
+            // Docker serves IPv6 with a program of its own, past the chain that the printed
+            // firewall rules are for. Harmony's networks have only IPv4.
+            Some(ip) if ip.is_ipv6() => add(
+                "proxy.listen",
+                format!(
+                    "{ip} is an IPv6 address, and docker lets IPv6 past the firewall rules that \
+                     keep everybody but your proxy out. Give an IPv4 address of this machine, for \
+                     example in a VPN"
+                ),
+            ),
             Some(ip) if ip.is_unspecified() && !self.listen_on_all => add(
                 "proxy.listen",
                 format!(
@@ -397,7 +416,7 @@ impl Proxy {
             if !net::is_address_or_network(p) {
                 add(
                     "proxy.trusted_proxies",
-                    format!("{p:?} is not an address such as 192.168.1.2 or 10.8.0.0/24"),
+                    format!("{p:?} is not an IPv4 address such as 192.168.1.2 or 10.8.0.0/24"),
                 );
             }
         }
@@ -422,12 +441,12 @@ mod tests {
         assert_eq!(host.pocket_id.to_string(), "127.0.0.1:1411");
         assert!(Proxy::new(Kind::Host).public_ports().is_empty());
         let remote = Proxy {
-            listen: Some("fd00::5".parse().unwrap()),
+            listen: Some("192.168.1.5".parse().unwrap()),
             ..Proxy::new(Kind::Remote)
         };
         assert_eq!(
             remote.publish().unwrap().harmony.to_string(),
-            "[fd00::5]:8080"
+            "192.168.1.5:8080"
         );
         assert!(Proxy::default().publish().is_none());
         // Which address to listen on is never guessed.

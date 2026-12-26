@@ -88,7 +88,7 @@ containers you trust.
 
 **Nginx Proxy Manager:** make a proxy host for each of the two names, as the steps say, and paste the files
 `proxy/npm-chat.conf` and `proxy/npm-auth.conf` into their Advanced parts.
-**Traefik** needs no file: it reads labels in `compose.yaml`. `--traefik-entrypoint` (default `websecure`) and
+**Traefik** (version 3) needs no file: it reads labels in `compose.yaml`. `--traefik-entrypoint` (default `websecure`) and
 `--traefik-cert-resolver` fit them to yours.
 
 ### A proxy on another machine: `--proxy remote`
@@ -98,11 +98,14 @@ harmony-deploy init ... --proxy remote --proxy-software haproxy --listen 10.8.0.
 ```
 
 `--listen` is the address of this machine in your own network or VPN, and `--trusted-proxies` the address your proxy
-connects from. All addresses (`0.0.0.0`) are refused without `--listen-on-all`. The traffic between the two is not
+connects from, both IPv4. All addresses (`0.0.0.0`) are refused without `--listen-on-all`. The traffic between the two is not
 encrypted, so use a VPN such as WireGuard when the proxy is elsewhere, for example on a rented server.
 
-Harmony cannot tell your proxy from another machine, so **a firewall must**: `init` prints the rules. Docker goes past
-ufw and firewalld, so there the rules are for its `DOCKER-USER` chain, and you have to load them again after a restart.
+Harmony cannot tell your proxy from another machine, so **a firewall must, before the server starts**: at the first
+start anybody who reaches the ports can become the administrator. `init` prints the rules. Docker goes past ufw and
+firewalld, so there the rules are for its `DOCKER-USER` chain, and you have to load them again after a restart. `--up`
+asks whether they are in place, or wants `--firewall-ready`. An IPv6 address is refused, because docker lets IPv6 past
+that chain.
 The proxy needs a private address (10.x, 192.168.x, 172.16-31.x, 100.64-127.x): from a public one Harmony does not take
 the visitors' addresses, and all people share one limit.
 
@@ -127,12 +130,15 @@ connects again.
   while the server runs on `chat.example.org`. Then `https://example.org/.well-known/polyproto-core` has to be passed
   on to Harmony. The snippets have that part, and you can put it wherever your site is.
 - **More proxies in a row**, for example Cloudflare's in front of Nginx Proxy Manager: `--proxy-hops 2`. The last one
-  must then take connections only from the one before it.
+  must then take connections only from the one before it. With Traefik, Pocket ID then also needs to know which address
+  is the visitor's; the steps say how.
 - **TURN over TLS** needs a certificate. Without the bundled Caddy there is none, and people behind the strictest
   firewalls have no voice. If certbot or your proxy keeps one for the TURN name in files, give them:
   `--turn-certificate /etc/letsencrypt/live/turn.example.org/fullchain.pem --turn-key .../privkey.pem`. A small container
-  reads them and hands a copy to the TURN server, also after a renewal. Links must stay in the folder of the file, or
-  under the parent of `live/`.
+  reads them and hands a copy to the TURN server, also after a renewal. The folder must exist before the server starts.
+  That container sees the whole folder of the file, and for certbot's `live/` the folder above it, because of the links
+  in there: so it can read the keys of your other sites. It has no network. Nginx Proxy Manager keeps its certificates
+  as certbot does, in `live/npm-<number>/` in the folder it has as `/etc/letsencrypt`.
 - An answer that would have no effect with the chosen kind is refused.
 
 ## Files
@@ -145,7 +151,7 @@ connects again.
 | `config/` | Configuration of Caddy and coturn. |
 | `proxy/` | For a proxy of your own: snippets, and what to do with them. Copies in your proxy do not follow by themselves. |
 | `data/` | `postgres`, `harmony` (the server's key), `pocket-id`, `caddy` (certificates), `coturn`. |
-| `compose.override.yaml` | Yours, for additions such as more Harmony settings. Never touched. |
+| `compose.override.yaml` | Yours, for additions such as more Harmony settings. Never touched. With `--proxy container` the services have other names; `init` tells you what to change in it. |
 
 You can run `init` as often as you like. Secrets are made once and kept. Files you edited are left alone: when there is
 a new version of one, it goes to `<file>.new` and you see the difference. Nothing is ever deleted. An edit in `config/`

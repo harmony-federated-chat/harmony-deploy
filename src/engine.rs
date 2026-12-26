@@ -84,14 +84,15 @@ impl Engine {
     pub fn up(&self, plan: &Plan) -> Result<()> {
         let dir = &plan.dir;
         if !self.is_podman() {
+            // Compose cannot change a network that containers with other names are still on.
+            if self.has_other_names(plan)? {
+                self.check_new_version(dir).map_err(still_running)?;
+                self.compose(dir, &["down", "--remove-orphans"])?;
+            }
             return self.compose(dir, &["up", "-d", "--remove-orphans"]);
         }
         if self.is_older_than_files(plan)? {
-            self.check_new_version(dir).map_err(|e| {
-                Error(format!(
-                    "{e}\nThe files are written, but the server is still running with the old ones."
-                ))
-            })?;
+            self.check_new_version(dir).map_err(still_running)?;
             self.compose(dir, &["down", "--remove-orphans"])?;
         }
         self.compose(dir, &["up", "-d"])
@@ -101,11 +102,13 @@ impl Engine {
     fn check_new_version(&self, dir: &Path) -> Result<()> {
         self.compose(dir, &["config", "-q"])?;
         for image in images(dir) {
-            if !self
-                .command(&["image", "exists", &image])
-                .status()?
-                .success()
-            {
+            let mut there = if self.is_podman() {
+                self.command(&["image", "exists", &image])
+            } else {
+                self.command(&["image", "inspect", &image])
+            };
+            there.command.stdout(Stdio::null()).stderr(Stdio::null());
+            if !there.status()?.success() {
                 println!("Fetching {image}");
                 if !self.command(&["pull", &image]).status()?.success() {
                     return Err(Error(format!("Could not fetch {image}.")));
@@ -134,6 +137,28 @@ impl Engine {
                 }
             })
             .collect())
+    }
+
+    /// Whether the stack has any containers, running or not.
+    pub fn has_containers(&self, plan: &Plan) -> Result<bool> {
+        Ok(!self.containers(&plan.project)?.is_empty())
+    }
+
+    /// Whether there is a container of a service that had another name with the proxy of before.
+    fn has_other_names(&self, plan: &Plan) -> Result<bool> {
+        let services = self.ask(&[
+            "ps",
+            "-a",
+            "--filter",
+            &format!("label=com.docker.compose.project={}", plan.project),
+            "--format",
+            "{{.Label \"com.docker.compose.service\"}}",
+        ])?;
+        let shared = format!("{}-server", plan.project);
+        Ok(services
+            .lines()
+            .map(str::trim)
+            .any(|s| (s == "harmony" || s == shared) && s != plan.harmony_service))
     }
 
     /// Whether a container was made before the files were last changed, in this run or before.
@@ -185,6 +210,12 @@ impl Engine {
             )))
         }
     }
+}
+
+fn still_running(e: Error) -> Error {
+    Error(format!(
+        "{e}\nThe files are written, but the server is still running with the old ones."
+    ))
 }
 
 struct Run {

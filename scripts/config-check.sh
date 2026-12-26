@@ -26,7 +26,7 @@ for variant in "" "--storage volumes" "--voice direct" "--voice off" "--voice of
     "--proxy container --proxy-network proxy --proxy-software nginx-proxy-manager" \
     "--proxy container --proxy-network proxy --proxy-software traefik --traefik-cert-resolver le --web-host chat.example.org" \
     "--proxy remote --proxy-software haproxy --listen 192.168.1.5 --trusted-proxies 192.168.1.2" \
-    "--proxy remote --proxy-software caddy --listen fd00::5 --trusted-proxies fd00::2" \
+    "--proxy remote --proxy-software caddy --listen 0.0.0.0 --listen-on-all --trusted-proxies 10.8.0.0/24" \
     "--proxy tunnel --proxy-software cloudflared" "--proxy tunnel --proxy-software pangolin --proxy-network proxy --voice off"; do
     n=$((n + 1))
     dir=$work/stack$n

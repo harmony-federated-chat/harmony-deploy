@@ -17,10 +17,30 @@ use crate::proxy::{Kind, POCKET_ID_CLOSED, Software, closed_pattern};
 /// The only path the domain itself has to answer when the server has another web name.
 pub const DISCOVERY: &str = "/.well-known/polyproto-core";
 pub const STEPS: &str = "proxy/steps.txt";
+/// Every file this module can write.
+pub const ALL: [&str; 10] = [
+    "proxy/Caddyfile",
+    "proxy/nginx.conf",
+    "proxy/nginx-domain.conf",
+    "proxy/npm-chat.conf",
+    "proxy/npm-auth.conf",
+    "proxy/npm-domain.conf",
+    "proxy/traefik.yml",
+    "proxy/haproxy.cfg",
+    "proxy/cloudflared.yml",
+    STEPS,
+];
 
-/// For programs that cannot pick one address from the header.
-const POCKET_ID_FIRST: &str = " Let the first proxy replace X-Forwarded-For instead of adding to \
-     it, if it can: Pocket ID believes the first address in it (for its limits and its log).";
+/// How Pocket ID gets the right address when the program cannot pick it from the header.
+fn pocket_id_first(a: &Answers) -> String {
+    format!(
+        " Pocket ID believes the first address in X-Forwarded-For (for its limits and its log), \
+         and a visitor can make that up when the first proxy only adds to it. Let that one replace \
+         it. If it is Cloudflare, which adds: set TRUSTED_PLATFORM: CF-Connecting-IP in the \
+         environment of {} in compose.override.yaml.",
+        a.pocket_id_service()
+    )
+}
 
 /// Where Traefik takes HTTPS in.
 pub fn entrypoint(a: &Answers) -> &str {
@@ -83,18 +103,27 @@ pub fn files(a: &Answers) -> Vec<(&'static str, String)> {
 fn caddy(a: &Answers) -> String {
     let (harmony, pocket_id) = upstreams(a);
     // Caddy replaces the header, unless it trusts who connects.
-    let pass = |to: &str| {
+    let pass_to = |to: &str, auth: bool| {
         if a.proxy.hops() == 1 {
-            format!("reverse_proxy {to}")
-        } else {
-            format!(
-                "reverse_proxy {to} {{
-		# The proxy before this one. If its address is not a private one, write it here.
-		trusted_proxies private_ranges
-	}}"
-            )
+            return format!("reverse_proxy {to}");
         }
+        // Pocket ID believes the first entry, so it gets only the one of the first proxy.
+        let one = if auth {
+            format!(
+                "\n\t\theader_up X-Forwarded-For \"^(?:.*,)? *([^, ]+){}$\" \"$1\"",
+                " *, *[^, ]+".repeat(usize::from(a.proxy.hops()) - 1)
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "reverse_proxy {to} {{
+		# The proxy before this one. If its address is not a private one, write it here.
+		trusted_proxies private_ranges{one}
+	}}"
+        )
     };
+    let pass = |to: &str| pass_to(to, false);
     let mut s = format!(
         "
 # Add this to your Caddyfile.
@@ -113,7 +142,7 @@ fn caddy(a: &Answers) -> String {
         pass(&harmony),
         a.auth_host(),
         POCKET_ID_CLOSED.join(" "),
-        pass(&pocket_id),
+        pass_to(&pocket_id, true),
     );
     if a.has_web_host() {
         let _ = write!(
@@ -241,19 +270,63 @@ server {{
     )
 }
 
-/// Through the web name, so that it works on whatever machine the domain's site is.
+/// Straight to Harmony: a fixed name that has no address would keep nginx from starting, and
+/// the way over the public address does not work behind every router.
 fn nginx_domain(a: &Answers) -> String {
+    domain_part(a, "Put this in the server { }", true)
+}
+
+/// Nginx Proxy Manager has its resolver already.
+fn npm_domain(a: &Answers) -> String {
+    domain_part(
+        a,
+        "Nginx Proxy Manager: paste this into the custom nginx configuration",
+        false,
+    )
+}
+
+fn domain_part(a: &Answers, what: &str, resolver: bool) -> String {
+    let (harmony, _) = upstreams(a);
+    let (set, to) = if a.proxy.shared_network().is_some() {
+        let resolver = if resolver {
+            "    # The name service of docker. With podman: the nameserver in /etc/resolv.conf of the
+    # container of nginx.
+    resolver 127.0.0.11 valid=10s;
+"
+        } else {
+            ""
+        };
+        (
+            format!("{resolver}    set $harmony_to {harmony};\n"),
+            "http://$harmony_to".to_owned(),
+        )
+    } else {
+        (String::new(), format!("http://{harmony}"))
+    };
+    let address = if resolver {
+        "$remote_addr"
+    } else {
+        "$realip_remote_addr"
+    };
     format!(
         "
-# Put this in the server {{ }} of {}: it shows where the Harmony server is.
+# {what} of {}: it shows where the Harmony server is.
 location = {DISCOVERY} {{
-    proxy_pass https://{1};
-    proxy_ssl_server_name on;
-    proxy_set_header Host {1};
+{set}    {}
 }}
+# If another machine has that site, use this there instead, with the address of a name server:
+# location = {DISCOVERY} {{
+#     resolver <name server>;
+#     set $harmony_web {web};
+#     proxy_pass https://$harmony_web;
+#     proxy_ssl_server_name on;
+#     proxy_ssl_name {web};
+#     proxy_set_header Host {web};
+# }}
 ",
         a.domain,
-        a.web_host()
+        nginx_pass(a, address, &to, false).replace("\n        ", "\n    "),
+        web = a.web_host(),
     )
 }
 
@@ -282,13 +355,6 @@ fn npm(a: &Answers, auth: bool) -> String {
         },
         if auth { nginx_closed() } else { String::new() },
         nginx_pass(a, address, "$forward_scheme://$server:$port", auth),
-    )
-}
-
-fn npm_domain(a: &Answers) -> String {
-    nginx_domain(a).replace(
-        "Put this in the server { }",
-        "Nginx Proxy Manager: paste this into the custom nginx configuration",
     )
 }
 
@@ -441,10 +507,17 @@ pub fn steps(a: &Answers) -> String {
     let mut steps: Vec<String> = Vec::new();
     if let Some(network) = a.proxy.shared_network() {
         steps.push(format!(
-            "Your proxy's container must be on the network {network}. If it is not:\n\
+            "Your proxy's container must be on the network {network}. If it is not (with podman: \
+             podman network connect):\n\
              docker network connect {network} <container of the proxy>\n\
              (and add the network to its compose file, or it is gone after an update)."
         ));
+    }
+    if a.proxy.listen.is_some_and(|ip| ip.is_unspecified()) {
+        steps.push(
+            "Where the files say <address of this machine>, write the one your proxy reaches."
+                .into(),
+        );
     }
     let certificates = "Both names need a certificate in the proxy.";
     let test = |command: &str| format!("Check the configuration and load it: {command}");
@@ -472,10 +545,11 @@ pub fn steps(a: &Answers) -> String {
         }
         Some(Software::Traefik) => {
             steps.push(if a.proxy.shared_network().is_some() {
-                "Traefik reads the labels in compose.yaml by itself, if its docker provider is on."
+                "This is for Traefik 3; Traefik 2 does not know these rules. Traefik reads the labels in compose.yaml by itself, if its docker provider is on."
                     .into()
             } else {
-                "Copy proxy/traefik.yml into the folder of Traefik's file provider.".into()
+                "This is for Traefik 3; Traefik 2 does not know these rules. Copy \
+                 proxy/traefik.yml into the folder of Traefik's file provider.".into()
             });
             steps.push(format!(
                 "The labels or the file use the entry point \"{}\"{}. To change that: \
@@ -487,6 +561,11 @@ pub fn steps(a: &Answers) -> String {
                              both names already"
                         .into(),
                 }
+            ));
+            steps.push(format!(
+                "Send http:// on to https://, if Traefik does not yet, on its entry point for port \
+                 80 (here called web): --entrypoints.web.http.redirections.entrypoint.to={}",
+                entrypoint(a)
             ));
             steps.push(format!(
                 "Traefik 3 stops an upload after 60 seconds. For slow connections give it more \
@@ -510,9 +589,20 @@ pub fn steps(a: &Answers) -> String {
                  order (the first must stay above the second):\n\
                  {auth}, path (?i){}: type HTTP_STATUS, 404\n\
                  {auth}, no path: type HTTP, {pocket_id}\n\
-                 {web}, no path: type HTTP, {harmony}",
-                closed_pattern("/+")
+                 {web}, no path: type HTTP, {harmony}{}",
+                closed_pattern("/+"),
+                if a.has_web_host() {
+                    format!(
+                        "\n{}, path ^{DISCOVERY}$: type HTTP, {harmony} (or pass on this path from \
+                         where that site is)",
+                        a.domain
+                    )
+                } else {
+                    String::new()
+                }
             ),
+            "Switch on Always Use HTTPS for the domain in Cloudflare (SSL/TLS, Edge Certificates)."
+                .into(),
             "Cloudflare refuses uploads above 100 MB on most plans, and it sometimes ends open \
              connections. Harmony connects again by itself."
                 .into(),
@@ -523,6 +613,7 @@ pub fn steps(a: &Answers) -> String {
                  {web} to http://{harmony}\n\
                  {auth} to http://{pocket_id}"
             ),
+            "Check that http:// goes on to https://.".into(),
             "Switch Pangolin's own sign-in off for both: Harmony's programs cannot pass it.".into(),
             format!(
                 "Give {auth} rules that block these paths, above all others: {closed}\n\
@@ -567,10 +658,14 @@ pub fn steps(a: &Answers) -> String {
             match a.proxy.software {
                 Some(Software::Traefik) => format!(
                     " Traefik must trust it: --entrypoints.{}.forwardedheaders.trustedips=<its \
-                     address>.{POCKET_ID_FIRST}",
-                    entrypoint(a)
+                     address>.{}",
+                    entrypoint(a),
+                    pocket_id_first(a)
                 ),
-                Some(Software::Caddy) => POCKET_ID_FIRST.to_owned(),
+                Some(Software::Haproxy) =>
+                    " HAProxy must not have option forwardfor in its defaults \
+                     then: it would add an address, and all people would look like one visitor."
+                        .to_owned(),
                 _ => String::new(),
             }
         )),
@@ -614,9 +709,16 @@ fn npm_steps(a: &Answers, harmony: &str, pocket_id: &str, steps: &mut Vec<String
     ));
     if a.has_web_host() {
         steps.push(format!(
-            "Paste the text of proxy/npm-domain.conf into the Advanced part of {}, or do the same \
-             on the machine that has that site.",
-            a.domain
+            "For {domain}, which only shows where the server is:\n\
+             If Hosts, Proxy Hosts or Redirection Hosts has it already: edit it and add the text of \
+             proxy/npm-domain.conf to its Advanced part.\n\
+             If not: Hosts, Redirection Hosts, Add Redirection Host. Details: Domain Names \
+             {domain}; Scheme https; Forward Domain {web}; HTTP Code 302; switch Preserve Path on. \
+             SSL: a certificate for {domain}, Force SSL on. Advanced: paste the text of \
+             proxy/npm-domain.conf. Save.\n\
+             If another machine has that site: use the second part of that file there.",
+            domain = a.domain,
+            web = a.web_host()
         ));
     }
 }
