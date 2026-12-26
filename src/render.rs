@@ -160,7 +160,7 @@ SFU_PORT={}
     }
     s += "
 # If your tool starts this stack from another place (Portainer's web editor does), add a line
-# with the full path of its folder at the end: STACK_DIR=/opt/stacks/harmony
+# with the full path of its folder at the end: STACK_DIR=/path/of/this/folder
 
 # Secrets, made once.
 ";

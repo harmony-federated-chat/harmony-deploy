@@ -290,7 +290,7 @@ fn check_container(init: &Init, dir: &Path) -> Result<()> {
         return Err(Error(format!(
             "{0} is inside this container, so the files and their secrets would vanish with it. \
              Nothing was written.\n\
-             Mount the folder of the stack: -v /opt/stacks/harmony:{0}",
+             Mount the folder of the stack: -v <its folder on this machine>:{0}",
             dir.display()
         )));
     }
