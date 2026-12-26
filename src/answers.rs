@@ -3,7 +3,7 @@
 
 //! What the administrator decides, and its checks. `harmony-deploy.toml` holds the same.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
@@ -14,6 +14,8 @@ use crate::{Error, Result, io_error};
 
 /// The name of the answers file in the stack's folder.
 pub const FILE: &str = "harmony-deploy.toml";
+/// Its first line when harmony-deploy wrote it.
+pub const HEADER: &str = "# The answers this folder was made from. No secrets here.";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -147,10 +149,28 @@ impl Answers {
             ..self.clone()
         };
         format!(
-            "# The answers this folder was made from. No secrets here.\n\
+            "{HEADER}\n\
              # Change them, then run `harmony-deploy init --dir <this folder>` again.\n\n{}",
             toml::to_string(&kept).expect("answers are plain values")
         )
+    }
+
+    /// The answers by name, for comparing: `voice.sfu_port` is `7882`.
+    pub fn by_name(&self) -> BTreeMap<String, String> {
+        fn flatten(prefix: &str, table: &toml::Table, all: &mut BTreeMap<String, String>) {
+            for (key, value) in table {
+                match value {
+                    toml::Value::Table(t) => flatten(&format!("{prefix}{key}."), t, all),
+                    v => {
+                        all.insert(format!("{prefix}{key}"), v.to_string());
+                    }
+                }
+            }
+        }
+        let mut all = BTreeMap::new();
+        let table = toml::Table::try_from(self).expect("answers are plain values");
+        flatten("", &table, &mut all);
+        all
     }
 
     pub fn auth_host(&self) -> String {

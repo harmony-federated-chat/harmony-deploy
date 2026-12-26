@@ -55,10 +55,18 @@ pub fn conflicts(plan: &Plan) -> String {
     for f in plan.conflicts() {
         let _ = writeln!(
             s,
-            "You edited {0}, so the new version is in {1}. Copy your edits into {1}, then: mv {1} {0}",
+            "You edited {0}, so the new version is in {1}. Copy your edits into {1}, then: mv {1} {0}{2}",
             f.path,
-            f.target()
+            f.target(),
+            if f.own.is_empty() {
+                ""
+            } else {
+                " (The lines you added are in it already.)"
+            }
         );
+    }
+    if !s.is_empty() {
+        s += "Do not start or restart the server before that: the files do not fit together yet.\n";
     }
     s
 }
@@ -90,7 +98,12 @@ pub fn next_steps(plan: &Plan, engine: &str, podman: bool, started: bool) -> Str
     } else {
         let _ = write!(
             s,
-            "To start it, or to use the changes:\n  cd {}\n{}",
+            "{}:\n  cd {}\n{}",
+            if plan.conflicts().next().is_some() {
+                "When you have merged the .new files"
+            } else {
+                "To start it, or to use the changes"
+            },
             plan.dir.display(),
             match (podman, plan.new_folder) {
                 (true, true) => format!("  {engine} compose up -d\n"),

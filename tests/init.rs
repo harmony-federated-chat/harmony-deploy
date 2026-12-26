@@ -592,6 +592,170 @@ fn lost_secrets_are_not_replaced() {
     assert!(!e.dir().join(".env").exists());
 }
 
+/// With named volumes nothing in the folder shows that there is data.
+#[test]
+fn lost_secrets_are_not_replaced_when_only_the_answers_are_left() {
+    let e = Env::new();
+    let volumes = ["--storage", "volumes"];
+    assert!(e.init(&volumes).ok);
+    for name in [".env", "compose.yaml"] {
+        fs::remove_file(e.dir().join(name)).unwrap();
+    }
+    let out = e.init(&volumes);
+    assert!(!out.ok && out.text.contains("backup"), "{}", out.text);
+    // Answers that somebody put there for a new server are none.
+    fs::write(e.dir().join("harmony-deploy.toml"), ANSWERS).unwrap();
+    assert!(e.run(&["--yes"]).ok);
+}
+
+#[test]
+fn an_interrupted_first_write_can_be_repeated() {
+    let e = Env::new();
+    fs::create_dir_all(e.dir()).unwrap();
+    fs::write(e.dir().join(".env.harmony-deploy-tmp"), "half").unwrap();
+    let out = e.init(&[]);
+    assert!(out.ok, "{}", out.text);
+    assert!(!e.dir().join(".env.harmony-deploy-tmp").exists());
+}
+
+#[test]
+fn nothing_is_written_over_a_change_made_meanwhile() {
+    let e = Env::new();
+    let answers = harmony_deploy::answers::Answers::parse(ANSWERS).unwrap();
+    let plan = || harmony_deploy::plan::plan(&e.dir(), &answers, Default::default()).unwrap();
+    // Two first runs at once would each make secrets.
+    let (first, second) = (plan(), plan());
+    harmony_deploy::apply::apply(&first).unwrap();
+    let before = snapshot(&e.dir());
+    let error = harmony_deploy::apply::apply(&second).unwrap_err();
+    assert!(error.0.contains("changed"), "{error}");
+    assert_eq!(before, snapshot(&e.dir()));
+    // An edit made while the question waits.
+    fs::remove_file(e.dir().join("config/caddy/run.sh")).unwrap();
+    let plan = plan();
+    e.edit(".env", "SFU_PORT=7882", "SFU_PORT=1");
+    assert!(harmony_deploy::apply::apply(&plan).is_err());
+    assert_eq!(e.value("SFU_PORT"), "1");
+}
+
+#[test]
+fn two_runs_at_once_do_not_mix() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    let folder = fs::File::open(e.dir()).unwrap();
+    folder.lock().unwrap();
+    let before = snapshot(&e.dir());
+    let out = e.init(&["--sfu-port", "7999"]);
+    assert!(!out.ok && out.text.contains("Another"), "{}", out.text);
+    assert_eq!(before, snapshot(&e.dir()));
+    drop(folder);
+    assert!(e.init(&["--sfu-port", "7999"]).ok);
+}
+
+/// An answers file replaces the saved answers, so what was set with a flag goes back.
+#[test]
+fn answers_that_go_back_to_their_default_are_named() {
+    let e = Env::new();
+    assert!(
+        e.init(&["--allow-invite-signups", "false", "--sfu-port", "7999"])
+            .ok
+    );
+    let out = e.run(&["--yes", "--turn-port", "3479"]);
+    assert!(!out.text.contains("goes back"), "{}", out.text);
+    let out = e.init(&["--sfu-port", "7999"]);
+    for part in [
+        "allow_invite_signups goes back",
+        "voice.turn_port goes back",
+    ] {
+        assert!(out.text.contains(part), "no {part} in:\n{}", out.text);
+    }
+    assert!(!out.text.contains("sfu_port goes back"), "{}", out.text);
+}
+
+#[test]
+fn another_administrator_gives_a_warning() {
+    let e = Env::new();
+    assert!(!e.init(&[]).text.contains("another administrator"));
+    let out = e.init(&["--admin-email", "typo@example.com"]);
+    assert!(
+        out.ok && out.text.contains("another administrator"),
+        "{}",
+        out.text
+    );
+}
+
+/// The other files are updated, so the folder does not work before the merge.
+#[test]
+fn a_conflict_says_not_to_start_yet() {
+    let e = Env::new();
+    assert!(e.init(&["--voice", "off"]).ok);
+    e.edit(".env", "HTTP_PORT=80", "HTTP_PORT=81");
+    let out = e.init(&[]);
+    assert!(out.ok && out.text.contains("Do not start"), "{}", out.text);
+    assert!(!out.text.contains("To start it"), "{}", out.text);
+}
+
+#[test]
+fn a_linked_file_stays_a_link() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    let elsewhere = e.tmp.path().join("compose-elsewhere.yaml");
+    fs::rename(e.dir().join("compose.yaml"), &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, e.dir().join("compose.yaml")).unwrap();
+    assert!(e.init(&["--voice", "off"]).ok);
+    assert!(e.dir().join("compose.yaml").is_symlink());
+    assert!(!fs::read_to_string(&elsewhere).unwrap().contains("coturn"));
+}
+
+/// These need root, which the toolchain container has.
+#[test]
+fn owners() {
+    let e = Env::new();
+    if fs::metadata(e.tmp.path()).unwrap().uid() != 0 {
+        eprintln!("not root: skipped");
+        return;
+    }
+    // Run by root, everything belongs to the owner of the folder.
+    fs::create_dir_all(e.dir()).unwrap();
+    std::os::unix::fs::chown(e.dir(), Some(1234), Some(1235)).unwrap();
+    assert!(e.init(&[]).ok);
+    for name in [
+        ".env",
+        "compose.yaml",
+        "config/caddy/Caddyfile",
+        "data",
+        "data/postgres",
+    ] {
+        let m = fs::metadata(e.dir().join(name)).unwrap();
+        assert_eq!((m.uid(), m.gid()), (1234, 1235), "{name}");
+    }
+    // Somebody else may not read the secrets, and must not get new ones.
+    let answers = e.tmp.path().join("answers.toml");
+    for path in [e.tmp.path().to_owned(), e.tmp.path().join("stacks")] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let tool = e.tmp.path().join("harmony-deploy");
+    fs::copy(env!("CARGO_BIN_EXE_harmony-deploy"), &tool).unwrap();
+    let as_other = |dir: &Path| {
+        use std::os::unix::process::CommandExt;
+        let mut c = Command::new(&tool);
+        c.args(["init", "--yes", "--answers"]).arg(&answers);
+        run(c.arg("--dir").arg(dir).uid(4321).gid(4321))
+    };
+    let out = as_other(&e.dir());
+    assert!(
+        !out.ok && out.text.contains("You may not read"),
+        "{}",
+        out.text
+    );
+    let out = as_other(&e.tmp.path().join("stacks/mine"));
+    assert!(
+        !out.ok && out.text.contains("You may not make"),
+        "{}",
+        out.text
+    );
+}
+
 #[test]
 fn flags_win_over_environment_over_answers() {
     let e = Env::new();

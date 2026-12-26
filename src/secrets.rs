@@ -63,8 +63,8 @@ impl Secrets {
                         "{} is missing from .env, and the data of this server cannot be opened \
                          without it. A new one would not fit.\n\
                          Put the .env file back from your backup and run again.\n\
-                         If this server was never started, delete compose.yaml and the data \
-                         folder yourself and run again.",
+                         If this server was never started, delete compose.yaml, \
+                         harmony-deploy.toml and the data yourself and run again.",
                         kind.key
                     )));
                 }

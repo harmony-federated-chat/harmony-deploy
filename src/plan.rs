@@ -16,7 +16,7 @@ use crate::env_file::Parts;
 use crate::managed::{self, Action};
 use crate::proxy::Proxy;
 use crate::secrets::{self, Secrets};
-use crate::{Error, Result, env_file, io_error, net, render};
+use crate::{Error, Result, apply, env_file, io_error, net, render};
 
 /// What may be done that is refused otherwise.
 #[derive(Clone, Copy, Debug, Default)]
@@ -46,6 +46,8 @@ pub struct FileChange {
     pub diff: String,
     /// The administrator's own variables in it, which come along.
     pub own: Vec<String>,
+    /// What was there. Another text at the time of writing means somebody changed it.
+    pub(crate) before: Option<String>,
     pub(crate) text: String,
     pub(crate) secret: bool,
 }
@@ -170,7 +172,10 @@ pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
 
     refuse_missing_data(dir, answers, old_compose)?;
 
-    let has_data = managed::is_ours(old_compose) || has_content(&dir.join("data/postgres"));
+    let saved = read(&dir.join(answers::FILE))?.unwrap_or_default();
+    let has_data = managed::is_ours(old_compose)
+        || has_content(&dir.join("data/postgres"))
+        || saved.starts_with(answers::HEADER);
     let secrets = Secrets::from_env(&env_entries, has_data)?;
 
     let mut files = Vec::new();
@@ -196,6 +201,7 @@ pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
                 _ => String::new(),
             },
             own,
+            before: existing,
             text,
             secret: f.secret,
         });
@@ -203,6 +209,20 @@ pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
     files.push(answers_file(dir, answers)?);
 
     let mut warnings = warnings(answers);
+    if let Some(saved) = saved_answers(dir)? {
+        warnings.extend(back_to_default(&saved, answers));
+    }
+    if let Some(old) = old_env
+        .get("ADMIN_EMAIL")
+        .filter(|old| !old.is_empty() && **old != answers.admin_email)
+    {
+        warnings.push(format!(
+            "The administrator's address changes from {old} to {}. Harmony makes whoever has the \
+             new one another administrator; the old one stays administrator too. Check the \
+             spelling.",
+            answers.admin_email
+        ));
+    }
     // Once the network is there, it is in the routes itself.
     if answers.has_coturn()
         && !old_compose.contains(&answers.voice.subnet)
@@ -235,6 +255,29 @@ pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
     })
 }
 
+/// An answers file replaces the saved answers completely, so what somebody once set with a flag
+/// goes back without being mentioned in it.
+fn back_to_default(saved: &Answers, new: &Answers) -> Vec<String> {
+    let (saved, new, default) = (saved.by_name(), new.by_name(), Answers::default().by_name());
+    saved
+        .iter()
+        .filter(|(name, was)| {
+            new.get(*name) == default.get(*name) && default.get(*name).is_some_and(|d| d != *was)
+        })
+        .map(|(name, was)| {
+            format!(
+                "{name} goes back to its default, {} (it was {was}).{}",
+                default[name],
+                if name == "allow_invite_signups" {
+                    " Invite links can make accounts again."
+                } else {
+                    ""
+                }
+            )
+        })
+        .collect()
+}
+
 /// The folder's copy of the answers. It is there to be edited, so only its meaning counts.
 fn answers_file(dir: &Path, answers: &Answers) -> Result<FileChange> {
     let text = answers.to_file();
@@ -251,7 +294,10 @@ fn answers_file(dir: &Path, answers: &Answers) -> Result<FileChange> {
     Ok(FileChange {
         path: answers::FILE,
         action,
-        diff: old.map_or(String::new(), |old| diff(answers::FILE, &old, &text)),
+        diff: old
+            .as_deref()
+            .map_or(String::new(), |old| diff(answers::FILE, old, &text)),
+        before: old,
         own: Vec::new(),
         text,
         secret: false,
@@ -269,7 +315,10 @@ fn check_folder(dir: &Path) -> Result<bool> {
         || [render::ENV, render::COMPOSE]
             .iter()
             .any(|f| fs::read_to_string(dir.join(f)).is_ok_and(|t| managed::is_ours(&t)));
-    if !ours && entries.count() > 0 {
+    // A first run that was interrupted leaves only this.
+    let unfinished =
+        |e: &fs::DirEntry| e.file_name().to_string_lossy().ends_with(apply::UNFINISHED);
+    if !ours && entries.flatten().any(|e| !unfinished(&e)) {
         return Err(Error(format!(
             "{} is not empty, and harmony-deploy did not make it. Nothing was changed.\n\
              Choose another folder with --dir, or empty this one yourself.",
