@@ -1,0 +1,149 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Starts a stack whose files have just been written, for a screen that may not be printed on.
+
+use std::io;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use super::engine::{Container, Engine};
+use super::restore::{down, fetch, start, wait_until_ready};
+use super::{Context, Service, Stack};
+use crate::plan::Plan;
+use crate::{Error, Result};
+
+pub struct Started {
+    /// The link that makes whoever opens it the administrator. `None` when it was used before.
+    pub link: Option<String>,
+}
+
+/// The engine that will be used: its name, and whether it is podman.
+pub fn engine(cx: &Context, project: &str) -> Result<(String, bool)> {
+    let engine = Engine::with_project(cx, project)?;
+    Ok((engine.name().to_owned(), engine.is_podman()))
+}
+
+/// Whether the firewall rules must be in place before [`up`].
+pub fn needs_firewall(cx: &Context, plan: &Plan) -> Result<bool> {
+    let Some(firewall) = &plan.firewall else {
+        return Ok(false);
+    };
+    let engine = Engine::with_project(cx, &plan.project)?;
+    Ok(firewall.changed || engine.containers(&plan.project)?.is_empty())
+}
+
+/// Refuses when the stack's name belongs to another folder or to old volumes.
+pub fn check(cx: &Context, plan: &Plan) -> Result<()> {
+    let engine = Engine::with_project(cx, &plan.project)?;
+    let containers = engine.containers(&plan.project)?;
+    let other = containers.iter().find(|c| !c.is_from(&plan.dir));
+    let taken = if let Some(other) = other {
+        format!("the containers from {}", other.folder)
+    } else {
+        let there = engine.ask(&["volume", "ls", "-q"])?;
+        let old = |v: &&str| plan.new_volumes.iter().any(|n| n == v);
+        match there.lines().find(old) {
+            Some(volume) => format!("the volume {volume}"),
+            None => return Ok(()),
+        }
+    };
+    Err(Error(format!(
+        "There is already a stack called {0}: {taken}. Starting this one would replace it. For a \
+         second server, choose another name for the stack.\n\
+         If you moved the folder, remove the old containers first: {1} compose -p {0} down",
+        plan.project,
+        engine.name()
+    )))
+}
+
+/// Starts it and waits until it answers. `changed`: files were written just now.
+pub fn up(cx: &Context, plan: &Plan, changed: bool) -> Result<Started> {
+    check(cx, plan)?;
+    let dir = &plan.dir;
+    let stack = Stack::open(dir)?;
+    let (engine, containers) = stack.engine(cx)?;
+    cx.step("Checking the files");
+    engine.compose(dir, &["config", "-q"]).output()?;
+    for image in images(&stack, &engine)? {
+        cx.step(&format!("Fetching {image}"));
+        fetch(&engine, &image)?;
+    }
+    cx.check_cancel()?;
+    // podman-compose cannot replace the containers of a running stack, and compose cannot change
+    // a network that containers with other names are still on.
+    let gone =
+        |c: &Container| stack.is(&c.service, Service::Harmony) && c.service != plan.harmony_service;
+    if changed && engine.is_podman() || containers.iter().any(gone) {
+        cx.step("Stopping the old version");
+        down(&engine, dir, &containers)?;
+    }
+    cx.step("Starting the server");
+    start(&engine, dir)?;
+    cx.step("Waiting until it answers");
+    wait_until_ready(cx, &engine, dir)?;
+    // It sets up the sign-in service first, which takes a moment. A server that has an
+    // administrator never writes the link again.
+    let patience = Duration::from_secs(if containers.is_empty() { 60 } else { 5 });
+    cx.step("Getting the link for the administrator");
+    let begin = Instant::now();
+    loop {
+        let link = setup_link(&log(&engine, &stack)?);
+        if link.is_some() || begin.elapsed() > patience {
+            return Ok(Started { link });
+        }
+        cx.check_cancel()?;
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn images(stack: &Stack, engine: &Engine) -> Result<Vec<String>> {
+    let text = engine.compose(&stack.dir, &["config"]).output()?;
+    let mut all: Vec<_> = text
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("image:"))
+        .map(|i| i.trim().trim_matches(['"', '\'']).to_owned())
+        .collect();
+    all.sort();
+    all.dedup();
+    Ok(all)
+}
+
+fn log(engine: &Engine, stack: &Stack) -> Result<String> {
+    let containers = engine.containers(&stack.project)?;
+    let harmony = stack
+        .container(&containers, Service::Harmony)
+        .ok_or_else(|| Error("Harmony has no container.".into()))?;
+    let mut out = Vec::new();
+    let call = engine.call(&["logs", &harmony.id]);
+    let said = call.run(&mut io::empty(), &mut out)?;
+    Ok(String::from_utf8_lossy(&out).into_owned() + &said)
+}
+
+/// The newest link in the log.
+fn setup_link(log: &str) -> Option<String> {
+    let after = log.rsplit_once("ADMIN SETUP: open ")?.1;
+    let link = after.split_whitespace().next()?;
+    link.starts_with("https://").then(|| link.to_owned())
+}
+
+/// The commands that start it by hand.
+pub fn by_hand(dir: &Path, engine: &str) -> String {
+    format!("cd {}\n{engine} compose up -d", dir.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_link_in_the_log() {
+        let log = "x\nWARN ADMIN SETUP: open https://auth.example.org/lc/abc once\n\
+                   WARN ADMIN SETUP: open https://auth.example.org/lc/def once\n";
+        assert_eq!(
+            setup_link(log).as_deref(),
+            Some("https://auth.example.org/lc/def")
+        );
+        assert_eq!(setup_link("ADMIN SETUP: open it"), None);
+    }
+}

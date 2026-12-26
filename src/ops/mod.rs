@@ -18,7 +18,9 @@ use crate::{Error, Result, apply, env_file, managed, render, secrets};
 pub mod archive;
 pub mod backup;
 pub mod engine;
+pub mod reset;
 pub mod restore;
+pub mod start;
 pub mod upgrade;
 
 use engine::{Container, Engine};

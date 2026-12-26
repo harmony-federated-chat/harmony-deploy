@@ -42,6 +42,7 @@ enum Cmd {
     Backup(maintain::Backup),
     Restore(maintain::Restore),
     Upgrade(maintain::Upgrade),
+    Reset(maintain::Reset),
 }
 
 #[derive(Args)]
@@ -385,6 +386,7 @@ fn main() -> ExitCode {
         Cmd::Backup(args) => maintain::backup(args),
         Cmd::Restore(args) => maintain::restore(args),
         Cmd::Upgrade(args) => maintain::upgrade(args),
+        Cmd::Reset(args) => maintain::reset(args),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,

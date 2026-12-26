@@ -11,6 +11,7 @@ pub mod apply;
 pub mod detect;
 pub mod env_file;
 pub mod managed;
+pub mod memory;
 pub mod net;
 pub mod ops;
 pub mod plan;

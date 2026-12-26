@@ -248,3 +248,20 @@ pub fn next_steps(plan: &Plan, start: &Start) -> String {
     );
     s
 }
+
+/// Where the old server went.
+pub fn reset(done: &crate::ops::reset::Reset) -> String {
+    let mut s = format!("The old server is in {}\n", done.aside.display());
+    if !done.volumes.is_empty() {
+        let _ = writeln!(s, "Its data is still in these volumes:");
+        for v in &done.volumes {
+            let _ = writeln!(s, "  {v}");
+        }
+        let _ = writeln!(s, "The new stack is called {}.", done.answers.project);
+    }
+    if let Some(backup) = &done.backup {
+        let _ = writeln!(s, "The backup is {}", backup.display());
+    }
+    let _ = write!(s, "How to go back is in {}", done.how_to_go_back.display());
+    s
+}

@@ -16,7 +16,7 @@ use crate::managed::{self, Action};
 use crate::proxy::{Kind, Publish};
 use crate::secrets::{self, Secrets};
 use crate::settings::{self, Installed};
-use crate::{Error, Result, apply, env_file, io_error, net, render, snippets};
+use crate::{Error, Result, apply, env_file, io_error, net, ops, render, snippets};
 
 /// What may be done that is refused otherwise.
 #[derive(Clone, Copy, Debug, Default)]
@@ -438,7 +438,9 @@ pub(crate) fn check_folder(dir: &Path) -> Result<bool> {
     // A first run that was interrupted leaves only this.
     let unfinished =
         |e: &fs::DirEntry| e.file_name().to_string_lossy().ends_with(apply::UNFINISHED);
-    if !ours && entries.flatten().any(|e| !unfinished(&e)) {
+    // So does a full reset.
+    let kept = |e: &fs::DirEntry| ops::reset::is_kept(&e.file_name().to_string_lossy());
+    if !ours && entries.flatten().any(|e| !unfinished(&e) && !kept(&e)) {
         return Err(Error(format!(
             "{} is not empty, and harmony-deploy did not make it. Nothing was changed.\n\
              Choose another folder with --dir, or empty this one yourself.",

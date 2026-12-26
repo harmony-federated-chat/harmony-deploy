@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::Args;
-use harmony_deploy::ops::{Context, Progress, backup, restore, size, upgrade};
-use harmony_deploy::{Error, Result};
+use harmony_deploy::ops::{Context, Progress, Stack, backup, reset, restore, size, upgrade};
+use harmony_deploy::{Error, Result, report};
 
 #[derive(Args)]
 pub struct Common {
@@ -71,6 +71,20 @@ pub struct Upgrade {
     yes: bool,
     #[command(flatten)]
     patience: Patience,
+}
+
+/// Ends the server and makes room for a new, empty one. Everything there is, is moved to a folder
+/// with the date, not deleted.
+#[derive(Args)]
+pub struct Reset {
+    #[command(flatten)]
+    common: Common,
+    /// Reset without a question. Give the server's domain
+    #[arg(long, value_name = "DOMAIN")]
+    confirm: Option<String>,
+    /// Do not make a backup file first
+    #[arg(long)]
+    no_backup: bool,
 }
 
 #[derive(Args)]
@@ -234,6 +248,36 @@ fn ask(question: &str, without: &str) -> Result<String> {
         .read_line(&mut line)
         .map_err(|e| Error(format!("Could not read your answer: {e}")))?;
     Ok(line)
+}
+
+pub fn reset(args: Reset) -> Result<()> {
+    with(&args.common, Duration::ZERO, |cx, dir| {
+        let stack = Stack::open(dir)?;
+        println!("{}\n", reset::losses(&stack));
+        println!(
+            "{}",
+            if args.no_backup {
+                "No backup file is made (--no-backup)."
+            } else {
+                "First it makes a backup file. The server must be running for that; --no-backup \
+                 leaves it out."
+            }
+        );
+        let typed = match &args.confirm {
+            Some(domain) => domain.clone(),
+            None => ask(
+                &format!("Type {} to go on: ", stack.domain),
+                &format!(
+                    "Add --confirm {} to do this without a question.",
+                    stack.domain
+                ),
+            )?,
+        };
+        let done = reset::run(cx, dir, &typed, !args.no_backup)?;
+        println!("{}", report::reset(&done));
+        println!("Run harmony-deploy to set up the new one. The old answers are filled in.");
+        Ok(())
+    })
 }
 
 pub fn upgrade(args: Upgrade) -> Result<()> {

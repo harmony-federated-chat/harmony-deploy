@@ -93,6 +93,7 @@ impl Env {
     fn command(&self, what: &str, dir: &Path, args: &[&str]) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_harmony-deploy"));
         c.arg(what).arg("--dir").arg(dir).args(args);
+        c.env("XDG_STATE_HOME", self.tmp.path().join("state"));
         if what != "init" {
             let engine = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/engine.py");
             c.args(["--engine", engine]).env("FAKE", self.fake());
@@ -610,4 +611,64 @@ fn an_open_server_is_not_taken_back() {
         "harmony-backup-",
     ]);
     assert_eq!(e.read("data/postgres/db"), "9 hello");
+}
+
+#[test]
+fn a_full_reset_moves_everything_aside() {
+    let e = Env::new();
+    e.run("reset", &[])
+        .bad(&["accounts", "messages", "keys", "--confirm example.org"]);
+    e.run("reset", &["--confirm", "yes"])
+        .bad(&["Nothing was changed"]);
+    assert_eq!(e.read("data/postgres/db"), "7 hello");
+    let out = e.run("reset", &["--confirm", "example.org"]).good();
+    out.says(&["before-reset-", "The backup is", "HOW-TO-GO-BACK.txt"]);
+    assert!(e.log().contains("down"), "{}", e.log());
+    assert_eq!(e.backups().len(), 1);
+    let names: Vec<_> = fs::read_dir(e.dir())
+        .unwrap()
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    let aside = names
+        .iter()
+        .find(|n| n.starts_with("before-reset-"))
+        .unwrap();
+    // The old data is there, and can be read.
+    for (file, text) in [
+        ("data/postgres/db", "7 hello"),
+        ("data/harmony/server-key.pem", "the key"),
+        ("compose.override.yaml", "# mine\n"),
+    ] {
+        assert_eq!(e.read(&format!("{aside}/{file}")), text);
+    }
+    let old = e.read(&format!("{aside}/.env"));
+    // The folder is free for another server now, with other secrets.
+    e.run(
+        "init",
+        &[
+            "--yes",
+            "--domain",
+            "other.example.org",
+            "--admin-email",
+            "a@example.org",
+            "--public-ips",
+            "203.0.113.10",
+        ],
+    )
+    .good();
+    assert_ne!(old, e.read(".env"));
+    let state = fs::read_to_string(e.tmp.path().join("state/harmony-deploy/wizard.toml")).unwrap();
+    assert!(state.contains("domain = \"example.org\""), "{state}");
+}
+
+#[test]
+fn a_reset_without_a_running_server_needs_no_backup() {
+    let e = Env::new();
+    e.state("stack", "");
+    e.run("reset", &["--confirm", "example.org"])
+        .bad(&["was not reset"]);
+    assert_eq!(e.read("data/postgres/db"), "7 hello");
+    e.run("reset", &["--confirm", "example.org", "--no-backup"])
+        .good();
 }
