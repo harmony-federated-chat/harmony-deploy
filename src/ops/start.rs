@@ -66,15 +66,18 @@ pub fn up(cx: &Context, plan: &Plan, changed: bool) -> Result<Started> {
     cx.step("Checking the files");
     engine.compose(dir, &["config", "-q"]).output()?;
     for image in images(&stack, &engine)? {
-        cx.step(&format!("Fetching {image}"));
-        fetch(&engine, &image)?;
+        if !engine.has_image(&image) {
+            cx.step(&format!("Fetching {image}"));
+            fetch(&engine, &image)?;
+        }
     }
     cx.check_cancel()?;
     // podman-compose cannot replace the containers of a running stack, and compose cannot change
     // a network that containers with other names are still on.
     let gone =
         |c: &Container| stack.is(&c.service, Service::Harmony) && c.service != plan.harmony_service;
-    if changed && engine.is_podman() || containers.iter().any(gone) {
+    let replace = changed && engine.is_podman() && !containers.is_empty();
+    if replace || containers.iter().any(gone) {
         cx.step("Stopping the old version");
         down(&engine, dir, &containers)?;
     }

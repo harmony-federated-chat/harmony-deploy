@@ -133,9 +133,10 @@ impl Wizard {
     /// Reads what is known about a folder.
     fn open(&mut self, dir: &Path) -> Result<()> {
         let dir = std::path::absolute(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
-        self.saved = plan::saved_answers(&dir)?;
-        // Whether volumes are there is asked before the plan; until then they count.
-        self.installed = Installed::find(&dir, false)?;
+        // Whether volumes are there, the engine tells later; until then they count.
+        let (saved, installed) = (plan::saved_answers(&dir)?, Installed::find(&dir, false)?);
+        self.saved = saved;
+        self.installed = installed;
         self.draft = self.memory.draft(&dir);
         self.dir = dir;
         self.resolve();

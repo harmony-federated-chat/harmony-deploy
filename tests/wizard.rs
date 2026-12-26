@@ -38,13 +38,15 @@ impl Worker for Fake {
             Task::Volumes(_) => {}
             Task::Plan(dir, answers) => {
                 let planned = plan(&dir, &answers, Allow::default());
-                self.news.push(News::Planned(planned.map(|plan| Ready {
-                    needs_firewall: plan.firewall.is_some(),
-                    plan,
-                    answers: *answers,
-                    engine: "docker".into(),
-                    podman: false,
-                    cannot_start: None,
+                self.news.push(News::Planned(planned.map(|plan| {
+                    Arc::new(Ready {
+                        needs_firewall: plan.firewall.is_some(),
+                        plan,
+                        answers: *answers,
+                        engine: "docker".into(),
+                        podman: false,
+                        cannot_start: None,
+                    })
                 })));
             }
             Task::Write(ready) => {

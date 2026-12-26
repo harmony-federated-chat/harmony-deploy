@@ -17,6 +17,13 @@ Part of [harmony-federated-chat](https://github.com/harmony-federated-chat).
 You need a Linux machine with `docker compose` or `podman compose`, a domain, and the [ports](#ports) below.
 
 ```sh
+harmony-deploy
+```
+
+This starts a [wizard](#the-wizard) that asks at most a few questions, writes the files, starts the server and gives
+you the link that makes you its administrator. Everything below is the same without the wizard:
+
+```sh
 harmony-deploy init --domain example.org --admin-email you@example.org --public-ips 203.0.113.10
 ```
 
@@ -43,6 +50,37 @@ docker compose logs harmony | grep "ADMIN SETUP"
 - The compose project is named after the folder (`--project`). A second server on the same machine needs another folder,
   other ports and another `voice.subnet`.
 - `--voice direct` leaves the TURN server out, `--voice off` all of voice.
+
+## The wizard
+
+It asks for the folder, the domain, your email address and what has ports 80 and 443 today. It looks at the machine
+first (docker or podman, known proxies, the address, who runs your domain's DNS), so the likely answer is chosen already.
+To find the public address behind a router it asks a DNS server of OpenDNS, once. Then one page shows everything, and
+every line can be changed; "More settings" has the rest. You see the files before they are written. Its screens are in
+[`docs/wizard/`](docs/wizard).
+
+- **Fill in answers beforehand:** all flags and `HARMONY_DEPLOY_*` variables of `init` work here too, for example
+  `harmony-deploy --domain chat.example.org --proxy host`. They are marked, and can still be changed.
+- **It remembers.** Leave with Ctrl-C and go on later. Answers that are not written yet are in
+  `~/.local/state/harmony-deploy/wizard.toml`, without secrets. For a server that is there it starts with its answers.
+- **To copy:** everything to do elsewhere (DNS, ports, proxy, firewall) is also in `next-steps.txt` in the stack's
+  folder, and the administrator's link stays in the terminal when you finish.
+- It needs a terminal of at least 40 x 12, also over SSH. `NO_COLOR=1` turns colours off. In scripts, use `init`.
+
+**What can change later.** Most settings can, some with a consequence that the wizard says first. Once the server has
+been started, the domain, the name for sign-in, the storage and the name of the stack are fixed. Before the first start
+everything can change.
+
+### Full reset
+
+```sh
+harmony-deploy reset
+```
+
+It ends the server and makes room for a new, empty one, for example with another domain. It says what is lost, makes a
+[backup](#backup) (`--no-backup` leaves it out; without a running server there can be none) and wants the domain typed
+(`--confirm <domain>` in a script). Nothing is deleted: everything goes to `before-reset-<date>/` in the folder, with
+`HOW-TO-GO-BACK.txt`. Named volumes stay as they are, and the new stack gets another name.
 
 ## The proxy
 
@@ -237,6 +275,7 @@ login, the output has the command.
 | `config/` | Configuration of Caddy and coturn. |
 | `proxy/` | For a proxy of your own: snippets, and what to do with them. Copies in your proxy do not follow by themselves. |
 | `data/` | `postgres`, `harmony` (the server's key and the uploads), `pocket-id`, `caddy` (certificates), `coturn`. |
+| `next-steps.txt` | From the wizard: what to do elsewhere, to copy. |
 | `backups/` | What `harmony-deploy backup` made. Holds all secrets. |
 | `compose.override.yaml` | Yours, for additions such as more Harmony settings. Never touched. With `--proxy container` the services have other names; `init` tells you what to change in it. |
 
@@ -244,7 +283,7 @@ You can run `init` as often as you like. Secrets are made once and kept. Files y
 a new version of one, it goes to `<file>.new` and you see the difference. Nothing is ever deleted. An edit in `config/`
 counts after `docker compose restart caddy` (or `coturn`).
 
-Another domain is refused, because it breaks everybody's address and passkeys.
+Another domain is refused once the server has been started, because it breaks everybody's address and passkeys.
 
 ## Ports
 
@@ -307,5 +346,7 @@ HARMONY_IMAGE=localhost/harmony-server:dev make smoke-proxy    # every proxy sni
 ```
 
 `src/lib.rs` is the engine (answers, plan, apply) without any input or output; `src/main.rs` is the command line.
+`src/settings.rs` lists every setting with its words and whether it can change; `src/wizard.rs` is the wizard's logic and
+`src/tui/` its screens. New pictures of them: `WIZARD_SCREENS=/src/docs/wizard cargo test --test wizard` in the toolchain.
 
 Licence: AGPL-3.0-or-later; see `LICENSES/`.

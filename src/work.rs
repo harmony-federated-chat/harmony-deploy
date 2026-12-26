@@ -46,7 +46,7 @@ pub enum News {
     /// They were not: the server has never been started.
     NoVolumes,
     Step(String),
-    Planned(Result<Ready>),
+    Planned(Result<Arc<Ready>>),
     Written(Result<PathBuf>),
     /// The administrator's link.
     Started(Result<Option<String>>),
@@ -163,7 +163,7 @@ fn work(
         Task::Probe(host) => News::Program(detect::software_at(m, &host)?),
         Task::Dns(name) => News::Dns(detect::dns_provider(m, &name)),
         Task::Volumes(dir) => ops::no_volumes(&cx, &dir).then_some(News::NoVolumes)?,
-        Task::Plan(dir, answers) => News::Planned(prepare(&cx, &dir, *answers)),
+        Task::Plan(dir, answers) => News::Planned(prepare(&cx, &dir, *answers).map(Arc::new)),
         Task::Write(ready) => News::Written(write(&ready)),
         Task::Start(ready) => {
             let started = start::up(&cx, &ready.plan, ready.plan.has_changes());
@@ -209,6 +209,9 @@ pub fn prepare(cx: &Context, dir: &Path, mut answers: Answers) -> Result<Ready> 
             folder.display()
         ));
     }
+    if podman && !apply::is_root() && cannot_start.is_none() {
+        cannot_start = low_ports(&answers);
+    }
     let needs_firewall = start::needs_firewall(cx, &plan).unwrap_or(plan.firewall.is_some());
     Ok(Ready {
         plan,
@@ -217,6 +220,21 @@ pub fn prepare(cx: &Context, dir: &Path, mut answers: Answers) -> Result<Ready> 
         podman,
         cannot_start,
         needs_firewall,
+    })
+}
+
+/// Podman without root may not use the usual web ports, until somebody allows it.
+fn low_ports(a: &Answers) -> Option<String> {
+    let first = std::fs::read_to_string("/proc/sys/net/ipv4/ip_unprivileged_port_start").ok()?;
+    let first: u16 = first.trim().parse().ok()?;
+    let lowest = a.proxy.host_ports().into_iter().map(|(_, p)| p).min()?;
+    (lowest < first).then(|| {
+        format!(
+            "Podman without root may not use port {lowest} on this machine. Allow it once in \
+             another window, then go back and on again:\n\
+             sudo sysctl net.ipv4.ip_unprivileged_port_start={lowest}\n\
+             (put the same line in /etc/sysctl.d/ to keep it after a restart)"
+        )
     })
 }
 

@@ -275,7 +275,7 @@ impl App {
             }
             News::Step(text) => self.log.push(text),
             News::Planned(Ok(ready)) => {
-                self.ready = Some(Arc::new(ready));
+                self.ready = Some(ready);
                 self.go(Screen::Plan);
             }
             News::Written(Ok(file)) => {
@@ -513,7 +513,7 @@ impl App {
             }
             Screen::ResetName { backup } => {
                 let domain = self.input.text();
-                if Some(&*domain.trim()) != self.domain().as_deref() {
+                if Some(domain.trim()) != self.domain().as_deref() {
                     self.error = Some("That is not the domain of this server.".into());
                     return;
                 }
