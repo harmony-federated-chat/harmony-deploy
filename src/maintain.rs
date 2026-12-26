@@ -10,8 +10,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::Args;
-use harmony_deploy::ops::{Context, Progress, backup, restore, size, upgrade};
-use harmony_deploy::{Error, Result};
+use harmony_deploy::ops::unfinished::{self, Unfinished, Way};
+use harmony_deploy::ops::{Context, Progress, backup, is_podman, restore, size, upgrade};
+use harmony_deploy::plan::Firewall;
+use harmony_deploy::{Error, Result, report};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 
@@ -53,6 +55,9 @@ pub struct Restore {
     /// Start the server afterwards. One that was running is started again in any case
     #[arg(long)]
     up: bool,
+    /// For a proxy on another machine: the firewall rules are in place, so start without asking
+    #[arg(long)]
+    firewall_ready: bool,
     /// Another image for Harmony than the one in the backup
     #[arg(long)]
     image: Option<String>,
@@ -72,6 +77,25 @@ pub struct Upgrade {
     /// Do not ask
     #[arg(long, short)]
     yes: bool,
+    /// For a proxy on another machine: the new firewall rules are in place, so do not ask
+    #[arg(long)]
+    firewall_ready: bool,
+    #[command(flatten)]
+    patience: Patience,
+}
+
+/// Finishes a restore or an upgrade that was cut off, for example by a power cut, or goes back to
+/// what was there before. Without one of the two it says what each would do, and asks.
+#[derive(Args)]
+pub struct Recover {
+    #[command(flatten)]
+    common: Common,
+    /// Bring it to its end
+    #[arg(long, conflicts_with = "back")]
+    finish: bool,
+    /// Go back to what was there before
+    #[arg(long)]
+    back: bool,
     #[command(flatten)]
     patience: Patience,
 }
@@ -119,7 +143,9 @@ static ASKING: AtomicBool = AtomicBool::new(false);
 /// Asks, and waits for a line or for Ctrl-C.
 pub fn read_answer(question: &str) -> Result<String> {
     let mut out = std::io::stdout();
-    let _ = out.write_all(question.as_bytes()).and_then(|()| out.flush());
+    let _ = out
+        .write_all(question.as_bytes())
+        .and_then(|()| out.flush());
     let failed = |e: std::io::Error| Error(format!("Could not read your answer: {e}"));
     ASKING.store(true, Ordering::Relaxed);
     let stdin = std::io::stdin();
@@ -181,12 +207,94 @@ fn with<T>(
     work(&cx, &dir)
 }
 
+pub fn recover(args: Recover) -> Result<()> {
+    with(&args.common, args.patience.get(), |cx, dir| {
+        let way = match (args.finish, args.back) {
+            (true, _) => Way::Finish,
+            (_, true) => Way::Back,
+            _ => match unfinished::find(cx, dir)? {
+                Some(u) => ask_way(&u, dir)?,
+                None => {
+                    say!("Nothing is cut off in {}.", dir.display());
+                    return Ok(());
+                }
+            },
+        };
+        say!("{}", unfinished::recover(cx, dir, way)?);
+        Ok(())
+    })
+}
+
+fn ask_way(u: &Unfinished, dir: &Path) -> Result<Way> {
+    if !std::io::stdin().is_terminal() {
+        return Err(u.error(dir));
+    }
+    let c = u.choice();
+    say!("In {}, {}.", dir.display(), c.what);
+    let mut words = Vec::new();
+    for (word, does) in [("finish", c.finish), ("back", c.back)] {
+        if let Some(does) = does {
+            say!("  {word}: {does}.");
+            words.push(word);
+        }
+    }
+    let typed = read_answer(&format!("Type {} [nothing]: ", words.join(" or ")))?;
+    match typed.trim() {
+        "finish" if words.contains(&"finish") => Ok(Way::Finish),
+        "back" if words.contains(&"back") => Ok(Way::Back),
+        _ => Err(Error("Nothing was changed.".into())),
+    }
+}
+
+/// Before anything else in a folder where a run was cut off: finish that or go back, and then
+/// run again. `may_start`: only a start is missing, and that is what the caller does.
+fn settle(cx: &Context, dir: &Path, may_start: bool) -> Result<()> {
+    let Some(u) = unfinished::find(cx, dir)? else {
+        return Ok(());
+    };
+    if may_start && u.only_start() {
+        return Ok(());
+    }
+    let way = ask_way(&u, dir)?;
+    say!("{}", unfinished::recover(cx, dir, way)?);
+    Err(Error(
+        "That is settled now. Run your command again if you still want it.".into(),
+    ))
+}
+
+/// For `init`, see [`settle`].
+pub fn settle_for_init(dir: &Path, engine: Option<&str>) -> Result<()> {
+    let cx = Context {
+        engine,
+        cancel: &CANCEL,
+        progress: &|p| {
+            if let Progress::Step(text) = p {
+                say!("{text}");
+            }
+        },
+        patience: Duration::from_secs(900),
+    };
+    settle(&cx, dir, true)
+}
+
+/// After `init` has started the server: that was the last step.
+pub fn started(dir: &Path, engine: &str) {
+    let cx = Context {
+        engine: Some(engine),
+        cancel: &CANCEL,
+        progress: &|_| {},
+        patience: Duration::ZERO,
+    };
+    let _ = unfinished::find(&cx, dir);
+}
+
 pub fn backup(args: Backup) -> Result<()> {
     let options = backup::Options {
         to: args.to,
         keep: args.keep.map(|k| k as usize),
     };
     let made = with(&args.common, Duration::ZERO, |cx, dir| {
+        settle(cx, dir, false)?;
         backup::make(cx, dir, &options)
     })?;
     say!(
@@ -196,6 +304,9 @@ pub fn backup(args: Backup) -> Result<()> {
         made.path.display(),
         size(made.size)
     );
+    for note in &made.notes {
+        say!("Note: {note}");
+    }
     for old in &made.removed {
         say!("Removed the older {}", old.display());
     }
@@ -203,15 +314,18 @@ pub fn backup(args: Backup) -> Result<()> {
 }
 
 pub fn restore(args: Restore) -> Result<()> {
-    let options = restore::Options {
+    let mut options = restore::Options {
         up: args.up,
+        firewall_ready: args.firewall_ready,
         image: args.image,
     };
     let done = with(&args.common, args.patience.get(), |cx, dir| {
+        settle(cx, dir, false)?;
         let prepared = restore::prepare(cx, &args.file, dir)?;
         say!(
             "The backup is complete: {}, made {}.",
-            prepared.manifest.domain, prepared.manifest.made
+            prepared.manifest.domain,
+            prepared.manifest.made
         );
         if let Some(there) = &prepared.present {
             say!(
@@ -241,6 +355,22 @@ pub fn restore(args: Restore) -> Result<()> {
                     there.domain
                 )));
             }
+        }
+        let will_start = options.up || prepared.present.as_ref().is_some_and(|p| p.running);
+        if let Some(f) = &prepared.firewall {
+            let podman = is_podman(cx, &prepared.manifest.project);
+            if !will_start {
+                say!("\n{}", report::firewall(f, podman));
+            } else if !options.firewall_ready {
+                options.firewall_ready = rules_are_there(f, podman)?;
+            }
+        }
+        if let Some(ip) = prepared.listen_missing.filter(|_| !will_start) {
+            say!(
+                "This machine does not have the address {ip} that the server listens on. Before the \
+                 start, give another one:\n  harmony-deploy init --dir {} --listen <address>",
+                dir.display()
+            );
         }
         restore::run(cx, &prepared, &options).map(|r| (r, dir.to_owned()))
     });
@@ -275,6 +405,21 @@ pub fn restore(args: Restore) -> Result<()> {
     Ok(())
 }
 
+/// Shows the rules for a proxy on another machine, and asks.
+fn rules_are_there(f: &Firewall, podman: bool) -> Result<bool> {
+    say!("\n{}", report::firewall(f, podman));
+    let typed = ask(
+        "Are these rules in place? [y/N] ",
+        "When these rules are in place, run again with --firewall-ready.",
+    )?;
+    if matches!(typed.trim().to_lowercase().as_str(), "y" | "yes") {
+        return Ok(true);
+    }
+    Err(Error(
+        "Nothing was changed. When the rules are in place, run again with --firewall-ready.".into(),
+    ))
+}
+
 fn ask(question: &str, without: &str) -> Result<String> {
     if !std::io::stdin().is_terminal() {
         return Err(Error(format!("Nothing was changed. {without}")));
@@ -284,10 +429,14 @@ fn ask(question: &str, without: &str) -> Result<String> {
 
 pub fn upgrade(args: Upgrade) -> Result<()> {
     with(&args.common, args.patience.get(), |cx, dir| {
-        let offer = upgrade::check(cx, dir, args.image.as_deref())?;
+        settle(cx, dir, false)?;
+        let mut offer = upgrade::check(cx, dir, args.image.as_deref())?;
         say!(
             "From {} ({})\nto   {} ({})",
-            offer.from.image, offer.from.about, offer.to.image, offer.to.about
+            offer.from.image,
+            offer.from.about,
+            offer.to.image,
+            offer.to.about
         );
         if offer.up_to_date {
             upgrade::run(cx, &offer)?;
@@ -310,6 +459,10 @@ pub fn upgrade(args: Upgrade) -> Result<()> {
             if !matches!(typed.trim().to_lowercase().as_str(), "y" | "yes") {
                 return Err(Error("Nothing was changed.".into()));
             }
+        }
+        if let Some(f) = offer.plan.firewall.as_ref().filter(|f| f.changed) {
+            offer.firewall_ready =
+                args.firewall_ready || rules_are_there(f, is_podman(cx, &offer.stack.project))?;
         }
         let done = upgrade::run(cx, &offer)?;
         say!("The new version is running.");

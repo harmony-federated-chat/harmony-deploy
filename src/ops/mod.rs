@@ -19,7 +19,9 @@ use crate::{Error, Result, apply, env_file, managed, render, secrets};
 pub mod archive;
 pub mod backup;
 pub mod engine;
+mod exchange;
 pub mod restore;
+pub mod unfinished;
 pub mod upgrade;
 
 use engine::{Container, Engine};
@@ -50,11 +52,11 @@ impl Context<'_> {
     }
 
     /// The same, for what has to be done to its end.
-    pub(crate) fn to_the_end(&self) -> Self {
+    pub(crate) fn to_the_end(self) -> Self {
         static NEVER: AtomicBool = AtomicBool::new(false);
         Context {
             cancel: &NEVER,
-            ..*self
+            ..self
         }
     }
 
@@ -64,6 +66,11 @@ impl Context<'_> {
         }
         Ok(())
     }
+}
+
+/// Whether podman is used for this stack, and not docker.
+pub fn is_podman(cx: &Context, project: &str) -> bool {
+    Engine::with_project(cx, project).is_ok_and(|e| e.is_podman())
 }
 
 /// A folder with a server of ours.
@@ -212,7 +219,8 @@ pub(crate) fn stack_files(dir: &Path) -> Result<Vec<PathBuf>> {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let counts = [".env", ".yaml", ".yml", ".toml"]
             .iter()
-            .any(|e| name.ends_with(e));
+            .any(|e| name.ends_with(e))
+            || (name.starts_with(".env.") && !name.ends_with(".new"));
         if counts && path.is_file() && !skip(&path) && name != upgrade::TRIAL {
             files.push(path);
         }
@@ -230,6 +238,20 @@ pub(crate) fn stack_files(dir: &Path) -> Result<Vec<PathBuf>> {
         .into_iter()
         .filter_map(|p| p.strip_prefix(dir).ok().map(Path::to_owned))
         .collect())
+}
+
+/// The images in the text of a compose file, as far as they can be read without compose.
+pub fn images(compose: &str, env: &BTreeMap<String, String>) -> Vec<String> {
+    compose
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("image:"))
+        .map(|i| i.trim().trim_matches(['"', '\'']))
+        .filter_map(|image| match image {
+            "${HARMONY_IMAGE:?}" => env.get("HARMONY_IMAGE").cloned(),
+            i if i.contains('$') => None,
+            i => Some(i.to_owned()),
+        })
+        .collect()
 }
 
 pub(crate) const STACK_DIRS: [&str; 2] = ["config", "proxy"];

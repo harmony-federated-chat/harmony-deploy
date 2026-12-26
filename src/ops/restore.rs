@@ -7,14 +7,19 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::net::{IpAddr, UdpSocket};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::archive::{self, Image, Manifest};
 use super::engine::{Container, Engine, Temporary, mount};
-use super::{Context, STACK_DIRS, Service, Stack, backup, size, stack_files, stamp};
-use crate::answers::{self, Storage};
+use super::exchange::{self, Exchange, Phase};
+use super::unfinished::{self, Unfinished};
+use super::{Context, STACK_DIRS, Service, Stack, backup, images, size, stack_files, stamp};
+use crate::answers::{self, Answers, Storage};
+use crate::plan::{Firewall, OVERRIDES, saved_answers};
+use crate::proxy::Kind;
 use crate::{Error, Result, apply, env_file, io_error, managed, net, render};
 
 /// The data, with the part of the backup it is in (the database is loaded).
@@ -28,6 +33,8 @@ const STORES: [(&str, Option<&str>); 3] = [
 pub struct Options {
     /// Start the server afterwards. One that was running is started in any case.
     pub up: bool,
+    /// The rules of [`Prepared::firewall`] are in place.
+    pub firewall_ready: bool,
     /// Another image for Harmony than the backup's.
     pub image: Option<String>,
 }
@@ -39,6 +46,11 @@ pub struct Prepared {
     pub manifest: Manifest,
     /// What is there now. Ask before [`run`].
     pub present: Option<Present>,
+    /// For a proxy on another machine: rules that have to be there before the server starts here.
+    /// `None` when the server that runs here has the same.
+    pub firewall: Option<Firewall>,
+    /// The address the server listens on, if this machine does not have it.
+    pub listen_missing: Option<IpAddr>,
 }
 
 pub struct Present {
@@ -62,6 +74,9 @@ pub struct Restored {
 
 /// Checks the backup and the folder. Changes nothing.
 pub fn prepare(cx: &Context, file: &Path, dir: &Path) -> Result<Prepared> {
+    if let Some(u) = unfinished::find(cx, dir)? {
+        return Err(u.error(dir));
+    }
     cx.step("Checking the backup");
     let manifest = archive::check(cx, file)?;
     let stack = Stack::find(dir)?;
@@ -106,12 +121,65 @@ pub fn prepare(cx: &Context, file: &Path, dir: &Path) -> Result<Prepared> {
         domain: stack.map_or_else(|| manifest.domain.clone(), |s| s.domain),
         running: containers.iter().any(|c| c.running),
     });
+    let answers = archive::text(cx, file, answers::FILE)?;
+    let answers = answers.and_then(|t| Answers::parse(&t).ok());
+    let firewall = answers
+        .as_ref()
+        .and_then(firewall_of)
+        .filter(|new| !(present.as_ref().is_some_and(|p| p.running) && same_rules(dir, new)));
     Ok(Prepared {
         file: file.to_owned(),
         dir: dir.to_owned(),
         manifest,
         present,
+        firewall,
+        listen_missing: answers
+            .and_then(|a| a.proxy.listen)
+            .filter(|ip| UdpSocket::bind((*ip, 0)).is_err()),
     })
+}
+
+fn firewall_of(a: &Answers) -> Option<Firewall> {
+    let at = a.proxy.publish().filter(|_| a.proxy.kind == Kind::Remote)?;
+    Some(Firewall {
+        changed: true,
+        allowed: a.proxy.trusted_proxies.clone(),
+        at,
+    })
+}
+
+/// Whether the server in `dir` needs the same rules.
+fn same_rules(dir: &Path, new: &Firewall) -> bool {
+    let old = saved_answers(dir).ok().flatten();
+    let old = old.as_ref().and_then(firewall_of);
+    old.is_some_and(|old| old.at == new.at && old.allowed == new.allowed)
+}
+
+impl Prepared {
+    /// Why the server cannot be started here now. Nothing has been changed yet.
+    fn check_start(&self, options: &Options) -> Result<()> {
+        if !options.up && !self.present.as_ref().is_some_and(|p| p.running) {
+            return Ok(());
+        }
+        if let Some(ip) = self.listen_missing {
+            return Err(Error(format!(
+                "The server of the backup listens on {ip}, and this machine does not have that \
+                 address. Nothing was changed.\nIf it is a VPN's, start that first. For another \
+                 address, restore into an empty folder without --up, and then run:\n  \
+                 harmony-deploy init --dir {} --listen <address> --up",
+                apply::quoted(&self.dir)
+            )));
+        }
+        if self.firewall.is_some() && !options.firewall_ready {
+            return Err(Error(
+                "Nothing was changed. The proxy is on another machine, so the firewall rules have to \
+                 be in place before the server starts here. When they are, run again with \
+                 --firewall-ready."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The containers of the backup's project, and of the one that is in the folder now.
@@ -149,6 +217,7 @@ fn exists(engine: &Engine, place: &str) -> Result<bool> {
 /// Puts the backup in place. When this fails, what was there is as it was, and runs if it ran.
 pub fn run(cx: &Context, prepared: &Prepared, options: &Options) -> Result<Restored> {
     let dir = &prepared.dir;
+    prepared.check_start(options)?;
     fs::create_dir_all(dir).map_err(|e| {
         Error(format!(
             "Could not make {0}: {e}\nMake it once with sudo, then run again:\n  \
@@ -157,29 +226,47 @@ pub fn run(cx: &Context, prepared: &Prepared, options: &Options) -> Result<Resto
         ))
     })?;
     let _lock = apply::lock_folder(dir)?;
+    unfinished::refuse(cx, dir)?;
     run_held(cx, prepared, options)
 }
 
 /// For whoever holds the folder's lock.
-pub(crate) fn run_held(cx: &Context, prepared: &Prepared, options: &Options) -> Result<Restored> {
-    let mut job = Job::new(cx, prepared)?;
-    let staged = job.stage(options);
-    let result = staged
-        .and_then(|()| cx.check_cancel())
-        .and_then(|()| job.swap());
-    if let Err(e) = result {
-        job.clean_up();
-        // Only when it is empty.
-        let _ = fs::remove_dir(prepared.dir.join("data"));
-        let there = if prepared.present.is_some() {
-            "The server that was here is as it was."
-        } else {
-            "Nothing was restored."
-        };
+fn run_held(cx: &Context, prepared: &Prepared, options: &Options) -> Result<Restored> {
+    let mut job = Job::new(cx, prepared, &STORES)?;
+    let there = if prepared.present.is_some() {
+        "The server that was here is as it was."
+    } else {
+        "Nothing was restored."
+    };
+    let staged = job.stage(options).and_then(|()| cx.check_cancel());
+    if let Err(e) = staged {
+        job.discard();
         return Err(Error(format!("{e}\n{there}")));
     }
-    job.clean_up();
-    job.finish(options)
+    let running = prepared.present.as_ref().is_some_and(|p| p.running);
+    job.swap(None, options.up || running, running)?;
+    job.finish()
+}
+
+/// The way back of an upgrade: the old files, and the database and Pocket ID's data of the backup
+/// from just before. The uploads and the server's key stay where they are: the closed new version
+/// gets no uploads, and a copy of them would need as much room again.
+pub(crate) fn take_back(
+    cx: &Context,
+    prepared: &Prepared,
+    unfinished: Unfinished,
+) -> Result<Restored> {
+    let stores: Vec<_> = STORES
+        .into_iter()
+        .filter(|(store, _)| *store != "harmony")
+        .collect();
+    let mut job = Job::new(cx, prepared, &stores)?;
+    if let Err(e) = job.stage(&Options::default()) {
+        job.discard();
+        return Err(e);
+    }
+    job.swap(Some(unfinished), true, false)?;
+    job.finish()
 }
 
 struct Job<'a> {
@@ -196,27 +283,34 @@ struct Job<'a> {
     tools: String,
     domain: String,
     password: String,
-    aside: Vec<String>,
     notes: Vec<String>,
+    /// What is restored.
+    stores: Vec<(&'static str, Option<&'static str>)>,
+    exchange: Option<Exchange>,
 }
 
 impl<'a> Job<'a> {
-    fn new(cx: &'a Context<'a>, p: &'a Prepared) -> Result<Self> {
+    fn new(
+        cx: &'a Context<'a>,
+        p: &'a Prepared,
+        stores: &[(&'static str, Option<&'static str>)],
+    ) -> Result<Self> {
         let folder = fs::metadata(&p.dir).map_err(|e| io_error("open", &p.dir, &e))?;
         let stamp = stamp();
         Ok(Self {
             cx,
             engine: Engine::with_project(cx, &p.manifest.project)?,
             p,
-            owner: apply::is_root().then(|| (folder.uid(), folder.gid())),
+            owner: apply::owner_of(&folder),
             files: p.dir.join(format!(".harmony-restore-{stamp}")),
             stamp,
             stages: Vec::new(),
             tools: String::new(),
             domain: String::new(),
             password: String::new(),
-            aside: Vec::new(),
             notes: Vec::new(),
+            stores: stores.to_vec(),
+            exchange: None,
         })
     }
 
@@ -242,15 +336,16 @@ impl<'a> Job<'a> {
         };
         let pocket_id = self.image(&m.pocket_id)?;
         self.unpack_files(&harmony)?;
+        self.fetch_all()?;
 
         self.cx.step("Unpacking the data");
-        for (store, _) in STORES {
+        for (store, _) in self.stores.clone() {
             let stage = self.stage_of(store);
-            self.make(&stage, store)?;
+            self.make(&stage)?;
             self.stages.push(stage);
         }
         self.check_space()?;
-        for (store, part) in STORES {
+        for (store, part) in self.stores.clone() {
             let Some(part) = part else { continue };
             let to = [mount(&self.stage_of(store), "/to", false)];
             let script = "exec tar -C \"$1\" --numeric-owner -xf -";
@@ -283,7 +378,9 @@ impl<'a> Job<'a> {
                 .map(drop)
         })?;
         self.cx.step("Trying it out, without a network");
-        self.try_harmony(&harmony, &postgres)?;
+        if self.stores.iter().any(|(store, _)| *store == "harmony") {
+            self.try_harmony(&harmony, &postgres)?;
+        }
         // A copy of a running Pocket ID says for half a minute that another one is running.
         let begin = Instant::now();
         while let Err(e) = self.try_pocket_id(&pocket_id) {
@@ -296,6 +393,14 @@ impl<'a> Job<'a> {
         }
         // It writes everything down before it ends.
         self.engine.ask(&["stop", "-t", "120", &postgres.name])?;
+        // From the next step on, this has to survive a power cut.
+        for stage in &self.stages {
+            let at = [mount(stage, "/stage", true)];
+            self.engine
+                .script(&self.tools, &at, "sync -f \"$1\"", &["/stage"])
+                .on(&self.engine)
+                .output()?;
+        }
         Ok(())
     }
 
@@ -357,14 +462,21 @@ impl<'a> Job<'a> {
             if let Some(folder) = Path::new(name).parent() {
                 apply::make_dirs(&self.files, folder, 0o755, self.owner)?;
             }
-            // Any .env file may hold secrets.
-            let mode = if name.ends_with(".env") { 0o600 } else { 0o644 };
+            // As it was, but nobody else may write. Any .env file may hold secrets.
+            let mode = match part.mode {
+                Some(mode) if !name.ends_with(".env") => mode & 0o755 | 0o600,
+                _ => 0o600,
+            };
             fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(mode)
                 .open(&path)
-                .and_then(|mut f| f.write_all(&text).and_then(|()| f.sync_all()))
+                .and_then(|mut f| {
+                    f.set_permissions(fs::Permissions::from_mode(mode))?;
+                    f.write_all(&text)?;
+                    f.sync_all()
+                })
                 .map_err(|e| io_error("write", &path, &e))?;
             apply::give(&path, self.owner)?;
         }
@@ -398,31 +510,39 @@ impl<'a> Job<'a> {
         text
     }
 
-    /// Makes a folder or a volume for data.
-    fn make(&self, place: &str, store: &str) -> Result<()> {
-        if place.starts_with('/') {
-            let path = Path::new(place);
-            let missing = path.parent().is_some_and(|p| !p.exists());
-            if missing {
-                apply::make_dirs(&self.p.dir, Path::new("data"), 0o700, self.owner)?;
-            }
-            let folder = path.parent().unwrap_or(path);
-            let name = Path::new(path.file_name().unwrap_or_default());
-            return apply::make_dirs(folder, name, 0o700, self.owner);
+    /// The images of the other services too: what cannot be fetched has to show before the server
+    /// that is there stops.
+    fn fetch_all(&mut self) -> Result<()> {
+        let read = |name: &str| fs::read_to_string(self.files.join(name)).unwrap_or_default();
+        let env = env_file::parse(&read(render::ENV));
+        for image in images(&read(render::COMPOSE), &env) {
+            fetch(&self.engine, &image)?;
         }
-        let mut args = vec!["volume".to_owned(), "create".to_owned()];
-        if place == self.real(store) {
-            // As compose would have made it.
-            for (key, value) in [
-                ("project", self.p.manifest.project.clone()),
-                ("volume", format!("{store}-data")),
-            ] {
-                args.push(format!("--label=com.docker.compose.{key}={value}"));
+        let own: String = OVERRIDES.map(read).concat();
+        for image in images(&own, &env) {
+            // It may be one that is built here.
+            if let Err(e) = fetch(&self.engine, &image) {
+                self.cx.check_cancel()?;
+                self.notes.push(format!(
+                    "{image} from your own compose file is not here: {e}"
+                ));
             }
         }
-        args.push(place.to_owned());
-        let args: Vec<_> = args.iter().map(String::as_str).collect();
-        self.engine.ask(&args).map(drop)
+        Ok(())
+    }
+
+    /// Makes a folder or a volume for new data.
+    fn make(&self, place: &str) -> Result<()> {
+        if !place.starts_with('/') {
+            return exchange::make_volume(&self.engine, place, None);
+        }
+        let path = Path::new(place);
+        if path.parent().is_some_and(|p| !p.exists()) {
+            apply::make_dirs(&self.p.dir, Path::new("data"), 0o700, self.owner)?;
+        }
+        let folder = path.parent().unwrap_or(path);
+        let name = Path::new(path.file_name().unwrap_or_default());
+        apply::make_dirs(folder, name, 0o700, self.owner)
     }
 
     fn check_space(&self) -> Result<()> {
@@ -434,15 +554,9 @@ impl<'a> Job<'a> {
             .script(&self.tools, &at, script, &["/to"])
             .on(&self.engine)
             .output()?;
-        // PostgreSQL's log of changes comes on top while it is loaded.
-        let log = (m.database_size / 2).clamp(100_000_000, 1_500_000_000);
-        let once = m.database_size + m.part(archive::HARMONY) + m.part(archive::POCKET_ID);
-        let times = match m.storage {
-            Storage::Bind => 1,
-            // Volumes cannot be renamed, only copied: the new one, and the old one aside.
-            Storage::Volumes => 3,
-        };
-        let needed = once * times + log;
+        let parts = self.stores.iter().filter_map(|(_, part)| *part);
+        let once = m.database_size + parts.map(|p| m.part(p)).sum::<u64>();
+        let needed = room(m.storage, m.database_size, once);
         match answer.trim().parse::<u64>() {
             Ok(free) if free < needed => Err(Error(format!(
                 "Restoring needs about {} of space, and there is {}. Make room first.",
@@ -609,188 +723,154 @@ impl<'a> Job<'a> {
 
     /// Puts the new in the place of the old. From here on Ctrl-C does not count: it ends well,
     /// or everything goes back.
-    fn swap(&mut self) -> Result<()> {
+    fn swap(
+        &mut self,
+        unfinished: Option<Unfinished>,
+        start_it: bool,
+        was_running: bool,
+    ) -> Result<()> {
         let engine = self.engine.to_the_end();
-        let there = Stack::find(&self.p.dir)?;
-        let was_running = self.p.present.as_ref().is_some_and(|p| p.running);
-        let containers = containers(&engine, &self.p.manifest, there.as_ref())?;
-        if !containers.is_empty() {
-            self.cx.step("Stopping the server");
+        let cx = self.cx.to_the_end();
+        let dir = &self.p.dir;
+        let bind = self.p.manifest.storage == Storage::Bind;
+        let mut stores = Vec::new();
+        for (store, _) in &self.stores {
+            let real = self.real(store);
+            stores.push(exchange::Store {
+                name: (*store).to_owned(),
+                stage: self.stage_of(store),
+                aside: format!(
+                    "{real}{}before-{}",
+                    if bind { "." } else { "-" },
+                    self.stamp
+                ),
+                had: exists(&engine, &real)?,
+                real,
+            });
         }
-        let mut moved = Vec::new();
-        let result = down(&engine, &self.p.dir, &containers).and_then(|()| {
-            self.cx.step("Putting the restored data in place");
-            self.move_all(&engine, &mut moved)
-        });
-        let Err(e) = result else { return Ok(()) };
-        self.cx.step("That failed. Putting everything back");
-        let mut left = Vec::new();
-        for (from, to) in moved.iter().rev() {
-            if from.starts_with('/') {
-                if let Err(e) = fs::rename(to, from) {
-                    left.push(format!("  mv {to} {from}   ({e})"));
-                }
-            } else if let Err(e) = self.copy_volume(&engine, to, from) {
-                left.push(format!(
-                    "  the volume {to} has what belongs into {from}   ({e})"
-                ));
+        // Whole folders at once.
+        let mut old_files: Vec<String> = Vec::new();
+        for file in stack_files(dir)? {
+            let top = file.components().next().map(|c| c.as_os_str().to_owned());
+            let top = top.unwrap_or_default().to_string_lossy().into_owned();
+            if !old_files.contains(&top) {
+                old_files.push(top);
             }
         }
-        if !left.is_empty() {
+        let new_files = fs::read_dir(&self.files)
+            .map_err(|e| io_error("read", &self.files, &e))?
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let files = self.files.file_name().unwrap_or_default();
+        let mut x = Exchange {
+            phase: Phase::Saving,
+            projects: exchange::projects(&self.p.manifest.project, dir)?,
+            volumes: !bind,
+            tools: self.tools.clone(),
+            files: files.to_string_lossy().into_owned(),
+            old: format!("before-restore-{}", self.stamp),
+            stamp: self.stamp.clone(),
+            old_files,
+            new_files,
+            start: start_it,
+            was_running,
+            touched: false,
+            used: false,
+            stores,
+        };
+        let upgrade = unfinished.as_ref().and_then(|u| u.upgrade.clone());
+        let mut u = Unfinished {
+            engine: engine.name().to_owned(),
+            upgrade: upgrade.clone(),
+            exchange: None,
+        };
+        let Err(e) = x.forward(&cx, &engine, dir, &mut u) else {
+            x.clean_up(&engine, dir);
+            self.exchange = Some(x);
+            return Ok(());
+        };
+        cx.step("That failed");
+        if let Err(back) = x.backward(&cx, &engine, dir, &mut u) {
+            let way = if upgrade.is_some() {
+                "--finish"
+            } else {
+                "--back"
+            };
             return Err(Error(format!(
-                "{e}\nNot everything could be put back. Do this yourself, then start the server:\n{}",
-                left.join("\n")
+                "{e}\nNot everything could be put back: {back}\nNothing is lost, but the server is \
+                 not running. When that is solved, run:\n  harmony-deploy recover {way} --dir {}",
+                apply::quoted(dir)
             )));
         }
-        // Empty again, or it stays.
-        let _ = fs::remove_dir(self.p.dir.join(format!("before-restore-{}", self.stamp)));
-        self.aside.clear();
-        if was_running {
-            start(&engine, &self.p.dir)?;
+        x.clean_up(&engine, dir);
+        let mut text = e.0;
+        if !x.copies().is_empty() {
+            let commands = x.copies();
+            let commands: Vec<_> = commands
+                .iter()
+                .map(|c| exchange::remove_command(&engine, c))
+                .collect();
+            let _ = write!(
+                text,
+                "\nThese copies are not needed any more. To remove them:\n  {}",
+                commands.join("\n  ")
+            );
         }
-        Err(e)
-    }
-
-    /// Notes in `moved` what has to go back after an error, as (where it was, where it is).
-    fn move_all(&mut self, engine: &Engine, moved: &mut Vec<(String, String)>) -> Result<()> {
-        let dir = &self.p.dir;
-        let old = format!("before-restore-{}", self.stamp);
-        let mut rename = |from: &Path, to: &Path| {
-            fs::rename(from, to).map_err(|e| {
+        if upgrade.is_some() {
+            u.exchange = None;
+            u.save(dir)?;
+            return Err(Error(text));
+        }
+        if was_running {
+            start(&engine, dir).map_err(|again| {
                 Error(format!(
-                    "Could not move {} to {}: {e}\nRun harmony-deploy as the owner of the folder, \
-                     or with sudo.",
-                    from.display(),
-                    to.display()
+                    "{text}\nEverything is as it was, but the server did not start again: {again}\n\
+                     When that is solved, run:\n  harmony-deploy recover --back --dir {}",
+                    apply::quoted(dir)
                 ))
             })?;
-            moved.push((from.display().to_string(), to.display().to_string()));
-            Ok::<_, Error>(())
-        };
-        // The files, whole folders at once.
-        let mut names: Vec<PathBuf> = Vec::new();
-        for file in stack_files(dir)? {
-            let top = PathBuf::from(
-                file.components()
-                    .next()
-                    .map_or(file.as_os_str(), |c| c.as_os_str()),
-            );
-            if !names.contains(&top) {
-                names.push(top);
-            }
         }
-        if !names.is_empty() {
-            apply::make_dirs(dir, Path::new(&old), 0o700, self.owner)?;
-            self.aside.push(dir.join(&old).display().to_string());
-        }
-        for name in &names {
-            rename(&dir.join(name), &dir.join(&old).join(name))?;
-        }
-        for entry in fs::read_dir(&self.files).map_err(|e| io_error("read", &self.files, &e))? {
-            let entry = entry.map_err(|e| io_error("read", &self.files, &e))?;
-            rename(&entry.path(), &dir.join(entry.file_name()))?;
-        }
-        let bind = self.p.manifest.storage == Storage::Bind;
-        if bind {
-            for (store, _) in STORES {
-                let (real, stage) = (self.real(store), self.stage_of(store));
-                let aside = format!("{real}.before-{}", self.stamp);
-                if Path::new(&real).exists() {
-                    rename(Path::new(&real), Path::new(&aside))?;
-                    self.aside.push(aside);
-                }
-                rename(Path::new(&stage), Path::new(&real))?;
-            }
-            let compose = fs::read_to_string(dir.join(render::COMPOSE)).unwrap_or_default();
-            for store in ["data/caddy", "data/coturn"] {
-                if compose.contains(&format!("/{store}\n")) {
-                    apply::make_dirs(dir, Path::new(store), 0o700, self.owner)?;
-                }
-            }
-            return Ok(());
-        }
-        let mut copies = Vec::new();
-        for (store, _) in STORES {
-            let real = self.real(store);
-            if engine.has_volume(&real)? {
-                let aside = format!("{real}-before-{}", self.stamp);
-                self.make(&aside, store)?;
-                self.aside.push(aside.clone());
-                self.copy_volume(engine, &real, &aside)?;
-                copies.push((real, aside));
-            } else {
-                self.make(&real, store)?;
-            }
-        }
-        // All of the old is safe: now the new.
-        moved.extend(copies);
-        for (store, _) in STORES {
-            self.copy_volume(engine, &self.stage_of(store), &self.real(store))?;
-        }
-        Ok(())
+        Unfinished::clear(dir)?;
+        Err(Error(if self.p.present.is_some() {
+            format!("{text}\nThe server that was here is as it was.")
+        } else {
+            format!("{text}\nNothing was restored.")
+        }))
     }
 
-    /// Makes `to` the same as `from`.
-    fn copy_volume(&self, engine: &Engine, from: &str, to: &str) -> Result<()> {
-        let mounts = [mount(from, "/from", true), mount(to, "/to", false)];
-        let script = "set -e; find \"$2\" -mindepth 1 -delete; cp -a \"$1/.\" \"$2/\"; sync";
-        engine
-            .script(&self.tools, &mounts, script, &["/from", "/to"])
-            .on(engine)
-            .output()
-            .map(drop)
-    }
-
-    /// Removes what only we made and nobody needs.
-    fn clean_up(&mut self) {
+    /// Before the exchange: removes what was unpacked.
+    fn discard(&mut self) {
         let engine = self.engine.to_the_end();
         for stage in std::mem::take(&mut self.stages) {
-            if !stage.starts_with('/') {
-                let _ = engine.ask(&["volume", "rm", &stage]);
-            } else if Path::new(&stage).exists() {
-                // The files belong to the users of the containers.
-                let at = [mount(&stage, "/stage", false)];
-                let _ = engine
-                    .script(
-                        &self.tools,
-                        &at,
-                        "find \"$1\" -mindepth 1 -delete",
-                        &["/stage"],
-                    )
-                    .on(&engine)
-                    .output();
-                let _ = fs::remove_dir(&stage);
-            }
+            exchange::remove(&engine, &self.tools, &stage);
         }
         let _ = fs::remove_dir_all(&self.files);
+        // Only when it is empty.
+        let _ = fs::remove_dir(self.p.dir.join("data"));
     }
 
-    fn finish(self, options: &Options) -> Result<Restored> {
+    fn finish(self) -> Result<Restored> {
         let dir = &self.p.dir;
         let engine = self.engine.to_the_end();
-        let was_running = self.p.present.as_ref().is_some_and(|p| p.running);
-        let how_to_go_back = (!self.aside.is_empty())
-            .then(|| self.how_to_go_back(&engine))
-            .transpose()?;
+        let x = self.exchange.ok_or_else(|| Error("?".into()))?;
+        let aside = x.aside(dir);
         let mut restored = Restored {
-            remove: self
-                .aside
+            remove: aside
                 .iter()
-                .map(
-                    |a| match (a.starts_with('/'), engine.is_podman() && !apply::is_root()) {
-                        (false, _) => format!("{} volume rm {a}", engine.name()),
-                        (true, true) => format!("podman unshare rm -rf {a}"),
-                        (true, false) => format!("sudo rm -rf {a}"),
-                    },
-                )
+                .map(|a| exchange::remove_command(&engine, a))
                 .collect(),
-            aside: self.aside,
-            how_to_go_back,
+            aside,
+            how_to_go_back: x.how_to(dir),
             started: false,
-            start: format!("  cd {}\n  {} compose up -d", dir.display(), engine.name()),
+            start: format!(
+                "  cd {}\n  {} compose up -d",
+                apply::quoted(dir),
+                engine.name()
+            ),
             notes: self.notes,
         };
-        if options.up || was_running {
+        if x.start {
             self.cx.step("Starting the server");
             let cx = self.cx.to_the_end();
             let up = start(&engine, dir).and_then(|()| wait_until_ready(&cx, &engine, dir));
@@ -810,56 +890,21 @@ impl<'a> Job<'a> {
             })?;
             restored.started = true;
         }
+        Unfinished::clear(dir)?;
         Ok(restored)
     }
+}
 
-    /// Writes down what was moved where.
-    fn how_to_go_back(&self, engine: &Engine) -> Result<PathBuf> {
-        let (dir, e) = (self.p.dir.display(), engine.name());
-        let mut text = format!(
-            "What was in {dir} before a backup was restored over it. Nothing was deleted.\n\
-             To go back to it:\n\n  cd {dir}\n  {e} compose down\n"
-        );
-        let mut put = |line: String| {
-            let _ = writeln!(text, "  {line}");
-        };
-        let sudo = if !engine.is_podman() && !apply::is_root() {
-            "sudo "
-        } else {
-            ""
-        };
-        let mut folder = self.p.dir.join(format!("before-restore-{}", self.stamp));
-        for aside in &self.aside {
-            if let Some(real) = aside.strip_suffix(&format!(".before-{}", self.stamp)) {
-                put(format!("{sudo}mv {real} {real}.restored-{}", self.stamp));
-                put(format!("{sudo}mv {aside} {real}"));
-            } else if let Some(real) = aside.strip_suffix(&format!("-before-{}", self.stamp)) {
-                put(format!(
-                    "{e} run --rm -v {aside}:/from:ro -v {real}:/to --entrypoint sh {} -c \
-                     'find /to -mindepth 1 -delete; cp -a /from/. /to/'",
-                    self.tools
-                ));
-            } else {
-                put(format!(
-                    "mkdir restored-{0} && mv .env *.yaml *.toml config restored-{0}/",
-                    self.stamp
-                ));
-                put(format!("cp -a {aside}/. ."));
-                folder = PathBuf::from(aside);
-            }
-        }
-        put(format!("{e} compose up -d"));
-        apply::make_dirs(
-            &self.p.dir,
-            Path::new(folder.file_name().unwrap_or_default()),
-            0o700,
-            self.owner,
-        )?;
-        let path = folder.join("HOW-TO-GO-BACK.txt");
-        fs::write(&path, text).map_err(|e| io_error("write", &path, &e))?;
-        apply::give(&path, self.owner)?;
-        Ok(path)
-    }
+/// What a restore needs on the disk with the data: `all` is the data with the database.
+pub(crate) fn room(storage: Storage, database: u64, all: u64) -> u64 {
+    // PostgreSQL's log of changes comes on top while it is loaded.
+    let log = (database / 2).clamp(100_000_000, 1_500_000_000);
+    let times = match storage {
+        Storage::Bind => 1,
+        // Volumes cannot be renamed, only copied: the new one, and the old one aside.
+        Storage::Volumes => 3,
+    };
+    all * times + log
 }
 
 /// Makes sure an image is on this machine.
@@ -938,7 +983,8 @@ pub(crate) fn down(engine: &Engine, dir: &Path, containers: &[Container]) -> Res
         // The compose files may be what is broken.
         let mut args = vec!["rm", "-f"];
         args.extend(containers.iter().map(|c| c.id.as_str()));
-        engine.ask(&["stop", &containers[0].id]).ok();
+        let all: Vec<_> = args[2..].to_vec();
+        engine.ask(&[&["stop"], &all[..]].concat()).ok();
         engine.ask(&args)?;
     }
     Ok(())

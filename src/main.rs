@@ -50,6 +50,7 @@ enum Cmd {
     Backup(maintain::Backup),
     Restore(maintain::Restore),
     Upgrade(maintain::Upgrade),
+    Recover(maintain::Recover),
 }
 
 #[derive(Args)]
@@ -393,6 +394,7 @@ fn main() -> ExitCode {
         Cmd::Backup(args) => maintain::backup(args),
         Cmd::Restore(args) => maintain::restore(args),
         Cmd::Upgrade(args) => maintain::upgrade(args),
+        Cmd::Recover(args) => maintain::recover(args),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -423,6 +425,9 @@ fn run(mut init: Init) -> Result<()> {
     let in_container = std::env::var_os("HARMONY_DEPLOY_CONTAINER").is_some();
     if in_container {
         check_container(&init, &dir)?;
+    }
+    if !init.dry_run {
+        maintain::settle_for_init(&dir, init.engine.as_deref())?;
     }
     init.given.put_into(&mut answers)?;
     answers.normalize();
@@ -516,6 +521,7 @@ fn run(mut init: Init) -> Result<()> {
         }
         maintain::listen()?;
         engine.up(&plan)?;
+        maintain::started(&dir, engine.name());
     }
     if changed || init.up {
         show(&format!(

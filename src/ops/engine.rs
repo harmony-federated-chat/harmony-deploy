@@ -43,6 +43,14 @@ impl Container {
 }
 
 impl<'a> Engine<'a> {
+    pub fn named(cx: &Context<'a>, program: &str) -> Self {
+        Self {
+            program: cx.engine.unwrap_or(program).to_owned(),
+            cancel: Some(cx.cancel),
+            hidden: Vec::new(),
+        }
+    }
+
     /// The engine to use. When several are installed, the one that has the stack.
     pub fn with_project(cx: &Context<'a>, project: &str) -> Result<Self> {
         let new = |program: &str| Self {
@@ -142,6 +150,13 @@ impl<'a> Engine<'a> {
             .collect())
     }
 
+    /// The environment of a container, as `KEY=value`.
+    pub fn variables(&self, container: &str) -> Result<Vec<String>> {
+        let format = "{{range .Config.Env}}{{println .}}{{end}}";
+        let text = self.ask(&["container", "inspect", "-f", format, container])?;
+        Ok(text.lines().map(str::to_owned).collect())
+    }
+
     pub fn has_volume(&self, name: &str) -> Result<bool> {
         Ok(self
             .ask(&["volume", "ls", "-q"])?
@@ -204,18 +219,37 @@ impl<'a> Engine<'a> {
 
     /// Starts to remove what it holds when it goes out of scope.
     pub fn temporary(&self) -> Temporary {
-        static NUMBER: AtomicU32 = AtomicU32::new(0);
-        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
         Temporary {
             engine: self.to_the_end(),
-            name: format!("harmony-deploy-{}-{number}", std::process::id()),
+            name: Self::temporary_name(),
         }
+    }
+
+    fn temporary_name() -> String {
+        static NUMBER: AtomicU32 = AtomicU32::new(0);
+        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+        format!("harmony-deploy-{}-{number}", std::process::id())
     }
 
     /// Runs a shell script as root in a container of its own, without a network. It gets `args`
     /// as `$1`, `$2`, ...
     pub fn script(&self, image: &str, mounts: &[String], script: &str, args: &[&str]) -> Script {
-        let temporary = self.temporary();
+        let name = Self::temporary_name();
+        self.script_called(&name, image, mounts, script, args)
+    }
+
+    pub fn script_called(
+        &self,
+        name: &str,
+        image: &str,
+        mounts: &[String],
+        script: &str,
+        args: &[&str],
+    ) -> Script {
+        let temporary = Temporary {
+            engine: self.to_the_end(),
+            name: name.to_owned(),
+        };
         let mut all: Vec<String> = [
             "run",
             "--rm",
@@ -403,7 +437,7 @@ impl Call<'_> {
     fn watch(&self, child: &Mutex<Child>, ended: &AtomicBool, started: Instant) -> Option<String> {
         let mut why: Option<(String, Instant)> = None;
         while !ended.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(10));
             match &why {
                 Some((_, since)) if since.elapsed() > Duration::from_secs(10) => {
                     signal(child, Signal::KILL);

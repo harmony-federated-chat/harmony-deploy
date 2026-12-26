@@ -290,16 +290,7 @@ fn images(dir: &Path) -> Vec<String> {
     let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_default();
     let env = env_file::parse(&read(render::ENV));
     let files = read(render::COMPOSE) + &read("compose.override.yaml");
-    files
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("image:"))
-        .map(|i| i.trim().trim_matches(['"', '\'']))
-        .filter_map(|image| match image {
-            "${HARMONY_IMAGE:?}" => env.get("HARMONY_IMAGE").cloned(),
-            i if i.contains('$') => None,
-            i => Some(i.to_owned()),
-        })
-        .collect()
+    harmony_deploy::ops::images(&files, &env)
 }
 
 /// When a file the stack is made from was last changed, in seconds since 1970.
