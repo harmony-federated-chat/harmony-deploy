@@ -40,6 +40,7 @@ enum Cmd {
     /// Write the files of a server into a folder, or bring them up to date. Safe to run again.
     Init(Box<Init>),
     Backup(maintain::Backup),
+    Restore(maintain::Restore),
 }
 
 #[derive(Args)]
@@ -381,6 +382,7 @@ fn main() -> ExitCode {
     let done = match Cli::parse().command {
         Cmd::Init(init) => run(*init),
         Cmd::Backup(args) => maintain::backup(args),
+        Cmd::Restore(args) => maintain::restore(args),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,

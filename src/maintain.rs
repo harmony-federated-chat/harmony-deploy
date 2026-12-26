@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::Args;
-use harmony_deploy::ops::{Context, Progress, backup, size};
+use harmony_deploy::ops::{Context, Progress, backup, restore, size};
 use harmony_deploy::{Error, Result};
 
 #[derive(Args)]
@@ -34,6 +34,40 @@ pub struct Backup {
     /// Afterwards remove this server's older backups there, except the newest N
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     keep: Option<u32>,
+}
+
+/// Brings a server back from a backup: into an empty folder, or in the place of the server that is
+/// there. What was there is moved aside, not deleted.
+#[derive(Args)]
+pub struct Restore {
+    /// The file that `backup` made
+    file: PathBuf,
+    #[command(flatten)]
+    common: Common,
+    /// Replace the server that is in the folder without a question. Give its domain
+    #[arg(long, value_name = "DOMAIN")]
+    replace: Option<String>,
+    /// Start the server afterwards. One that was running is started again in any case
+    #[arg(long)]
+    up: bool,
+    /// Another image for Harmony than the one in the backup
+    #[arg(long)]
+    image: Option<String>,
+    #[command(flatten)]
+    patience: Patience,
+}
+
+#[derive(Args)]
+struct Patience {
+    /// How many minutes the server may take to come up. Large databases take a while
+    #[arg(long, value_name = "MINUTES", default_value_t = 15)]
+    timeout: u32,
+}
+
+impl Patience {
+    fn get(&self) -> Duration {
+        Duration::from_secs(u64::from(self.timeout.max(1)) * 60)
+    }
 }
 
 static CANCEL: AtomicBool = AtomicBool::new(false);
@@ -98,4 +132,90 @@ pub fn backup(args: Backup) -> Result<()> {
         println!("Removed the older {}", old.display());
     }
     Ok(())
+}
+
+pub fn restore(args: Restore) -> Result<()> {
+    let options = restore::Options {
+        up: args.up,
+        image: args.image,
+    };
+    let done = with(&args.common, args.patience.get(), |cx, dir| {
+        let prepared = restore::prepare(cx, &args.file, dir)?;
+        println!(
+            "The backup is complete: {}, made {}.",
+            prepared.manifest.domain, prepared.manifest.made
+        );
+        if let Some(there) = &prepared.present {
+            println!(
+                "\nIn {} is already a server: {}. The backup takes its place. What is there now, \
+                 also everything written since the backup, is moved aside and not deleted.{}",
+                dir.display(),
+                there.domain,
+                if there.running {
+                    " The server is away for a moment."
+                } else {
+                    ""
+                }
+            );
+            let typed = match &args.replace {
+                Some(domain) => domain.clone(),
+                None => ask(
+                    &format!("Type {} to go on: ", there.domain),
+                    &format!(
+                        "Add --replace {} to do this without a question.",
+                        there.domain
+                    ),
+                )?,
+            };
+            if typed.trim() != there.domain {
+                return Err(Error(format!(
+                    "That is not {}. Nothing was changed.",
+                    there.domain
+                )));
+            }
+        }
+        restore::run(cx, &prepared, &options).map(|r| (r, dir.to_owned()))
+    });
+    let (done, dir) = done?;
+    println!("Restored in {}.", dir.display());
+    for note in &done.notes {
+        println!("Note: {note}");
+    }
+    if let Some(file) = &done.how_to_go_back {
+        println!("What was there before is in:");
+        for place in &done.aside {
+            println!("  {place}");
+        }
+        println!(
+            "How to go back to it is in {}. When you do not need it any more, remove it with:",
+            file.display()
+        );
+        for command in &done.remove {
+            println!("  {command}");
+        }
+    }
+    if done.started {
+        println!("The server is running.");
+    } else {
+        println!("To start it:\n{}", done.start);
+    }
+    println!(
+        "On another machine, or with another address: change the DNS records, and tell voice the new \
+         address with\n  harmony-deploy init --dir {} --public-ips <address> --up",
+        dir.display()
+    );
+    Ok(())
+}
+
+fn ask(question: &str, without: &str) -> Result<String> {
+    if !std::io::stdin().is_terminal() {
+        return Err(Error(format!("Nothing was changed. {without}")));
+    }
+    print!("{question}");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| Error(format!("Could not read your answer: {e}")))?;
+    Ok(line)
 }

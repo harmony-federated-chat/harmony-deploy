@@ -51,7 +51,7 @@ impl Env {
         fs::create_dir(e.fake()).unwrap();
         e.state(
             "images",
-            &format!("{MAIN} sha256:one sha256:d1 7\nx/new:2 sha256:two sha256:d2 9\n"),
+            &format!("{MAIN} sha256:one sha256:1111111111111111111111111111111111111111111111111111111111111111 7\nx/new:2 sha256:two sha256:2222222222222222222222222222222222222222222222222222222222222222 9\n"),
         );
         e.run(
             "init",
@@ -137,13 +137,6 @@ impl Env {
             .into_iter()
             .find(|b| !before.contains(b))
             .unwrap()
-    }
-    /// Makes the names one day older, as if the backups were from another day.
-    fn yesterday(&self) {
-        for (n, b) in self.backups().iter().enumerate() {
-            let to = b.with_file_name(format!("harmony-backup-2020-01-0{}T00-00-00Z.tar", n + 1));
-            fs::rename(b, to).unwrap();
-        }
     }
 }
 
@@ -310,4 +303,202 @@ fn ctrl_c_during_a_backup() {
         "{text}"
     );
     assert_eq!(e.backups(), Vec::<PathBuf>::new());
+}
+
+fn restore(e: &Env, dir: &Path, backup: &Path, args: &[&str]) -> Out {
+    e.run_in(
+        "restore",
+        dir,
+        &[&[backup.to_str().unwrap()], args].concat(),
+    )
+}
+
+#[track_caller]
+fn has_server(dir: &Path, db: &str) {
+    for (file, text) in [
+        ("data/postgres/db", db),
+        ("data/harmony/server-key.pem", "the key"),
+        ("data/pocket-id/pocket-id.db", "SQLite passkeys"),
+        ("data/pocket-id/pocket-id.db-wal", "newest passkey"),
+        ("compose.override.yaml", "# mine\n"),
+    ] {
+        let there = fs::read_to_string(dir.join(file));
+        assert_eq!(
+            there.unwrap_or_else(|e| panic!("{file}: {e}")),
+            text,
+            "{file}"
+        );
+    }
+}
+
+fn left_overs(dir: &Path) -> Vec<PathBuf> {
+    let mut all = files(dir);
+    all.extend(files(&dir.join("data")));
+    all.retain(|p| {
+        let p = p.to_string_lossy();
+        p.contains(".new-") || p.contains(".harmony-restore") || p.contains("before-")
+    });
+    all
+}
+
+#[test]
+fn restores_into_another_folder() {
+    let e = Env::new();
+    fs::write(
+        e.dir().join(".env"),
+        e.read(".env") + "STACK_DIR=/old/place\n",
+    )
+    .unwrap();
+    let backup = e.backup();
+    fs::remove_file(e.fake().join("stack")).unwrap();
+    let new = e.tmp.path().join("another name/here");
+    let out = restore(&e, &new, &backup, &[]).good();
+    out.says(&["To start it", "compose up -d", "--public-ips", "STACK_DIR"]);
+    has_server(&new, "7 hello");
+    let env = fs::read_to_string(new.join(".env")).unwrap();
+    assert!(
+        env.contains(&format!("STACK_DIR={}\n", new.display())),
+        "{env}"
+    );
+    assert_eq!(
+        fs::metadata(new.join(".env")).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    // The very image of the backup, though its tag moves.
+    assert!(
+        env.contains(&format!("HARMONY_IMAGE={MAIN}@sha256:1111111111111111111111111111111111111111111111111111111111111111\n")),
+        "{env}"
+    );
+    assert!(new.join("data/caddy").is_dir());
+    assert_eq!(left_overs(&new), Vec::<PathBuf>::new());
+    // For `init` it is a folder that nobody edited.
+    let mut init = e.command("init", &new, &["--yes", "--sfu-port", "7999"]);
+    let out = init.output().unwrap();
+    assert!(
+        out.status.success() && !new.join(".env.new").exists(),
+        "{out:?}"
+    );
+    // With --up it is started.
+    let third = e.tmp.path().join("third");
+    restore(&e, &third, &backup, &["--up"])
+        .good()
+        .says(&["is running"]);
+}
+
+#[test]
+fn restoring_over_a_server_moves_it_aside() {
+    let e = Env::new();
+    let backup = e.backup();
+    e.write("data/postgres/db", "7 later");
+    e.write("compose.override.yaml", "# changed\n");
+    restore(&e, &e.dir(), &backup, &[]).bad(&["example.org", "--replace"]);
+    restore(&e, &e.dir(), &backup, &["--replace", "yes"]).bad(&["Nothing was changed"]);
+    assert_eq!(e.read("data/postgres/db"), "7 later");
+    let out = restore(&e, &e.dir(), &backup, &["--replace", "example.org"]).good();
+    out.says(&["rm -rf", "HOW-TO-GO-BACK.txt", "is running"]);
+    has_server(&e.dir(), "7 hello");
+    let aside = left_overs(&e.dir());
+    let text = |start: &str, file: &str| {
+        let dir = aside
+            .iter()
+            .find(|p| p.to_string_lossy().contains(start))
+            .unwrap();
+        fs::read_to_string(dir.join(file)).unwrap()
+    };
+    assert_eq!(aside.len(), 4, "{aside:?}");
+    assert_eq!(text("postgres.before-", "db"), "7 later");
+    assert_eq!(
+        text("before-restore-", "compose.override.yaml"),
+        "# changed\n"
+    );
+}
+
+#[test]
+fn a_restore_that_fails_changes_nothing() {
+    for (call, says) in [
+        ("pg_restore -U", "failed"),
+        ("-xf", "failed"),
+        ("APP_URL", "failed"),
+        ("down", "failed"),
+    ] {
+        let e = Env::new();
+        let backup = e.backup();
+        e.write("data/postgres/db", "7 later");
+        let env = e.read(".env");
+        e.state("fails", call);
+        let out = restore(&e, &e.dir(), &backup, &["--replace", "example.org"]);
+        if call == "down" {
+            // Then the containers are removed one by one.
+            out.good();
+            continue;
+        }
+        out.bad(&[says, "is as it was"]);
+        assert_eq!(e.read("data/postgres/db"), "7 later", "{call}");
+        assert_eq!(e.read(".env"), env);
+        assert_eq!(left_overs(&e.dir()), Vec::<PathBuf>::new(), "{call}");
+        assert!(e.fake().join("stack").exists(), "{call} stopped the server");
+    }
+    // In the middle of the exchange.
+    let e = Env::new();
+    let backup = e.backup();
+    e.write("data/postgres/db", "7 later");
+    let key = e.dir().join("data/harmony");
+    let elsewhere = e.tmp.path().join("ro/harmony");
+    fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+    fs::rename(&key, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &key).unwrap();
+    e.state("removes-stage", elsewhere.to_str().unwrap());
+    restore(&e, &e.dir(), &backup, &["--replace", "example.org"]).bad(&["is as it was"]);
+    has_server_with(&e, "7 later");
+    assert_eq!(left_overs(&e.dir()), Vec::<PathBuf>::new());
+    assert!(e.fake().join("stack").exists(), "not started again");
+}
+
+#[track_caller]
+fn has_server_with(e: &Env, db: &str) {
+    has_server(&e.dir(), db);
+}
+
+#[test]
+fn broken_and_newer_backups_are_refused() {
+    let e = Env::new();
+    let backup = e.backup();
+    let good = fs::read(&backup).unwrap();
+    let new = e.tmp.path().join("new");
+    let bad = e.tmp.path().join("bad.tar");
+    let mut changed = good.clone();
+    let at = changed.windows(8).position(|w| w == b"PGDMP 7 ").unwrap();
+    changed[at + 8] ^= 1;
+    for (bytes, says) in [
+        (&good[..good.len() / 2], "not a complete backup"),
+        (&good[..0], "not a complete backup"),
+        (&changed[..], "database.dump is damaged"),
+        (b"hello", "not a complete backup"),
+    ] {
+        fs::write(&bad, bytes).unwrap();
+        restore(&e, &new, &bad, &[]).bad(&[says]);
+        assert!(!new.exists());
+    }
+    fs::remove_file(e.fake().join("stack")).unwrap();
+    // The image that is here knows less than the backup's database.
+    e.state(
+        "images",
+        "x/old:1 sha256:old sha256:d0 5\nx/new:2 sha256:two sha256:2222222222222222222222222222222222222222222222222222222222222222 9\n",
+    );
+    restore(&e, &new, &backup, &["--image", "x/old:1"]).bad(&["newer version", "--image"]);
+    assert_eq!(files(&new), Vec::<PathBuf>::new());
+    restore(&e, &new, &backup, &["--image", "x/new:2"]).good();
+    has_server(&new, "9 hello");
+    // A folder with something else in it.
+    let other = e.tmp.path().join("other");
+    fs::create_dir_all(other.join("config")).unwrap();
+    restore(&e, &other, &backup, &[]).bad(&["config", "--dir"]);
+    // An image that needs a login.
+    e.state("images", "");
+    e.state(
+        "private",
+        &format!("{MAIN}@sha256:1111111111111111111111111111111111111111111111111111111111111111"),
+    );
+    let third = e.tmp.path().join("third");
+    restore(&e, &third, &backup, &[]).bad(&["login ghcr.io"]);
 }

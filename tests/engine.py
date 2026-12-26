@@ -11,6 +11,7 @@ images      `<name> <id> <digest or -> <highest schema it knows, or "broken">`
 private     images whose registry wants a login
 hangs       a call that contains this text takes a minute
 fails       a call that contains this text fails
+removes-stage  a folder whose new version vanishes when the stack stops
 Scripts in containers really run, with the mounts' paths put in.
 """
 import os, re, subprocess, sys, time
@@ -91,6 +92,9 @@ elif args[0] == "exec":
         dump = sys.stdin.read()
         if not dump.startswith("PGDMP "): die("not a dump")
         if "/dev/null" not in rest: open(f"{data}/db", "w").write(dump[6:])
+    elif where in SERVICES:
+        if read("health"): sys.exit(1)
+    elif not open(container(where) + ".state").read().startswith("running"): sys.exit(1)
 elif args[0] == "run" and "-d" in args:
     name = args[args.index("--name") + 1]
     m = mounts()
@@ -118,6 +122,10 @@ elif args[0] == "logs":
 elif args[0] == "compose":
     cwd = os.getcwd()
     if "down" in args:
+        away = read("removes-stage")
+        if away:  # the new folder is gone when it should go into its place
+            import glob, shutil
+            for d in glob.glob(away + ".new-*"): shutil.rmtree(d)
         if os.path.exists(path("stack")): os.remove(path("stack"))
     elif "up" in args:
         stack = cwd; write("stack", cwd); write("stopped", ""); write("runs", env_image())

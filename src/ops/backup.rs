@@ -168,6 +168,7 @@ pub(crate) fn make_held(cx: &Context, stack: &Stack, options: &Options) -> Resul
             ])
             .no_limit()
             .run(&mut std::io::empty(), out)
+            .map(drop)
     })?;
     cx.step("Copying the server's key and the data of Pocket ID");
     for ((container, path), part) in data.into_iter().zip([archive::HARMONY, archive::POCKET_ID]) {
@@ -177,6 +178,7 @@ pub(crate) fn make_held(cx: &Context, stack: &Stack, options: &Options) -> Resul
                 .script(&manifest.postgres.exact, &from, COPY, &[path])
                 .on(&engine)
                 .run(&mut std::io::empty(), out)
+                .map(drop)
         })?;
     }
     cx.step("Reading the backup back");
@@ -191,6 +193,7 @@ pub(crate) fn make_held(cx: &Context, stack: &Stack, options: &Options) -> Resul
             .call(&["exec", "-i", &postgres.id, "pg_restore", "-f", "/dev/null"])
             .no_limit()
             .run(dump, &mut std::io::sink())
+            .map(drop)
     });
     if let Err(e) = readable {
         let _ = fs::remove_file(&path);

@@ -184,6 +184,26 @@ Persistent=true
 WantedBy=timers.target
 ```
 
+## Restore
+
+```sh
+harmony-deploy restore harmony-backup-2026-12-26T03-17-00Z.tar --dir /opt/harmony --up
+```
+
+On a new machine this needs only harmony-deploy, docker or podman, and the file. The whole file is checked first. Then
+the data is unpacked and Harmony and Pocket ID are started with it once, without a network. Only when that works, it
+gets its place. The domain stays the same; the folder may have another name.
+
+On another machine, change the DNS records, and tell voice the new address:
+`harmony-deploy init --public-ips <address> --up`. Other ports work the same way.
+
+**Over a server that is there**, it asks you to type the domain (`--replace example.org` does that without a question).
+What was there is moved aside, not deleted: `data/*.before-<date>`, or volumes with such names, and the files in
+`before-restore-<date>/`. In there, `HOW-TO-GO-BACK.txt` has the commands. The output says how to remove it all.
+Restoring needs room for the data next to the old one, with named volumes three times.
+
+Try it once before you need it, on another machine or in a virtual one.
+
 ## Files
 
 | In the stack's folder | |

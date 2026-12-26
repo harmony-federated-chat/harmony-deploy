@@ -153,6 +153,18 @@ impl<'a> Engine<'a> {
             .is_ok()
     }
 
+    /// The last lines a container wrote.
+    pub fn log(&self, container: &str) -> String {
+        let mut out = Vec::new();
+        let call = self.call(&["logs", "--tail", "15", container]);
+        let said = call.run(&mut io::empty(), &mut out).unwrap_or_default();
+        let mut text = String::from_utf8_lossy(&out).into_owned() + &said;
+        for secret in &self.hidden {
+            text = text.replace(secret.as_str(), "***");
+        }
+        text.lines().map(|l| format!("  {l}\n")).collect()
+    }
+
     /// Fetches an image. An image of a private registry says how to log in.
     pub fn pull(&self, image: &str) -> Result<()> {
         // It shows how far it is, on its own terms: a slow line may take long.
@@ -291,8 +303,8 @@ impl Call<'_> {
         Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
-    /// Gives it `input`, and puts what it writes into `output`.
-    pub fn run(mut self, input: &mut (dyn Read + Send), output: &mut dyn Write) -> Result<()> {
+    /// Gives it `input`, and puts what it writes into `output`. Returns what it said besides.
+    pub fn run(mut self, input: &mut (dyn Read + Send), output: &mut dyn Write) -> Result<String> {
         if self.cancelled() {
             return Err(Error("Stopped.".into()));
         }
@@ -351,12 +363,12 @@ impl Call<'_> {
             return Err(Error(why));
         }
         copied.map_err(|e| Error(e.to_string()))?;
-        if status.is_ok_and(|s| s.is_some_and(|s| s.success())) {
-            return Ok(());
-        }
         let mut said = said;
         for secret in &self.engine.hidden {
             said = said.replace(secret.as_str(), "***");
+        }
+        if status.is_ok_and(|s| s.is_some_and(|s| s.success())) {
+            return Ok(said);
         }
         let lines: Vec<_> = said.lines().filter(|l| !l.trim().is_empty()).collect();
         let lines: String = lines[lines.len().saturating_sub(12)..]

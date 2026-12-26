@@ -552,7 +552,7 @@ fn has_content(dir: &Path) -> bool {
 }
 
 /// Whether a variable in `.env` is one of ours, and not the administrator's own.
-fn is_ours(key: &str) -> bool {
+pub(crate) fn is_ours(key: &str) -> bool {
     render::SETTINGS.contains(&key) || secrets::ALL.iter().any(|k| k.key == key)
 }
 
