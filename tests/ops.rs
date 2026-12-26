@@ -629,6 +629,15 @@ fn an_upgrade_looks_for_everything_before_it_closes_the_server() {
     e.run("init", &["--yes", "--image", "sha256:one"]).good();
     e.run("upgrade", &["--yes"])
         .bad(&["digest only", "--image"]);
+    // The version that runs is gone, because its tag got another image.
+    let e = Env::new();
+    let two = "x/new:2 sha256:two sha256:22 9\n";
+    e.state("runs-gone", "yes");
+    e.state("images", &format!("{MAIN} sha256:three - 8\n{two}"));
+    e.run("upgrade", &new)
+        .bad(&["no way back", "Make a backup"]);
+    untouched(&e);
+    e.run("backup", &[]).good();
     // Another service's image.
     let e = Env::new();
     e.state("missing", "coturn");

@@ -13,6 +13,7 @@ hangs       a call that contains this text takes a minute
 shell       variables that compose got from the shell
 slow        a call that contains this text takes two seconds
 fails       a call that contains this text fails
+runs-gone   the image of the running Harmony is not in the list any more
 removes-stage  a folder whose new version vanishes when the stack stops
 kill        a number: harmony-deploy is killed (-9) at that call from now
 closed      "yes" while the stack runs with the settings of a trial
@@ -88,7 +89,8 @@ elif args[0] == "container":
             print(read("variables-" + args[-1])); sys.exit(0)
         if "StartedAt" in line: print(time.time() if read("ends") else "then"); sys.exit(0)
         i = image(read("runs").strip() or env_image()) if args[-1] == "c2" else None
-        if "{{.Config.Image}}" in line: print(f"{i[0]}|{i[1]}" if i else "other:1|sha256:other")
+        if read("runs-gone") and args[-1] == "c2" and "{{.Config.Image}}" in line: print("sha256:gone|sha256:gone")
+        elif "{{.Config.Image}}" in line: print(f"{i[0]}|{i[1]}" if i else "other:1|sha256:other")
         else: print("running 0 healthy")
     else: print(open(container(args[-1]) + ".state").read())
 elif args[0] == "image":
@@ -99,6 +101,7 @@ elif args[0] == "image":
         if "RepoDigests" in line: print(i[0].rsplit(":", 1)[0] + "@" + i[2] if i[2] != "-" else "")
         else: print(i[1])
 elif args[0] == "pull":
+    if "gone" in args[-1]: die("not found")
     if args[-1] in read("private").split(): die("Error response from daemon: denied")
     new = read("newer")  # what the registry has now
     if new:

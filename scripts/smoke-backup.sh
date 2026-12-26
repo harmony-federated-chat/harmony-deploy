@@ -32,6 +32,7 @@ CADDY=$(sed -n 's/^pub const CADDY: &str = "\(.*\)";/\1/p' src/render.rs)
 HTTP_PORT=19680 HTTPS_PORT=19643
 DOMAIN=backup.localhost AUTH=auth.backup.localhost
 # Names of our own: they move, and are removed at the end.
+MADE=localhost/harmony-deploy-backup
 MOVING=localhost/harmony-deploy-backup:moving BROKEN=localhost/harmony-deploy-backup:broken
 POSTGRES=$(sed -n 's/^pub const POSTGRES: &str = "\(.*\)";/\1/p' src/render.rs)
 tool=$PWD/dist/harmony-deploy
@@ -60,7 +61,7 @@ cleanup() {
         "$ENGINE" network rm "$EDGE" >/dev/null 2>&1 || true
     fi
     for v in $(volumes); do "$ENGINE" volume rm "$v" >/dev/null 2>&1 || true; done
-    "$ENGINE" rmi "$MOVING" "$BROKEN" >/dev/null 2>&1 || true
+    "$ENGINE" rmi "$MOVING" "$BROKEN" "$MADE":{1,2,3,4,5} >/dev/null 2>&1 || true
     as_root rm -rf "$work"
     [ "$status" -eq 0 ] || echo "backup smoke test failed" >&2
     exit "$status"
@@ -267,14 +268,14 @@ cut_off() { # finish or back, a text in the call, the n-th, arguments...
 if [ "${SMOKE_KILL:-1}" != 0 ]; then
     run last backup --dir "$stack" --to "$work"
     last=$(sed -n 's/^Backup made: \(.*\) (.*/\1/p' "$work/last.log")
-    # Another image with the same version in it, so that there is something to upgrade to.
+    # Other images with the same version in them, so that there is something to upgrade to.
     n=0
     for step in "finish|pg_dump|1" "finish|trial.yaml|1" "back|StartedAt|2" "back|compose up|1" "finish|compose up|1"; do
         IFS='|' read -r way at nth <<< "$step"
         n=$((n + 1))
         printf 'FROM %s\nLABEL n=%s\n' "$NEW" "$n" > "$work/broken/Containerfile"
-        "$ENGINE" build -q -t "$MOVING" -f "$work/broken/Containerfile" "$work/broken" >/dev/null
-        cut_off "$way" "$at" "$nth" upgrade --dir "$stack" --yes --image "$MOVING"
+        "$ENGINE" build -q -t "$MADE:$n" -f "$work/broken/Containerfile" "$work/broken" >/dev/null
+        cut_off "$way" "$at" "$nth" upgrade --dir "$stack" --yes --image "$MADE:$n"
     done
     steps=("back|compose down|1" "finish|compose up|1" "back|compose up|1")
     if [ "$STORAGE" = volumes ]; then

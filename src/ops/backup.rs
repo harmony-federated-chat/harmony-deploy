@@ -485,6 +485,10 @@ pub(crate) fn exact(engine: &Engine, name: &str, id: &str) -> Result<String> {
     } else {
         format!("sha256:{id}")
     };
+    // A running image can be gone from the list, when its tag got another one.
+    if !engine.has_image(&id) {
+        return Ok(id);
+    }
     let digests = engine.ask(&[
         "image",
         "inspect",

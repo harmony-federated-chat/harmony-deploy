@@ -116,6 +116,16 @@ pub fn check(cx: &Context, dir: &Path, image: Option<&str>) -> Result<Offer> {
         return Err(Error(format!("{e}\nNothing was changed.")));
     }
     cx.check_cancel()?;
+    // Going back needs it, and the tag may just have got another one.
+    if restore::fetch(&engine, &now.exact).is_err() {
+        cx.check_cancel()?;
+        return Err(Error(format!(
+            "The image of the version that runs ({}) is not on this machine any more, so there would \
+             be no way back. Nothing was changed.\nMake a backup, and then start the new version \
+             yourself, or get the old image again.",
+            now.exact
+        )));
+    }
     let to = version(&engine, &pinned(&engine, &wanted)?)?;
     let from = version(&engine, &now.exact)?;
     answers.image.clone_from(&to.image);
