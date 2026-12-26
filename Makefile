@@ -9,7 +9,7 @@ MUSL = $(shell uname -m)-unknown-linux-musl
 RUN = $(PODMAN) run --rm --cpus 3 --cpu-shares 16 --memory 4g --security-opt label=disable \
 	-v "$(CURDIR)":/src -v $(TARGET_VOL):/target $(TOOLCHAIN)
 
-.PHONY: check toolchain test lint fmt build config-check smoke image
+.PHONY: check toolchain test lint fmt build config-check smoke smoke-docker image
 check: test lint
 
 toolchain:
@@ -36,6 +36,10 @@ config-check: build
 # Starts a real stack from the generated files; see scripts/smoke.sh.
 smoke: build
 	scripts/smoke.sh
+
+# The same with docker compose, in a throwaway docker of its own; see scripts/smoke-docker.sh.
+smoke-docker: build
+	scripts/smoke-docker.sh
 
 image:
 	$(PODMAN) build -t localhost/harmony-deploy .

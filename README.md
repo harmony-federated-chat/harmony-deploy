@@ -121,6 +121,7 @@ make check          # tests, clippy, formatting
 make build          # the static binary: dist/harmony-deploy
 make config-check   # docker compose accepts every kind of stack
 HARMONY_IMAGE=localhost/harmony-server:dev make smoke   # a real stack on spare ports, removed again
+HARMONY_IMAGE=localhost/harmony-server:dev make smoke-docker   # the same with docker compose, inside podman
 ```
 
 `src/lib.rs` is the engine (answers, plan, apply) without any input or output; `src/main.rs` is the command line.

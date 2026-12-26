@@ -43,7 +43,9 @@ cleanup() {
         compose down -v --remove-orphans >/dev/null 2>&1 || true
     fi
     # The data belongs to the users of the containers.
-    if [ "$ENGINE" = podman ] && [ "$(id -u)" -ne 0 ]; then podman unshare rm -rf "$work"; else sudo rm -rf "$work"; fi
+    if [ "$(id -u)" -eq 0 ]; then rm -rf "$work"
+    elif [ "$ENGINE" = podman ]; then podman unshare rm -rf "$work"
+    else sudo rm -rf "$work"; fi
     [ "$status" -eq 0 ] || echo "smoke test failed" >&2
     exit "$status"
 }
@@ -95,7 +97,7 @@ closed_outside() {
 }
 setup_inside() { # body: the status of the setup path over the inner network
     { compose exec -T caddy wget -S -O /dev/null --header 'Content-Type: application/json' \
-        --post-data "$1" http://pocket-id:1411/api/signup/setup 2>&1 || true; } | sed -n 's|.*HTTP/1.1 \([0-9]*\).*|\1|p' | head -1
+        --post-data "$1" http://pocket-id:1411/api/signup/setup 2>&1 || true; } | sed -n '/HTTP\/1.1 /{s|.*HTTP/1.1 \([0-9]*\).*|\1|p;q}'
 }
 
 # The time before Harmony has made its administrator: Pocket ID is there, Harmony is not.
@@ -114,7 +116,7 @@ done
 
 json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 harmony_log() { compose logs harmony 2>&1; }
-setup_done() { harmony_log | grep -q "identity provider setup done"; }
+setup_done() { harmony_log | grep "identity provider setup done" >/dev/null; }
 check_up() {
     wait_until "https://$DOMAIN/readyz over verified TLS" https -fsS "https://$DOMAIN/readyz"
     https -fsS "https://$DOMAIN/" | grep -q Harmony || fail "no web client"
@@ -224,7 +226,7 @@ compose exec -T caddy sh -c "rm -r /data/caddy/certificates/local/$TURN"
 compose restart caddy >/dev/null 2>&1
 renewed() { now=$(serial) && [ -n "$now" ] && [ "$now" != "$before" ]; }
 wait_until "the TURN server serves the renewed certificate" renewed
-compose logs coturn 2>&1 | grep -q "loading the new certificate" || fail "coturn was restarted instead of reloaded"
+compose logs coturn 2>&1 | grep "loading the new certificate" >/dev/null || fail "coturn was restarted instead of reloaded"
 
 find_state() { (cd "$stack" && find . -maxdepth 3 -path ./data -prune -o -type f -printf '%p %T@ ' -exec sha256sum {} \; | sort); }
 state=$(find_state)
@@ -234,6 +236,16 @@ grep -q "Nothing to change" "$work/again.log" || { cat "$work/again.log" >&2; fa
 echo "ok: a second run changes nothing"
 
 compose down >/dev/null 2>&1
+if [ "$STORAGE" = bind ]; then
+    # A disk that is not mounted: compose must not make an empty folder and start a new server.
+    mv "$stack/data/harmony" "$stack/data/away"
+    compose up -d >/dev/null 2>&1 || true
+    [ ! -e "$stack/data/harmony" ] || fail "compose made the missing data folder"
+    [ -z "$("$ENGINE" ps -q --filter "label=com.docker.compose.project=$PROJECT" --filter "label=com.docker.compose.service=harmony")" ] || fail "Harmony runs without its data"
+    compose down >/dev/null 2>&1 || true
+    mv "$stack/data/away" "$stack/data/harmony"
+    echo "ok: without its data folder the server does not start"
+fi
 init --up > "$work/up.log" 2>&1 || { cat "$work/up.log" >&2; fail "the second start"; }
 wait_until "Caddy is back" caddy_ca
 check_up
@@ -249,7 +261,7 @@ echo "ok: a changed answer reaches the running stack"
 
 # Voice off: the TURN server goes, also when it runs from older files. Then on again.
 containers() { "$ENGINE" ps -a --filter "label=com.docker.compose.project=$PROJECT" --format '{{.Names}}'; }
-containers | grep -q coturn || fail "no TURN server before the change"
+containers | grep coturn >/dev/null || fail "no TURN server before the change"
 init --voice off > "$work/up.log" 2>&1 || { cat "$work/up.log" >&2; fail "init --voice off"; }
 init --voice off --up > "$work/up.log" 2>&1 || { cat "$work/up.log" >&2; fail "init --voice off --up"; }
 ! containers | grep coturn || fail "the TURN server is still there"
