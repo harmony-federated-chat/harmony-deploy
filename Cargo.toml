@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: 2026 Harmony contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+[package]
+name = "harmony-deploy"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+description = "Sets up a Harmony server: writes plain compose files that you own"
+repository = "https://github.com/harmony-federated-chat/harmony-deploy"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+getrandom = "0.3"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+similar = "2"
+toml = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = true
+strip = true
+panic = "abort"
+
+[lints.rust]
+unsafe_code = "forbid"

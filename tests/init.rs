@@ -1,0 +1,480 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! `harmony-deploy init` as an administrator runs it.
+
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use tempfile::TempDir;
+
+const ANSWERS: &str = r#"
+domain = "example.org"
+admin_email = "admin@example.org"
+[voice]
+public_ips = ["203.0.113.10"]
+"#;
+const SECRETS: [&str; 4] = [
+    "POSTGRES_PASSWORD",
+    "POCKET_ID_ENCRYPTION_KEY",
+    "POCKET_ID_API_KEY",
+    "TURN_SECRET",
+];
+
+struct Env {
+    tmp: TempDir,
+}
+
+struct Out {
+    ok: bool,
+    text: String,
+}
+
+impl Env {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("answers.toml"), ANSWERS).unwrap();
+        Self { tmp }
+    }
+    fn dir(&self) -> PathBuf {
+        self.tmp.path().join("stacks/harmony")
+    }
+    fn answers(&self, text: &str) {
+        fs::write(self.tmp.path().join("answers.toml"), text).unwrap();
+    }
+    fn command(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_harmony-deploy"));
+        c.arg("init").arg("--dir").arg(self.dir()).args(args);
+        c.stdin(std::process::Stdio::null());
+        c
+    }
+    fn run(&self, args: &[&str]) -> Out {
+        run(&mut self.command(args))
+    }
+    /// With the answers file and `--yes`.
+    fn init(&self, args: &[&str]) -> Out {
+        let answers = self.tmp.path().join("answers.toml");
+        let mut all = vec!["--answers", answers.to_str().unwrap(), "--yes"];
+        all.extend(args);
+        self.run(&all)
+    }
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.dir().join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
+    }
+    fn value(&self, key: &str) -> String {
+        value(&self.read(".env"), key)
+    }
+    fn edit(&self, name: &str, from: &str, to: &str) {
+        let text = self.read(name);
+        assert!(text.contains(from), "{name} has no {from}");
+        fs::write(self.dir().join(name), text.replace(from, to)).unwrap();
+    }
+}
+
+fn run(c: &mut Command) -> Out {
+    let out = c.output().unwrap();
+    Out {
+        ok: out.status.success(),
+        text: String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr),
+    }
+}
+
+fn value(env: &str, key: &str) -> String {
+    env.lines()
+        .find_map(|l| l.strip_prefix(&format!("{key}=")))
+        .unwrap_or_else(|| panic!("no {key}"))
+        .to_owned()
+}
+
+/// Every file below `dir` with its content and modification time.
+fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>, i64, i64)> {
+    let mut all = Vec::new();
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            all.extend(snapshot(&path));
+        } else {
+            let m = fs::metadata(&path).unwrap();
+            all.push((
+                path.clone(),
+                fs::read(&path).unwrap(),
+                m.mtime(),
+                m.mtime_nsec(),
+            ));
+        }
+    }
+    all.sort();
+    all
+}
+
+fn mode(path: PathBuf) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn writes_a_stack_with_bind_mounts() {
+    let e = Env::new();
+    let out = e.init(&[]);
+    assert!(out.ok, "{}", out.text);
+    let compose = e.read("compose.yaml");
+    assert!(compose.contains("name: harmony\n"));
+    for name in ["postgres", "harmony", "pocket-id", "caddy", "coturn"] {
+        assert!(e.dir().join("data").join(name).is_dir(), "data/{name}");
+        assert!(
+            compose.contains(&format!("${{STACK_DIR:-.}}/data/{name}:")),
+            "{name}"
+        );
+    }
+    assert!(!compose.contains("\nvolumes:"));
+    for line in compose.lines().filter(|l| {
+        l.trim_start().starts_with("image: docker.io") || l.contains("pocket-id/pocket-id")
+    }) {
+        let tag = line.rsplit(':').next().unwrap();
+        assert!(tag.contains('.'), "not pinned: {line}");
+    }
+    assert_eq!(e.value("HARMONY_DOMAIN"), "example.org");
+    assert_eq!(e.value("AUTH_HOST"), "auth.example.org");
+    assert_eq!(e.value("TURN_HOST"), "turn.example.org");
+    assert_eq!(mode(e.dir().join(".env")), 0o600);
+    assert_eq!(mode(e.dir().join("data")), 0o700);
+    // What to do next: DNS, ports, how to start, how to sign in.
+    for part in [
+        "auth.example.org",
+        "turn.example.org",
+        "203.0.113.10",
+        "3478",
+        "5349",
+        "7882",
+        "compose up -d",
+        "ADMIN SETUP",
+    ] {
+        assert!(out.text.contains(part), "no {part} in:\n{}", out.text);
+    }
+}
+
+#[test]
+fn every_variable_of_the_compose_file_is_in_env() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    let env = e.read(".env");
+    let compose = e.read("compose.yaml");
+    let mut seen = 0;
+    for part in compose
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .flat_map(|l| l.split("${").skip(1))
+    {
+        let name: String = part
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if name != "STACK_DIR" {
+            value(&env, &name);
+            seen += 1;
+        }
+    }
+    assert!(seen > 10);
+}
+
+#[test]
+fn named_volumes() {
+    let e = Env::new();
+    assert!(e.init(&["--storage", "volumes"]).ok);
+    let compose = e.read("compose.yaml");
+    assert!(compose.contains("\nvolumes:"));
+    assert!(compose.contains("postgres-data:/var/lib/postgresql/data"));
+    assert!(!compose.contains("/data/postgres:"));
+    assert!(!e.dir().join("data").exists());
+}
+
+#[test]
+fn secrets_are_random_and_never_shown() {
+    let (a, b) = (Env::new(), Env::new());
+    let out = a.init(&[]);
+    let dry = a.init(&["--dry-run", "--sfu-port", "7999"]);
+    let again = a.init(&["--sfu-port", "7999"]);
+    assert!(b.init(&[]).ok);
+    for key in SECRETS {
+        let secret = a.value(key);
+        assert!(secret.len() >= 32, "{key}");
+        assert_ne!(secret, b.value(key), "{key}");
+        for text in [
+            &out.text,
+            &dry.text,
+            &again.text,
+            &a.read("harmony-deploy.toml"),
+            &a.read("compose.yaml"),
+        ] {
+            assert!(!text.contains(&secret), "{key} leaked");
+        }
+    }
+}
+
+#[test]
+fn a_second_run_changes_nothing() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    let before = snapshot(&e.dir());
+    let out = e.init(&[]);
+    assert!(out.ok, "{}", out.text);
+    assert!(out.text.contains("Nothing to change"), "{}", out.text);
+    // Without the answers file: the folder has its own copy.
+    assert!(e.run(&["--yes"]).ok);
+    assert_eq!(before, snapshot(&e.dir()));
+}
+
+#[test]
+fn a_changed_answer_updates_files_and_keeps_secrets() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    let secrets = SECRETS.map(|k| e.value(k));
+    let out = e.run(&["--yes", "--sfu-port", "7999"]);
+    assert!(out.ok, "{}", out.text);
+    assert_eq!(e.value("SFU_PORT"), "7999");
+    assert_eq!(secrets, SECRETS.map(|k| e.value(k)));
+    assert!(e.read("harmony-deploy.toml").contains("sfu_port = 7999"));
+    assert_eq!(mode(e.dir().join(".env")), 0o600);
+}
+
+#[test]
+fn dry_run_writes_nothing() {
+    let e = Env::new();
+    let out = e.init(&["--dry-run"]);
+    assert!(out.ok, "{}", out.text);
+    assert!(out.text.contains("compose.yaml"));
+    assert!(!e.dir().exists());
+}
+
+#[test]
+fn a_hand_edit_is_kept() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    e.edit("compose.yaml", "restart: unless-stopped", "restart: always");
+    let edited = e.read("compose.yaml");
+    // Nothing new for that file: it is left alone, and the run says so.
+    let out = e.init(&[]);
+    assert!(out.ok && out.text.contains("edited by you"), "{}", out.text);
+    assert!(!e.dir().join("compose.yaml.new").exists());
+    // A new version of an edited file goes next to it, with a diff.
+    let out = e.init(&["--voice", "direct"]);
+    assert!(out.ok, "{}", out.text);
+    assert!(out.text.contains("compose.yaml.new"), "{}", out.text);
+    assert!(out.text.contains("-    restart: always"), "{}", out.text);
+    assert_eq!(e.read("compose.yaml"), edited);
+    assert!(!e.read("compose.yaml.new").contains("coturn"));
+    // --up does not start a stack whose files still have to be merged.
+    let out = e.init(&["--voice", "direct", "--up", "--engine", "false"]);
+    assert!(!out.ok || out.text.contains("Not started"), "{}", out.text);
+    // Once merged, the run is quiet again.
+    fs::rename(
+        e.dir().join("compose.yaml.new"),
+        e.dir().join("compose.yaml"),
+    )
+    .unwrap();
+    assert!(
+        e.init(&["--voice", "direct"])
+            .text
+            .contains("Nothing to change")
+    );
+}
+
+#[test]
+fn an_edited_env_keeps_its_secrets_and_hides_them() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    e.edit(".env", "HTTP_PORT=80", "HTTP_PORT=81");
+    let secret = e.value("POSTGRES_PASSWORD");
+    let out = e.init(&["--sfu-port", "7999"]);
+    assert!(out.ok, "{}", out.text);
+    assert!(!out.text.contains(&secret));
+    assert_eq!(e.value("HTTP_PORT"), "81");
+    assert_eq!(value(&e.read(".env.new"), "POSTGRES_PASSWORD"), secret);
+    assert_eq!(mode(e.dir().join(".env.new")), 0o600);
+}
+
+#[test]
+fn the_override_file_is_never_touched() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    let path = e.dir().join("compose.override.yaml");
+    fs::write(&path, "services: {}\n").unwrap();
+    assert!(e.init(&["--voice", "off"]).ok);
+    assert_eq!(fs::read_to_string(path).unwrap(), "services: {}\n");
+}
+
+#[test]
+fn another_domain_is_refused() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    let before = snapshot(&e.dir());
+    let out = e.init(&["--domain", "other.example"]);
+    assert!(!out.ok);
+    for part in ["example.org", "other.example", "passkey", "--change-domain"] {
+        assert!(out.text.contains(part), "no {part} in:\n{}", out.text);
+    }
+    assert_eq!(before, snapshot(&e.dir()));
+    // Editing the answers in the folder is no way around it.
+    e.edit(
+        "harmony-deploy.toml",
+        "\"example.org\"",
+        "\"other.example\"",
+    );
+    assert!(!e.run(&["--yes"]).ok);
+    // Neither is another sign-in name, which the passkeys are bound to.
+    assert!(!e.init(&["--auth-host", "id.example.org"]).ok);
+    let out = e.init(&["--domain", "other.example", "--change-domain"]);
+    assert!(out.ok, "{}", out.text);
+    assert_eq!(e.value("AUTH_HOST"), "auth.other.example");
+}
+
+#[test]
+fn another_storage_or_project_is_refused() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    let out = e.init(&["--storage", "volumes"]);
+    assert!(!out.ok && out.text.contains("empty"), "{}", out.text);
+    assert!(!e.init(&["--project", "chat"]).ok);
+}
+
+#[test]
+fn a_folder_that_is_not_ours_is_refused() {
+    let e = Env::new();
+    fs::create_dir_all(e.dir()).unwrap();
+    fs::write(e.dir().join("docker-compose.yml"), "services: {}\n").unwrap();
+    let out = e.init(&[]);
+    assert!(!out.ok && out.text.contains("not empty"), "{}", out.text);
+    assert_eq!(fs::read_dir(e.dir()).unwrap().count(), 1);
+}
+
+#[test]
+fn lost_secrets_are_not_replaced() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    fs::remove_file(e.dir().join(".env")).unwrap();
+    let out = e.init(&[]);
+    assert!(!out.ok && out.text.contains("backup"), "{}", out.text);
+    assert!(!e.dir().join(".env").exists());
+}
+
+#[test]
+fn flags_win_over_environment_over_answers() {
+    let e = Env::new();
+    let answers = e.tmp.path().join("answers.toml");
+    let mut c = e.command(&["--yes", "--sfu-port", "7001", "--answers"]);
+    c.arg(answers);
+    c.env("HARMONY_DEPLOY_SFU_PORT", "7002");
+    c.env("HARMONY_DEPLOY_ADMIN_EMAIL", "env@example.org");
+    let out = run(&mut c);
+    assert!(out.ok, "{}", out.text);
+    assert_eq!(e.value("SFU_PORT"), "7001");
+    assert_eq!(e.value("ADMIN_EMAIL"), "env@example.org");
+}
+
+#[test]
+fn all_problems_are_reported_at_once() {
+    let e = Env::new();
+    e.answers("domain = \"https://example.org/\"\n[voice]\npublic_ips = [\"nope\"]\n");
+    let out = e.init(&[]);
+    assert!(!out.ok);
+    for part in ["domain", "admin_email", "public_ips"] {
+        assert!(out.text.contains(part), "no {part} in:\n{}", out.text);
+    }
+    e.answers("domian = \"example.org\"\n");
+    let out = e.init(&[]);
+    assert!(!out.ok && out.text.contains("domian"), "{}", out.text);
+}
+
+#[test]
+fn without_yes_nothing_is_written_when_nobody_can_answer() {
+    let e = Env::new();
+    let answers = e.tmp.path().join("answers.toml");
+    let out = e.run(&["--non-interactive", "--answers", answers.to_str().unwrap()]);
+    assert!(!out.ok && out.text.contains("--yes"), "{}", out.text);
+    assert!(!e.dir().exists());
+}
+
+#[test]
+fn voice_modes() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    let secret = e.value("TURN_SECRET");
+    let compose = e.read("compose.yaml");
+    assert!(compose.contains("HARMONY_VOICE_TURN_URLS"));
+    assert!(
+        e.read("config/coturn/turnserver.conf")
+            .contains("denied-peer-ip=0.0.0.0-255.255.255.255")
+    );
+    assert!(e.read("config/caddy/Caddyfile").contains("{$TURN_HOST}"));
+    let out = e.init(&["--voice", "off"]);
+    assert!(out.ok, "{}", out.text);
+    let compose = e.read("compose.yaml");
+    assert!(!compose.contains("coturn") && !compose.contains("SFU_PORT"));
+    assert!(compose.contains("HARMONY_VOICE: \"false\""));
+    // Files that are no longer used stay, and the secret comes back with voice.
+    assert!(e.dir().join("config/coturn/turnserver.conf").exists());
+    assert!(e.init(&[]).ok);
+    assert_eq!(e.value("TURN_SECRET"), secret);
+}
+
+#[test]
+fn up_runs_compose_in_the_folder() {
+    let e = Env::new();
+    let fake = e.tmp.path().join("engine");
+    fs::write(&fake, "#!/bin/sh\necho \"$(pwd): $*\" > \"$0.log\"\n").unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = e.init(&["--up", "--engine", fake.to_str().unwrap()]);
+    assert!(out.ok, "{}", out.text);
+    let log = fs::read_to_string(e.tmp.path().join("engine.log")).unwrap();
+    assert!(log.contains("stacks/harmony: compose up -d"), "{log}");
+}
+
+#[test]
+fn proxies_that_are_not_built_yet_say_so() {
+    let e = Env::new();
+    for proxy in [
+        "kind = \"host\"",
+        "kind = \"container\"\nnetwork = \"traefik\"\ntrusted_proxies = [\"172.18.0.0/16\"]",
+        "kind = \"remote\"\nlisten = \"192.168.1.5\"\ntrusted_proxies = [\"192.168.1.2\"]",
+        "kind = \"tunnel\"",
+    ] {
+        e.answers(&format!("{ANSWERS}\n[proxy]\n{proxy}\n"));
+        let out = e.init(&[]);
+        assert!(
+            !out.ok && out.text.contains("not supported yet"),
+            "{proxy}: {}",
+            out.text
+        );
+        assert!(!e.dir().exists());
+    }
+}
+
+#[test]
+fn turn_without_a_certificate_has_no_tls() {
+    let e = Env::new();
+    e.answers(&format!(
+        "{ANSWERS}\n[voice.certificate]\nsource = \"none\"\n"
+    ));
+    let out = e.init(&[]);
+    assert!(out.ok, "{}", out.text);
+    assert!(!out.text.contains("5349/tcp"), "{}", out.text);
+    let compose = e.read("compose.yaml");
+    assert!(compose.contains("  coturn:") && compose.contains("turn:${TURN_HOST"));
+    assert!(
+        !compose.contains("turns:")
+            && !compose.contains("turn-cert")
+            && !compose.contains("TURNS_PORT")
+    );
+    assert!(!e.read("config/caddy/Caddyfile").contains("TURN_HOST"));
+    e.answers(&format!(
+        "{ANSWERS}\n[voice.certificate]\nsource = \"files\"\ncertificate = \"/a\"\nkey = \"/b\"\n"
+    ));
+    let out = e.init(&[]);
+    assert!(
+        !out.ok && out.text.contains("not supported yet"),
+        "{}",
+        out.text
+    );
+}

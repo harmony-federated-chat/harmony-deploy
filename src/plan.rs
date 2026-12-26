@@ -1,0 +1,379 @@
+// SPDX-FileCopyrightText: 2026 Harmony contributors
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Compares what the answers ask for with what is in the folder. Changes nothing.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+
+use similar::TextDiff;
+
+use crate::answers::{self, Answers, Storage};
+use crate::managed::{self, Action};
+use crate::proxy::Proxy;
+use crate::secrets::{Secrets, redact};
+use crate::{Error, Result, env_file, io_error, net, render};
+
+/// What may be done that is refused otherwise.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Allow {
+    pub change_domain: bool,
+}
+
+pub struct Plan {
+    pub dir: PathBuf,
+    pub new_folder: bool,
+    /// Folders to make, relative to `dir`.
+    pub new_dirs: Vec<&'static str>,
+    pub files: Vec<FileChange>,
+    pub ports: Vec<Port>,
+    pub dns: Vec<DnsRecord>,
+    pub warnings: Vec<String>,
+}
+
+/// One file. Its text may hold secrets, so it is not for showing; `diff` is.
+pub struct FileChange {
+    pub path: &'static str,
+    pub action: Action,
+    pub diff: String,
+    pub(crate) text: String,
+    pub(crate) secret: bool,
+}
+
+impl FileChange {
+    /// The path that is written: a new version of an edited file goes next to it.
+    pub fn target(&self) -> String {
+        match self.action {
+            Action::Conflict => format!("{}.new", self.path),
+            _ => self.path.to_owned(),
+        }
+    }
+}
+
+/// A port that people on the internet must be able to reach.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Port {
+    pub number: u16,
+    pub protocol: &'static str,
+    pub purpose: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DnsRecord {
+    pub name: String,
+    pub value: String,
+}
+
+impl Plan {
+    /// Whether applying would write anything.
+    pub fn has_changes(&self) -> bool {
+        self.new_folder
+            || !self.new_dirs.is_empty()
+            || self.files.iter().any(|f| self.is_written(f))
+    }
+
+    pub fn conflicts(&self) -> impl Iterator<Item = &FileChange> {
+        self.files.iter().filter(|f| f.action == Action::Conflict)
+    }
+
+    pub(crate) fn is_written(&self, f: &FileChange) -> bool {
+        match f.action {
+            Action::Create | Action::Update => true,
+            Action::Unchanged | Action::KeepEdited => false,
+            // The same new version may be there from the last run.
+            Action::Conflict => {
+                fs::read_to_string(self.dir.join(f.target()))
+                    .ok()
+                    .as_deref()
+                    != Some(&*f.text)
+            }
+        }
+    }
+}
+
+/// The answers the folder was made from, if it has any.
+pub fn saved_answers(dir: &Path) -> Result<Option<Answers>> {
+    let path = dir.join(answers::FILE);
+    match read(&path)? {
+        Some(_) => Answers::load(&path).map(Some),
+        None => Ok(None),
+    }
+}
+
+pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
+    let problems = answers.problems();
+    if !problems.is_empty() {
+        let list: Vec<_> = problems
+            .iter()
+            .map(|p| format!("  {}: {}", p.field, p.message))
+            .collect();
+        return Err(Error(format!(
+            "Some answers are missing or wrong:\n{}",
+            list.join("\n")
+        )));
+    }
+
+    let new_folder = !check_folder(dir)?;
+    let env_text = read(&dir.join(render::ENV))?;
+    let compose_text = read(&dir.join(render::COMPOSE))?;
+    let old_env = env_file::parse(env_text.as_deref().unwrap_or_default());
+    let old_compose = compose_text.as_deref().unwrap_or_default();
+    refuse_new_identity(answers, &old_env, old_compose, allow)?;
+
+    let has_data = managed::is_ours(old_compose) || has_content(&dir.join("data/postgres"));
+    let secrets = Secrets::from_env(&old_env, has_data)?;
+
+    let mut files = Vec::new();
+    for f in render::files(answers, &secrets) {
+        let existing = read(&dir.join(f.path))?;
+        let action = managed::compare(existing.as_deref(), &f.body);
+        let text = managed::wrap(&f.body);
+        files.push(FileChange {
+            path: f.path,
+            action,
+            diff: match (&existing, action) {
+                (Some(old), Action::Update | Action::Conflict) => diff(old, &text),
+                _ => String::new(),
+            },
+            text,
+            secret: f.secret,
+        });
+    }
+    files.push(answers_file(dir, answers)?);
+
+    Ok(Plan {
+        dir: dir.to_owned(),
+        new_folder,
+        new_dirs: render::data_dirs(answers)
+            .into_iter()
+            .filter(|d| !dir.join(d).exists())
+            .collect(),
+        files,
+        ports: ports(answers),
+        dns: dns(answers),
+        warnings: warnings(answers),
+    })
+}
+
+/// The folder's copy of the answers. It is there to be edited, so only its meaning counts.
+fn answers_file(dir: &Path, answers: &Answers) -> Result<FileChange> {
+    let text = answers.to_file();
+    let kept = Answers {
+        dir: None,
+        ..answers.clone()
+    };
+    let action = match saved_answers(dir)? {
+        None => Action::Create,
+        Some(saved) if saved == kept => Action::Unchanged,
+        Some(_) => Action::Update,
+    };
+    let old = read(&dir.join(answers::FILE))?;
+    Ok(FileChange {
+        path: answers::FILE,
+        action,
+        diff: old.map_or(String::new(), |old| diff(&old, &text)),
+        text,
+        secret: false,
+    })
+}
+
+/// Whether the folder exists. An error if it holds something that is not ours.
+fn check_folder(dir: &Path) -> Result<bool> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(io_error("open", dir, &e)),
+    };
+    let ours = dir.join(answers::FILE).exists()
+        || [render::ENV, render::COMPOSE]
+            .iter()
+            .any(|f| fs::read_to_string(dir.join(f)).is_ok_and(|t| managed::is_ours(&t)));
+    if !ours && entries.count() > 0 {
+        return Err(Error(format!(
+            "{} is not empty, and harmony-deploy did not make it. Nothing was changed.\n\
+             Choose another folder with --dir, or empty this one yourself.",
+            dir.display()
+        )));
+    }
+    Ok(true)
+}
+
+/// Refuses what would break an existing server. It looks at the generated files, not at the
+/// saved answers: those may be edited.
+fn refuse_new_identity(
+    a: &Answers,
+    env: &BTreeMap<String, String>,
+    compose: &str,
+    allow: Allow,
+) -> Result<()> {
+    let differs = |key: &str, new: &str| {
+        env.get(key)
+            .filter(|old| !old.is_empty() && *old != new)
+            .cloned()
+    };
+    if !allow.change_domain {
+        if let Some(old) = differs("HARMONY_DOMAIN", &a.domain) {
+            return Err(Error(format!(
+                "This server is {old}, and the answers now say {}. Nothing was changed.\n\
+                 The domain is part of everybody's address. With another one, all accounts on \
+                 this server become strangers to the people and servers that know them, and every \
+                 passkey stops working.\n\
+                 To keep the server, set the domain back to {old}. For a second server, use \
+                 another folder (--dir).\n\
+                 If you really want this, run again with --change-domain.",
+                a.domain
+            )));
+        }
+        if let Some(old) = differs("AUTH_HOST", &a.auth_host()) {
+            return Err(Error(format!(
+                "Sign-in runs on {old}, and the answers now say {}. Nothing was changed.\n\
+                 Every passkey is bound to that name, so nobody could sign in any more.\n\
+                 To keep it, set auth_host = \"{old}\".\n\
+                 If you really want this, run again with --change-domain.",
+                a.auth_host()
+            )));
+        }
+    }
+
+    let old_project = compose.lines().find_map(|l| l.strip_prefix("name: "));
+    if let Some(old) = old_project.filter(|old| old.trim() != a.project) {
+        return Err(Error(format!(
+            "This stack is called {old}, and the answers now say {}. Nothing was changed.\n\
+             Compose would start a second stack next to the old one.\n\
+             Set the project back to {old}.",
+            a.project
+        )));
+    }
+    let old_storage = if compose.contains("/data/postgres:/var/lib/postgresql/data") {
+        Some(Storage::Bind)
+    } else if compose.contains("postgres-data:/var/lib/postgresql/data") {
+        Some(Storage::Volumes)
+    } else {
+        None
+    };
+    if old_storage.is_some_and(|old| old != a.storage) {
+        return Err(Error(
+            "The answers now ask for another storage than this stack uses. Nothing was changed.\n\
+             The server would start with an empty database; harmony-deploy does not move data.\n\
+             Set storage back to what it was."
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The file's text, or `None` if there is no such file.
+fn read(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => Err(Error(format!(
+            "You may not read {}. Run harmony-deploy as the owner of that file, or with sudo.",
+            path.display()
+        ))),
+        Err(e) => Err(io_error("read", path, &e)),
+    }
+}
+
+/// Whether the folder has something in it. PostgreSQL's belongs to its own user: a folder we
+/// may not read counts as used.
+fn has_content(dir: &Path) -> bool {
+    match fs::read_dir(dir) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(e) => e.kind() != ErrorKind::NotFound,
+    }
+}
+
+fn diff(old: &str, new: &str) -> String {
+    let (old, new) = (redact(old), redact(new));
+    TextDiff::from_lines(&old, &new)
+        .unified_diff()
+        .context_radius(2)
+        .to_string()
+}
+
+fn ports(a: &Answers) -> Vec<Port> {
+    let mut all = a.proxy.public_ports();
+    let mut add = |number, protocol, purpose| {
+        all.push(Port {
+            number,
+            protocol,
+            purpose,
+        });
+    };
+    if a.has_voice() {
+        add(a.voice.sfu_port, "udp", "voice and video");
+        add(a.voice.sfu_port, "tcp", "voice and video without UDP");
+    }
+    if a.has_coturn() {
+        add(
+            a.voice.turn_port,
+            "udp",
+            "TURN: voice through strict firewalls",
+        );
+        add(a.voice.turn_port, "tcp", "TURN");
+    }
+    if a.has_turns() {
+        add(a.voice.turns_port, "tcp", "TURN over TLS");
+    }
+    all
+}
+
+fn dns(a: &Answers) -> Vec<DnsRecord> {
+    let value = a
+        .voice
+        .public_ips
+        .first()
+        .filter(|_| a.has_voice())
+        .cloned()
+        .unwrap_or_else(|| "<public address of this machine>".into());
+    let mut names = vec![a.domain.clone(), a.auth_host()];
+    if a.has_coturn() && !names.contains(&a.turn_host()) {
+        names.push(a.turn_host());
+    }
+    names
+        .into_iter()
+        .map(|name| DnsRecord {
+            name,
+            value: value.clone(),
+        })
+        .collect()
+}
+
+fn warnings(a: &Answers) -> Vec<String> {
+    let mut all = Vec::new();
+    if let Proxy::Caddy {
+        http_port,
+        https_port,
+    } = a.proxy
+        && (http_port, https_port) != (80, 443)
+    {
+        all.push(format!(
+            "People always use ports 80 and 443. Forward 80 to {http_port} and 443 to \
+             {https_port} in your router or firewall."
+        ));
+    }
+    if a.has_voice() {
+        for ip in a
+            .voice
+            .public_ips
+            .iter()
+            .filter_map(|ip| ip.parse::<Ipv4Addr>().ok())
+        {
+            if net::is_cgnat(ip) {
+                all.push(format!(
+                    "{ip} is shared by several customers of your provider (CGNAT). People outside \
+                     cannot reach this machine; ask the provider for an address of your own."
+                ));
+            } else if !net::is_public(ip) {
+                all.push(format!(
+                    "{ip} is not a public address. Voice will only work in your own network."
+                ));
+            }
+        }
+    }
+    all
+}

@@ -2,9 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 
 target/
-web/node_modules/
-web/build/
-web/.svelte-kit/
 .env
 dist/
-.fed/
+*.new

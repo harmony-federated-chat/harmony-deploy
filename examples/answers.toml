@@ -1,0 +1,45 @@
+# SPDX-FileCopyrightText: 2026 Harmony contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# Answers for: harmony-deploy init --answers answers.toml
+# Only the domain, the admin email and the public address have no default.
+
+domain = "example.org"
+admin_email = "admin@example.org"
+
+# Sign-in (Pocket ID) runs on this name. Default: auth.<domain>. Passkeys are bound to it.
+#auth_host = "auth.example.org"
+# The server image. Pin a release tag once there are releases.
+#image = "ghcr.io/harmony-federated-chat/harmony-server:main"
+# The compose project name.
+#project = "harmony"
+# "bind": the data lives in data/ in the folder. "volumes": in named volumes.
+#storage = "bind"
+# May an invite link also create an account for somebody who has none?
+#allow_invite_signups = true
+
+# What receives the web traffic. "caddy": the bundled one, with automatic certificates. Planned,
+# not supported yet: "host", "container" and "remote" for a proxy you already run, and "tunnel".
+#[proxy]
+#kind = "caddy"
+#http_port = 80
+#https_port = 443
+
+[voice]
+# "coturn": voice with the bundled TURN server, for people behind strict firewalls.
+# "direct": voice without TURN. "off": no voice.
+#mode = "coturn"
+# The address people on the internet reach this machine at (IPv4).
+public_ips = ["203.0.113.10"]
+#sfu_port = 7882
+# The TURN server's name. Default: turn.<domain>. May be the domain itself.
+#turn_host = "turn.example.org"
+#turn_port = 3478
+#turns_port = 5349
+# The compose network, a private /24. Change it if it clashes with a network you use.
+#subnet = "10.213.77.0/24"
+
+# Where the TURN server's certificate comes from. "caddy": the bundled Caddy. "none": TURN without
+# TLS, so people behind the strictest firewalls have no voice. "files" is planned.
+#[voice.certificate]
+#source = "caddy"

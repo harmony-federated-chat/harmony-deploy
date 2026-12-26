@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: 2026 Harmony contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+.git
+.github
+target
+dist
