@@ -114,7 +114,7 @@ pub(crate) fn make_held(cx: &Context, stack: &Stack, options: &Options) -> Resul
             stack.how_to_start(&engine)
         )));
     }
-    let mut notes = check_places(&engine, harmony, pocket_id)?;
+    let mut notes = check_places(&engine, stack, harmony, pocket_id)?;
     let image = |c: &Container| image_of(&engine, stack, c);
     let mut manifest = Manifest {
         format: 1,
@@ -257,6 +257,7 @@ pub(crate) fn make_held(cx: &Context, stack: &Stack, options: &Options) -> Resul
 /// What a server cannot be without is an error, and the rest comes back as notes.
 fn check_places(
     engine: &Engine,
+    stack: &Stack,
     harmony: &Container,
     pocket_id: &Container,
 ) -> Result<Vec<String>> {
@@ -268,6 +269,9 @@ fn check_places(
         ))
     };
     let mut notes = Vec::new();
+    // On a network shared with a proxy it has the project in its name.
+    let databases = ["postgres".to_owned(), format!("{}-postgres", stack.project)]
+        .map(|host| format!("@{host}:5432/harmony"));
     for variable in engine.variables(&harmony.id)? {
         let Some((key, value)) = variable.split_once('=') else {
             continue;
@@ -279,7 +283,7 @@ fn check_places(
             "HARMONY_SERVER_KEY_FILE" if value != format!("{HARMONY_DATA}/server-key.pem") => {
                 return Err(missing("The server's key", key));
             }
-            "HARMONY_DATABASE_URL" if !value.contains("@postgres:5432/harmony") => {
+            "HARMONY_DATABASE_URL" if !databases.iter().any(|d| value.contains(d)) => {
                 return Err(missing("The database", key));
             }
             "HARMONY_CHAT_STORAGE_DIR" if !Path::new(value).starts_with(HARMONY_DATA) => {

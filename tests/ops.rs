@@ -580,6 +580,12 @@ fn a_backup_without_the_key_or_the_sign_in_is_none() {
         let key = setting.split('=').next().unwrap();
         e.run("backup", &[]).bad(&[key, "none was made"]);
     }
+    for host in ["postgres", "harmony-postgres"] {
+        let e = Env::new();
+        let url = format!("HARMONY_DATABASE_URL=postgres://harmony:x@{host}:5432/harmony");
+        e.state("variables-c2", &url);
+        e.run("backup", &[]).good();
+    }
     let e = Env::new();
     e.state("variables-c2", "HARMONY_CHAT_STORAGE_DIR=/mnt/big");
     e.write("notes.txt", "x");
