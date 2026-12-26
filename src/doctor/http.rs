@@ -5,23 +5,134 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{WebPkiServerVerifier, verify_server_name};
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::ParsedCertificate;
+use rustls::{
+    CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, RootCertStore,
+    SignatureScheme, StreamOwned,
+};
 
-use super::sources::{Failure, Http, Request, Response};
+use super::sources::{Failure, Http, Rejected, Request, Response};
 
 const CONNECT: Duration = Duration::from_secs(4);
 const WAIT: Duration = Duration::from_secs(5);
+/// For one question with everything that belongs to it.
+const TOTAL: Duration = Duration::from_secs(10);
 const LIMIT: usize = 256 * 1024;
 
+/// A connection that ends at `until`, however slowly the other side sends.
+pub(super) struct Timed {
+    stream: TcpStream,
+    until: Instant,
+}
+
+impl Timed {
+    pub(super) fn new(stream: TcpStream, until: Instant) -> Self {
+        Self { stream, until }
+    }
+
+    fn left(&self) -> std::io::Result<Option<Duration>> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(late());
+        }
+        Ok(Some(left.min(WAIT)))
+    }
+}
+
+fn late() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, "it took too long")
+}
+
+/// The system calls a limit that is over "temporarily unavailable".
+fn in_time<T>(result: std::io::Result<T>) -> std::io::Result<T> {
+    result.map_err(|e| match e.kind() {
+        std::io::ErrorKind::WouldBlock => late(),
+        _ => e,
+    })
+}
+
+impl Read for Timed {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(self.left()?)?;
+        in_time(self.stream.read(buffer))
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(self.left()?)?;
+        in_time(self.stream.write(data))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// The usual check of certificates. It also notes whether a refused one is for the right name:
+/// that tells a proxy with an old certificate from a router that answers in its place.
+#[derive(Debug)]
+struct Noting {
+    usual: Arc<WebPkiServerVerifier>,
+    for_the_name: Mutex<bool>,
+}
+
+impl ServerCertVerifier for Noting {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let fits = ParsedCertificate::try_from(end_entity)
+            .and_then(|c| verify_server_name(&c, name))
+            .is_ok();
+        *self
+            .for_the_name
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = fits;
+        self.usual
+            .verify_server_cert(end_entity, intermediates, name, ocsp, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.usual.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.usual.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.usual.supported_verify_schemes()
+    }
+}
+
 pub struct Client {
-    config: Arc<ClientConfig>,
+    config: ClientConfig,
+    usual: Arc<WebPkiServerVerifier>,
     /// Connections that go somewhere else, as `--connect` of curl.
     elsewhere: Vec<(SocketAddr, SocketAddr)>,
+    total: Duration,
 }
 
 impl Client {
@@ -44,18 +155,25 @@ impl Client {
         // post-quantum key exchange does not matter for asking a server whether it is there.
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let bad = |e: String| crate::Error(format!("TLS: {e}"));
+        let usual = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+            .build()
+            .map_err(|e| bad(e.to_string()))?;
         let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
-            .map_err(|e| crate::Error(format!("TLS: {e}")))?
-            .with_root_certificates(roots)
+            .map_err(|e| bad(e.to_string()))?
+            .with_webpki_verifier(usual.clone())
             .with_no_client_auth();
         Ok(Self {
-            config: Arc::new(config),
+            config,
+            usual,
             elsewhere,
+            total: TOTAL,
         })
     }
 
-    fn connect(&self, to: &[SocketAddr]) -> Result<TcpStream, Failure> {
+    fn connect(&self, to: &[SocketAddr]) -> Result<Timed, Failure> {
+        let until = Instant::now() + self.total;
         let mut last = "no address".to_owned();
         for address in to {
             let address = self
@@ -63,14 +181,12 @@ impl Client {
                 .iter()
                 .find(|(from, _)| from == address)
                 .map_or(*address, |(_, to)| *to);
-            match TcpStream::connect_timeout(&address, CONNECT) {
-                Ok(stream) => {
-                    let set = stream
-                        .set_read_timeout(Some(WAIT))
-                        .and_then(|()| stream.set_write_timeout(Some(WAIT)));
-                    set.map_err(|e| Failure::Other(e.to_string()))?;
-                    return Ok(stream);
-                }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            match TcpStream::connect_timeout(&address, CONNECT.min(left)) {
+                Ok(stream) => return Ok(Timed::new(stream, until)),
                 Err(e) => last = e.to_string(),
             }
         }
@@ -78,14 +194,25 @@ impl Client {
     }
 
     /// A connection with TLS whose certificate is good for `name`, and that one's validity.
-    fn tls(&self, mut stream: TcpStream, name: &str) -> Result<Secured, Failure> {
+    fn tls(&self, mut stream: Timed, name: &str) -> Result<Secured, Failure> {
         let other = |e: String| Failure::Other(e);
         let name = ServerName::try_from(name.to_owned()).map_err(|e| other(e.to_string()))?;
+        let verifier = Arc::new(Noting {
+            usual: self.usual.clone(),
+            for_the_name: Mutex::new(false),
+        });
+        let mut config = self.config.clone();
+        // "Dangerous" is any check of one's own: this one asks the usual one.
+        config
+            .dangerous()
+            .set_certificate_verifier(verifier.clone());
         let mut tls =
-            ClientConnection::new(self.config.clone(), name).map_err(|e| other(e.to_string()))?;
+            ClientConnection::new(Arc::new(config), name).map_err(|e| other(e.to_string()))?;
         while tls.is_handshaking() {
             if let Err(e) = tls.complete_io(&mut stream) {
-                return Err(handshake_failure(&e));
+                let fits = verifier.for_the_name.lock();
+                let fits = *fits.unwrap_or_else(PoisonError::into_inner);
+                return Err(handshake_failure(&e, fits));
             }
         }
         let validity = tls
@@ -96,15 +223,34 @@ impl Client {
     }
 }
 
-type Secured = (StreamOwned<ClientConnection, TcpStream>, Option<(u64, u64)>);
+type Secured = (StreamOwned<ClientConnection, Timed>, Option<(u64, u64)>);
 
-fn handshake_failure(e: &std::io::Error) -> Failure {
+/// `for_the_name`: whether the certificate that was shown is for the name.
+fn handshake_failure(e: &std::io::Error, for_the_name: bool) -> Failure {
     match e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()) {
-        Some(rustls::Error::InvalidCertificate(why)) => Failure::Certificate(format!("{why}")),
+        Some(rustls::Error::InvalidCertificate(why)) => {
+            use CertificateError::{Expired, ExpiredContext, NotValidYet, NotValidYetContext};
+            let (rejected, text) = match why {
+                _ if !for_the_name => (Rejected::OtherName, "it is for another name".to_owned()),
+                Expired | ExpiredContext { .. } => (Rejected::Time, "it has expired".to_owned()),
+                NotValidYet | NotValidYetContext { .. } => {
+                    (Rejected::Time, "it is not valid yet".to_owned())
+                }
+                CertificateError::UnknownIssuer => (
+                    Rejected::Untrusted,
+                    "it is from an authority that is not known here".to_owned(),
+                ),
+                why => (Rejected::Untrusted, why.to_string()),
+            };
+            Failure::Certificate(rejected, text)
+        }
         // What a server says when it has none for the name.
-        Some(rustls::Error::AlertReceived(alert)) => Failure::Certificate(format!(
-            "the server refused the handshake ({alert:?}), as it does without a certificate"
-        )),
+        Some(rustls::Error::AlertReceived(alert)) => Failure::Certificate(
+            Rejected::Missing,
+            format!(
+                "the server refused the handshake ({alert:?}), as it does without a certificate"
+            ),
+        ),
         _ => Failure::Other(format!("no TLS: {e}")),
     }
 }
@@ -305,7 +451,12 @@ pub(crate) fn http_date(text: &str) -> Option<u64> {
     let year: u64 = words.next()?.parse().ok()?;
     let mut time = words.next()?.split(':').map(|t| t.parse::<u64>().ok());
     let (hour, minute, second) = (time.next()??, time.next()??, time.next()??);
-    (year >= 1970).then(|| seconds(year, month as u64 + 1, day, hour, minute, second))
+    let real = (1970..10_000).contains(&year)
+        && (1..=31).contains(&day)
+        && hour < 24
+        && minute < 60
+        && second <= 60;
+    real.then(|| seconds(year, month as u64 + 1, day, hour, minute, second))
 }
 
 #[cfg(test)]
@@ -323,6 +474,13 @@ mod tests {
             Some(1_800_000_000)
         );
         assert_eq!(http_date("yesterday"), None);
+        assert_eq!(http_date("Sun, 00 Nov 1994 08:49:37 GMT"), None);
+        let huge = u64::MAX;
+        assert_eq!(http_date(&format!("Sun, 06 Nov {huge} 08:49:37 GMT")), None);
+        assert_eq!(
+            http_date(&format!("Sun, 06 Nov 1994 {huge}:49:37 GMT")),
+            None
+        );
     }
 
     fn value(tag: u8, contents: &[u8]) -> Vec<u8> {
@@ -356,5 +514,80 @@ mod tests {
         let short = b"HTTP/1.1 404 No\r\nContent-Length: 2\r\n\r\nx";
         assert!(parse(short, false).is_none());
         assert_eq!(parse(short, true).unwrap().status, 404);
+    }
+
+    fn file(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/tls")
+            .join(name)
+    }
+
+    /// Answers one connection with this certificate for chat.example.org.
+    fn server(certificate: &str) -> SocketAddr {
+        use rustls::pki_types::PrivateKeyDer;
+        let chain = CertificateDer::pem_file_iter(file(certificate)).unwrap();
+        let chain = chain.map(|c| c.unwrap()).collect();
+        let key = PrivateKeyDer::from_pem_file(file("key.pem")).unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let tls = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            let mut tls = StreamOwned::new(tls, stream);
+            let mut request = [0; 1024];
+            if tls.read(&mut request).is_ok() {
+                let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+        });
+        at
+    }
+
+    #[test]
+    fn why_a_certificate_is_refused() {
+        let ours = Client::new(Some(&file("ca.pem")), Vec::new()).unwrap();
+        let others = Client::new(None, Vec::new()).unwrap();
+        let ask = |client: &Client, certificate: &str, name: &str| match client
+            .certificate(server(certificate), name)
+        {
+            Ok(_) => None,
+            Err(Failure::Certificate(why, _)) => Some(why),
+            Err(e) => panic!("{e:?}"),
+        };
+        let name = "chat.example.org";
+        assert_eq!(ask(&ours, "good.pem", name), None);
+        assert_eq!(ask(&ours, "old.pem", name), Some(Rejected::Time));
+        assert_eq!(ask(&others, "good.pem", name), Some(Rejected::Untrusted));
+        // Whatever else is wrong with it.
+        let other = Some(Rejected::OtherName);
+        assert_eq!(ask(&ours, "good.pem", "auth.example.org"), other);
+        assert_eq!(ask(&others, "old.pem", "auth.example.org"), other);
+    }
+
+    #[test]
+    fn a_server_that_sends_a_byte_at_a_time() {
+        let mut client = Client::new(None, Vec::new()).unwrap();
+        client.total = Duration::from_millis(600);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // The beginning of a long message, then as slowly as can be.
+            let mut next = stream.write_all(&[0x16, 3, 3, 0x40, 0]);
+            for _ in 0..50 {
+                std::thread::sleep(Duration::from_millis(100));
+                next = next.and_then(|()| stream.write_all(&[2]));
+            }
+        });
+        let started = Instant::now();
+        assert!(client.certificate(to, "chat.example.org").is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }

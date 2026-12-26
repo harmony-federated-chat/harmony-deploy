@@ -7,6 +7,7 @@ use std::io::{IsTerminal, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use clap::Args;
 use harmony_deploy::doctor::sources::Sources;
@@ -23,7 +24,8 @@ pub struct Doctor {
     /// docker, podman or a path. Default: the one that has the stack.
     #[arg(long)]
     engine: Option<String>,
-    /// Print the result as JSON, for programs.
+    /// Print the result as JSON, for programs. Read it before you show it to others: it has your
+    /// names and addresses.
     #[arg(long)]
     json: bool,
     /// Trust this certificate authority too (PEM), for one of your own.
@@ -75,7 +77,9 @@ fn look(args: Doctor, default_dir: PathBuf) -> Result<bool> {
     };
     let client = http::Client::new(args.ca.as_deref(), args.connect)?;
     let project = project(&dir).unwrap_or_default();
-    let engine = Containers::new(args.engine.as_deref(), &project);
+    // What was asked before this may still take a while: about a minute for everything.
+    let until = Instant::now() + Duration::from_secs(40);
+    let engine = Containers::new(args.engine.as_deref(), &project, until);
     let sources = Sources {
         dns: &resolver,
         http: &client,
@@ -83,6 +87,7 @@ fn look(args: Doctor, default_dir: PathBuf) -> Result<bool> {
         engine: &engine,
         clock: &System,
         host: &System,
+        until,
     };
     let terminal = std::io::stderr().is_terminal() && !args.json;
     let report = run(&dir, &sources, &|group| {

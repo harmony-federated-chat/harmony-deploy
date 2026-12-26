@@ -7,14 +7,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use serde::Serialize;
 
 use crate::answers::{self, Answers};
 use crate::plan::{project, saved_answers};
-use crate::{Error, Result, env_file, render, secrets};
+use crate::proxy::Kind;
+use crate::{Error, Result, env_file, net, render};
 
 mod folder;
 pub mod http;
@@ -23,6 +26,7 @@ mod services;
 pub mod sources;
 mod stun;
 pub mod system;
+mod text;
 mod voice;
 mod web;
 
@@ -113,6 +117,9 @@ struct Look<'a> {
     dir: &'a Path,
     a: Answers,
     env: BTreeMap<String, String>,
+    /// `.env` can be read, so it is known what is secret.
+    env_readable: bool,
+    hidden: text::Hidden,
     sources: Sources<'a>,
     /// The stack's containers, if the engine told.
     containers: Option<Vec<Container>>,
@@ -122,6 +129,13 @@ struct Look<'a> {
     starting: BTreeSet<String>,
     /// Every name and what it resolves to.
     addresses: BTreeMap<String, std::result::Result<Vec<IpAddr>, String>>,
+}
+
+fn v4(ip: IpAddr) -> Option<Ipv4Addr> {
+    match ip {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    }
 }
 
 impl Look<'_> {
@@ -145,19 +159,42 @@ impl Look<'_> {
     fn compose(&self) -> String {
         format!(
             "cd {} && {} compose",
-            self.dir.display(),
+            text::quoted(self.dir),
             self.sources.engine.name()
         )
     }
 
-    /// The addresses the internet should find this machine at, as far as that is known.
+    /// Our own command for this folder.
+    fn command(&self, what: &str, options: &str) -> String {
+        let dir = text::quoted(self.dir);
+        format!("harmony-deploy {what} --dir {dir} {options}")
+            .trim_end()
+            .to_owned()
+    }
+
+    /// The public addresses that this machine has itself.
+    fn own_public(&self) -> Vec<Ipv4Addr> {
+        let host = self.sources.host;
+        let others = host.addresses().into_iter().filter_map(v4);
+        let mut all: Vec<_> = host.public_ip().into_iter().collect();
+        for ip in others.filter(|ip| net::is_public(*ip)) {
+            if !all.contains(&ip) {
+                all.push(ip);
+            }
+        }
+        all
+    }
+
+    /// The addresses the internet should find this machine at, as far as that is known: its own,
+    /// or at home the one that voice is told.
     fn expected(&self) -> Vec<Ipv4Addr> {
-        if let Some(ip) = self.sources.host.public_ip() {
-            return vec![ip];
+        let own = self.own_public();
+        if !own.is_empty() {
+            return own;
         }
         self.voice_addresses()
             .into_iter()
-            .filter(|ip| crate::net::is_public(*ip))
+            .filter(|ip| net::is_public(*ip))
             .collect()
     }
 
@@ -166,25 +203,64 @@ impl Look<'_> {
         if !self.a.has_voice() {
             return Vec::new();
         }
-        self.a
-            .voice
-            .public_ips
-            .iter()
-            .flat_map(|ip| match ip.parse() {
-                Ok(ip) => vec![ip],
-                Err(_) => self
-                    .sources
-                    .dns
-                    .lookup(ip)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|ip| match ip {
-                        IpAddr::V4(ip) => Some(ip),
-                        IpAddr::V6(_) => None,
-                    })
-                    .collect(),
-            })
-            .collect()
+        let all = self.a.voice.public_ips.iter();
+        all.flat_map(|ip| match ip.parse() {
+            Ok(ip) => vec![ip],
+            Err(_) => self.lookup(ip).into_iter().filter_map(v4).collect(),
+        })
+        .collect()
+    }
+
+    /// Whether a connection to the first address of `name` does not leave this machine.
+    fn is_own(&self, name: &str) -> bool {
+        let own = self.sources.host.addresses();
+        self.lookup(name).first().is_some_and(|ip| {
+            ip.is_loopback()
+                || own.contains(ip)
+                || v4(*ip).is_some_and(|ip| self.own_public().contains(&ip))
+        })
+    }
+
+    /// Whether the proxy for the web names is on this machine.
+    fn has_proxy_here(&self) -> bool {
+        matches!(
+            self.a.proxy.kind,
+            Kind::Caddy | Kind::Host | Kind::Container
+        )
+    }
+
+    /// Whether `name` is the domain next to a web address of its own, and leads to another
+    /// machine as far as can be seen. That is allowed: a website may be there.
+    fn is_website(&self, name: &str) -> bool {
+        if !self.a.has_web_host() || name != self.a.domain {
+            return false;
+        }
+        let ours = self.lookup(self.a.web_host());
+        let expected = self.expected();
+        !self.lookup(name).iter().any(|ip| {
+            ours.contains(ip)
+                || v4(*ip).is_some_and(|ip| expected.contains(&ip) || !net::is_public(ip))
+        })
+    }
+
+    /// Whether a router may answer in place of what `name` leads to: this machine is at home,
+    /// and the name leads there, or may do so. Many routers take connections from inside to
+    /// their public address for themselves.
+    fn router_may_answer(&self, name: &str) -> bool {
+        if !self.own_public().is_empty() || self.is_website(name) {
+            return false;
+        }
+        let expected = self.expected();
+        let home = self
+            .lookup(name)
+            .into_iter()
+            .filter_map(v4)
+            .any(|ip| expected.contains(&ip));
+        match self.a.proxy.kind {
+            Kind::Caddy | Kind::Host | Kind::Container => true,
+            Kind::Remote => home || expected.is_empty(),
+            Kind::Tunnel => home,
+        }
     }
 
     fn names(&self) -> Vec<String> {
@@ -206,8 +282,9 @@ impl Look<'_> {
 /// there is nothing to look at.
 pub fn run(dir: &Path, sources: &Sources<'_>, progress: &(dyn Fn(Group) + Sync)) -> Result<Report> {
     let (dir, a) = open(dir)?;
-    let env = fs::read_to_string(dir.join(render::ENV)).unwrap_or_default();
-    let env = env_file::parse(&env);
+    let env = fs::read_to_string(dir.join(render::ENV));
+    let env_readable = env.is_ok();
+    let env = env_file::parse(&env.unwrap_or_default());
     progress(Group::Folder);
     let a = match a {
         Ok(a) => a,
@@ -225,7 +302,9 @@ pub fn run(dir: &Path, sources: &Sources<'_>, progress: &(dyn Fn(Group) + Sync))
     let mut look = Look {
         dir: &dir,
         a,
+        hidden: text::Hidden::of(&env),
         env,
+        env_readable,
         sources: *sources,
         containers: None,
         down: BTreeSet::new(),
@@ -235,46 +314,99 @@ pub fn run(dir: &Path, sources: &Sources<'_>, progress: &(dyn Fn(Group) + Sync))
     let mut checks = folder::checks(&look);
     progress(Group::Services);
     checks.extend(services::checks(&mut look));
+    if Instant::now() < sources.until {
+        over_the_network(&mut look, &mut checks, progress)?;
+    } else {
+        for group in ["machine", "names", "web", "voice"] {
+            checks.push(Check::unknown(
+                &format!("{group}.all"),
+                "This was not looked at: what came before took too long.",
+                "Solve that first, then run doctor again.",
+            ));
+        }
+    }
+    wait_for_starting(&mut checks, &look.starting);
+    for check in &mut checks {
+        for text in [&mut check.message].into_iter().chain(&mut check.fix) {
+            *text = look.hidden.hide(&text::plain(text));
+        }
+    }
+    Ok(Report { checks })
+}
+
+/// The checks that wait for answers from elsewhere. They take the longest: all at once.
+fn over_the_network(
+    look: &mut Look<'_>,
+    checks: &mut Vec<Check>,
+    progress: &(dyn Fn(Group) + Sync),
+) -> Result<()> {
+    let failed = |_| Error("A check failed in an unexpected way. Please report this.".into());
     progress(Group::Machine);
-    let names = look.names();
-    std::thread::scope(|s| {
+    let dns = look.sources.dns;
+    let mut names = look.names();
+    if look.a.has_voice() {
+        let told = look.a.voice.public_ips.iter();
+        names.extend(told.filter(|n| n.parse::<IpAddr>().is_err()).cloned());
+        names.sort();
+        names.dedup();
+    }
+    look.addresses = std::thread::scope(|s| {
         let asked: Vec<_> = names
             .iter()
-            .map(|name| (name, s.spawn(|| sources.dns.lookup(name))))
+            .map(|name| (name, s.spawn(|| dns.lookup(name))))
             .collect();
-        for (name, answer) in asked {
-            let answer = answer
-                .join()
-                .unwrap_or_else(|_| Err("the lookup failed".into()));
-            look.addresses.insert(name.clone(), answer);
-        }
+        asked
+            .into_iter()
+            .map(|(name, answer)| {
+                let answer = answer
+                    .join()
+                    .unwrap_or_else(|_| Err("the lookup failed".into()));
+                (name.clone(), answer)
+            })
+            .collect()
     });
-    // The questions over the network take the longest: all at once.
+    let look = &*look;
     let (machine, web, voice) = std::thread::scope(|s| {
-        let machine = s.spawn(|| services::machine(&look));
-        let web = s.spawn(|| web::checks(&look));
-        let voice = s.spawn(|| voice::checks(&look));
+        let machine = s.spawn(|| services::machine(look));
+        let web = s.spawn(|| web::checks(look));
+        let voice = s.spawn(|| voice::checks(look));
         (machine.join(), web.join(), voice.join())
     });
-    let failed = |_| Error("A check failed in an unexpected way. Please report this.".into());
-    checks.extend(machine.map_err(failed)?);
-    progress(Group::Names);
+    let machine = machine.map_err(failed)?;
     let (mut web, mut voice) = (web.map_err(failed)?, voice.map_err(failed)?);
-    let reached: BTreeSet<_> = web.reached.union(&voice.reached).cloned().collect();
-    let names = names::checks(&look, &reached);
+    let clock_is_wrong = machine
+        .iter()
+        .any(|c| c.id == "machine.clock" && c.status == Status::Problem);
+    checks.extend(machine);
+    progress(Group::Names);
+    if look.a.has_voice() {
+        // After the first one, about the media port.
+        voice.checks.insert(1, voice::address(look, &web, &voice));
+    }
+    let names = names::checks(look, &web, &voice);
+    let mut later = |id: &str, message: String, fix: &str| {
+        let mut all = web.checks.iter_mut().chain(&mut voice.checks);
+        if let Some(at) = all.find(|c| c.id == id && c.status == Status::Problem) {
+            *at = Check::unknown(id, message, fix);
+        }
+    };
     // What fails because a name is wrong is not a fault of its own.
     for (name, check) in web.about.iter().chain(&voice.about) {
-        if names.wrong.contains(name)
-            && let Some(at) = web
-                .checks
-                .iter_mut()
-                .chain(&mut voice.checks)
-                .find(|c| c.id == *check && c.status == Status::Problem)
-        {
-            *at = Check::unknown(
+        if names.wrong.contains(name) {
+            later(
                 check,
                 format!("This cannot be checked until {name} points here (see Names)."),
                 "Correct the DNS record first, then run doctor again.",
+            );
+        }
+    }
+    if clock_is_wrong {
+        for check in web.dated.iter().chain(&voice.dated) {
+            later(
+                check,
+                "The dates of a certificate say nothing until the clock is right (see Machine)."
+                    .to_owned(),
+                "Set the clock first, then run doctor again.",
             );
         }
     }
@@ -283,12 +415,10 @@ pub fn run(dir: &Path, sources: &Sources<'_>, progress: &(dyn Fn(Group) + Sync))
     checks.extend(web.checks);
     progress(Group::Voice);
     checks.extend(voice.checks);
-    wait_for_starting(&mut checks, &look.starting);
     if look.containers.as_ref().is_some_and(Vec::is_empty) {
-        not_visible(&mut checks, !reached.is_empty());
+        not_visible(checks, web.alive || voice.alive);
     }
-    hide_secrets(&mut checks, &look.env);
-    Ok(Report { checks })
+    Ok(())
 }
 
 /// What the groups that ask over the network find out.
@@ -297,8 +427,14 @@ struct Asked {
     checks: Vec<Check>,
     /// Names that led to this server.
     reached: BTreeSet<String>,
+    /// Names where something answers with a good certificate for them.
+    answered: BTreeSet<String>,
     /// Which check depends on which name.
     about: Vec<(String, &'static str)>,
+    /// Checks whose problem is a date.
+    dated: Vec<&'static str>,
+    /// The server answers, through its names or on this machine.
+    alive: bool,
 }
 
 /// What does not work while something is still starting may work in a minute.
@@ -331,7 +467,9 @@ fn not_visible(checks: &mut [Check], answers: bool) {
     const HINT: &str = "If another user started the stack (root, for example), run doctor as \
                         that one, or with sudo.";
     for check in checks {
-        let about = check.id.starts_with("services.") || check.id == "machine.ports";
+        let about = check.id.starts_with("services.")
+            || check.id == "machine.ports"
+            || (check.id == "folder.data" && check.message.contains(folder::NO_VOLUMES));
         if !about || check.status != Status::Problem {
             continue;
         }
@@ -343,14 +481,25 @@ fn not_visible(checks: &mut [Check], answers: bool) {
             check.fix = Some(HINT.to_owned());
         } else {
             let fix = check.fix.take().unwrap_or_default();
-            check.fix = Some(format!("{fix}. {HINT}"));
+            check.fix = Some(format!("{HINT} Otherwise: {fix}"));
         }
     }
 }
 
+const AS_OWNER: &str = "Run doctor as the owner of the folder, or with sudo.";
+
 /// The folder and its answers. Answers that cannot be read are a fault to report.
 fn open(dir: &Path) -> Result<(PathBuf, std::result::Result<Answers, Check>)> {
     let file = dir.join(answers::FILE);
+    if file
+        .try_exists()
+        .is_err_and(|e| e.kind() == ErrorKind::PermissionDenied)
+    {
+        return Err(Error(format!(
+            "You may not look into {}. {AS_OWNER}",
+            dir.display()
+        )));
+    }
     if !file.exists() && !dir.join(render::COMPOSE).exists() {
         return Err(Error(format!(
             "There is no Harmony server in {}.\nGive its folder with --dir.",
@@ -367,7 +516,12 @@ fn open(dir: &Path) -> Result<(PathBuf, std::result::Result<Answers, Check>)> {
             None => Ok(a),
         }
     });
+    let denied = fs::File::open(&file).is_err_and(|e| e.kind() == ErrorKind::PermissionDenied);
     let answers = answers.map_err(|e| {
+        if denied {
+            let message = format!("You may not read {}.", answers::FILE);
+            return Check::unknown("folder.files", message, AS_OWNER);
+        }
         Check::problem(
             "folder.files",
             format!("{} cannot be used: {e}", answers::FILE),
@@ -379,8 +533,9 @@ fn open(dir: &Path) -> Result<(PathBuf, std::result::Result<Answers, Check>)> {
 
 /// Whether a certificate should have been renewed by now: less than a fifth of its time is
 /// left. Those who get them renew at a third, whether they last twelve hours or ninety days.
+/// One for a year or more is often renewed by hand, late: two weeks are enough.
 fn overdue((from, to): (u64, u64), now: u64) -> bool {
-    to.saturating_sub(now) < to.saturating_sub(from) / 5
+    to.saturating_sub(now) < (to.saturating_sub(from) / 5).min(14 * 86_400)
 }
 
 /// `3 days`, or `11 hours` when it is less than two days.
@@ -390,35 +545,5 @@ fn left(to: u64, now: u64) -> String {
         format!("{} hours", seconds / 3600)
     } else {
         format!("{} days", seconds / 86_400)
-    }
-}
-
-/// No secret may be shown, wherever it came from.
-fn hide_secrets(checks: &mut [Check], env: &BTreeMap<String, String>) {
-    let secrets: Vec<_> = secrets::ALL
-        .iter()
-        .filter_map(|k| env.get(k.key))
-        .filter(|v| v.len() >= 6)
-        .collect();
-    let hide = |text: &mut String| {
-        for secret in &secrets {
-            *text = text.replace(secret.as_str(), "***");
-        }
-        // Pocket ID's one-time sign-in links, and what looks like a session token.
-        for marker in ["/lc/", "one-time-access-token/", "eyJ"] {
-            let mut from = 0;
-            while let Some(at) = text[from..].find(marker) {
-                let start = from + at + marker.len();
-                let end = text[start..]
-                    .find(|c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c)))
-                    .map_or(text.len(), |n| start + n);
-                text.replace_range(start..end, "***");
-                from = start;
-            }
-        }
-    };
-    for check in checks {
-        hide(&mut check.message);
-        check.fix.iter_mut().for_each(hide);
     }
 }

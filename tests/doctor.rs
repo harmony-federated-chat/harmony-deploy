@@ -10,11 +10,14 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use harmony_deploy::answers::{Answers, VoiceMode};
+use harmony_deploy::answers::{Answers, Storage, VoiceMode};
 use harmony_deploy::doctor::sources::*;
 use harmony_deploy::doctor::{Check, Report, Status, run};
 use harmony_deploy::plan::{Allow, plan};
+use harmony_deploy::proxy::{Kind, Proxy, Software};
 use harmony_deploy::{apply::apply, env_file};
 use tempfile::TempDir;
 
@@ -23,8 +26,12 @@ const AUTH: &str = "auth.chat.example.org";
 const TURN: &str = "turn.chat.example.org";
 const HERE: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 5);
 const ELSEWHERE: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 7);
+/// Whose time the clock is compared with.
+const REGISTRY: &str = "registry-1.docker.io";
 const NOW: u64 = 1_800_000_000;
 const DAY: u64 = 86_400;
+
+type Asked = (String, Vec<SocketAddr>);
 
 /// Everything around the folder, healthy unless a test says otherwise.
 #[derive(Clone)]
@@ -46,6 +53,17 @@ struct World {
     disk: u64,
     listening: Vec<(Protocol, u16)>,
     clock_off: u64,
+    /// More addresses of this machine.
+    interfaces: Vec<IpAddr>,
+    /// Published ports with nobody behind them.
+    empty: Vec<u16>,
+    /// The error the TURN server gives to a signed request.
+    turn_error: Option<u16>,
+    /// Free space where the engine keeps its things.
+    engine_disk: u64,
+    volumes: Vec<String>,
+    /// Every question over HTTP: the name and the addresses.
+    asked: Arc<Mutex<Vec<Asked>>>,
 }
 
 fn binding(port: u16, protocol: Protocol, host_ip: &str, host_port: u16) -> Binding {
@@ -73,7 +91,7 @@ impl World {
         use Protocol::{Tcp, Udp};
         let here = IpAddr::V4(HERE);
         Self {
-            dns: [DOMAIN, AUTH, TURN, "acme-v02.api.letsencrypt.org"]
+            dns: [DOMAIN, AUTH, TURN, REGISTRY]
                 .into_iter()
                 .map(|n| (n.to_owned(), vec![here]))
                 .collect(),
@@ -117,7 +135,50 @@ impl World {
                 (Tcp, 5349),
             ],
             clock_off: 0,
+            interfaces: Vec::new(),
+            empty: Vec::new(),
+            turn_error: None,
+            engine_disk: 100 << 30,
+            volumes: Vec::new(),
+            asked: Arc::default(),
         }
+    }
+
+    /// The stack of `s` without the bundled Caddy, healthy.
+    fn without_caddy(s: &Stack) -> Self {
+        let mut w = Self::healthy();
+        w.containers.retain(|c| c.service != "caddy");
+        w.set("coturn").bindings.retain(|b| b.port != 5349);
+        let a = &s.answers;
+        if let Some(p) = a.proxy.publish() {
+            let (ip, port) = (p.harmony.ip().to_string(), p.harmony.port());
+            let own = binding(8080, Protocol::Tcp, &ip, port);
+            w.set("harmony").bindings.push(own);
+            let own = binding(1411, Protocol::Tcp, &ip, p.pocket_id.port());
+            w.set("pocket-id").bindings.push(own);
+        }
+        w.set("harmony").service = a.harmony_service();
+        w.set("pocket-id").service = a.pocket_id_service();
+        w
+    }
+
+    /// Everything that is not the voice server's leads to `ip`.
+    fn web_at(&mut self, ip: Ipv4Addr) {
+        for name in [DOMAIN, AUTH] {
+            self.dns.insert(name.to_owned(), vec![ip.into()]);
+        }
+    }
+
+    /// At home: the router has the public address and does not lead back in.
+    fn at_home(&mut self) {
+        self.public_ip = None;
+        self.unreachable.insert(HERE.into());
+    }
+
+    /// At home: the router answers for its own address with its login page.
+    fn at_home_with_login_page(&mut self) {
+        self.public_ip = None;
+        self.foreign.insert(HERE.into());
     }
 
     fn set(&mut self, service: &str) -> &mut Container {
@@ -157,23 +218,46 @@ impl Dns for World {
 
 impl Http for World {
     fn request(&self, r: &Request) -> Result<Response, Failure> {
+        let asked = (r.host.clone(), r.to.clone());
+        self.asked.lock().unwrap().push(asked);
         if r.to.iter().all(|a| self.unreachable.contains(&a.ip())) {
             return Err(Failure::Connect("timed out".to_owned()));
         }
-        if r.https && r.to.iter().all(|a| self.foreign.contains(&a.ip())) {
-            return Err(Failure::Certificate("unknown issuer".to_owned()));
+        if r.to.iter().all(|a| self.foreign.contains(&a.ip())) {
+            return if r.https {
+                let why = "it is for router.local".to_owned();
+                Err(Failure::Certificate(Rejected::OtherName, why))
+            } else {
+                Ok(response(200, "<h1>Login</h1>"))
+            };
+        }
+        if r.https && self.clock_off > 60 * DAY {
+            let why = "it has expired".to_owned();
+            return Err(Failure::Certificate(Rejected::Time, why));
+        }
+        // On this machine only.
+        if r.to[0].ip().is_loopback()
+            && let Some(a) = self.answers.get(&format!(
+                "here {}://{} {}",
+                if r.https { "https" } else { "http" },
+                r.host,
+                r.path
+            ))
+        {
+            return a.clone();
         }
         if let Some(a) = self.answers.get(&format!("{} {}", r.host, r.path)) {
             return a.clone();
         }
         let mut ok = match (r.host.as_str(), r.path.as_str()) {
-            ("acme-v02.api.letsencrypt.org", _) => {
-                let mut ok = response(200, "{}");
+            (REGISTRY, _) => {
+                let mut ok = response(301, "");
                 // NOW
                 let date = "Fri, 15 Jan 2027 08:00:00 GMT".to_owned();
                 ok.headers.push(("date".to_owned(), date));
                 ok
             }
+            (_, "/readyz") if r.to[0].port() == 8080 => response(200, "ok"),
             _ if !r.https => {
                 let mut ok = response(308, "");
                 ok.headers
@@ -211,7 +295,7 @@ impl Http for World {
 }
 
 /// A TURN server, as far as `doctor` talks to one.
-struct Turn;
+struct Turn(Option<u16>);
 
 fn stun(kind: u16, id: &[u8], attributes: &[(u16, &[u8])]) -> Vec<u8> {
     let mut body = Vec::new();
@@ -244,7 +328,13 @@ impl Channel for Turn {
                     (0x0015, b"nonce"),
                 ],
             ),
-            0x0003 => stun(0x0103, id, &[]),
+            0x0003 => match self.0 {
+                Some(code) => {
+                    let code = [0, 0, (code / 100) as u8, (code % 100) as u8];
+                    stun(0x0113, id, &[(0x0009, &code)])
+                }
+                None => stun(0x0103, id, &[]),
+            },
             _ => stun(kind | 0x0100, id, &[]),
         })
     }
@@ -270,7 +360,14 @@ impl Wire for World {
                 Protocol::Udp => Ok(Box::new(Closed)),
             };
         }
-        Ok(Box::new(Turn))
+        Ok(Box::new(Turn(self.turn_error)))
+    }
+
+    fn held(&self, to: SocketAddr) -> Result<(), String> {
+        if self.empty.contains(&to.port()) {
+            return Err("the connection ends at once".to_owned());
+        }
+        self.open(to, Protocol::Tcp).map(drop)
     }
 }
 
@@ -287,6 +384,12 @@ impl Runtime for World {
     fn log(&self, _: &str) -> String {
         self.log.clone()
     }
+    fn storage(&self) -> Option<PathBuf> {
+        Some(PathBuf::from("/var/lib/docker"))
+    }
+    fn volumes(&self) -> Result<Vec<String>, String> {
+        Ok(self.volumes.clone())
+    }
 }
 
 impl Clock for World {
@@ -300,13 +403,19 @@ impl Host for World {
         self.public_ip
     }
     fn addresses(&self) -> Vec<IpAddr> {
-        self.public_ip.into_iter().map(IpAddr::V4).collect()
+        let own = self.public_ip.into_iter().map(IpAddr::V4);
+        own.chain(self.interfaces.iter().copied()).collect()
     }
     fn memory(&self) -> Option<(u64, u64)> {
         Some(self.memory)
     }
-    fn free_space(&self, _: &Path) -> Option<u64> {
-        Some(self.disk)
+    fn free_space(&self, dir: &Path) -> Option<u64> {
+        // The engine's own folder is closed to others.
+        match dir.to_str()? {
+            "/var/lib/docker" => None,
+            "/var/lib" => Some(self.engine_disk),
+            _ => Some(self.disk),
+        }
     }
     fn listening(&self) -> Vec<(Protocol, u16)> {
         self.listening.clone()
@@ -314,8 +423,9 @@ impl Host for World {
 }
 
 struct Stack {
-    _tmp: TempDir,
+    tmp: TempDir,
     dir: PathBuf,
+    answers: Answers,
 }
 
 impl Stack {
@@ -330,14 +440,42 @@ impl Stack {
         answers.voice.public_ips = vec![HERE.to_string()];
         change(&mut answers);
         apply(&plan(&dir, &answers, Allow::default()).unwrap()).unwrap();
-        Self { _tmp: tmp, dir }
+        answers = Answers::load(&dir.join("harmony-deploy.toml")).unwrap();
+        answers.project = "chat".to_owned();
+        Self { tmp, dir, answers }
     }
 
     fn new() -> Self {
         Self::with(|_| {})
     }
 
+    /// With a proxy of one's own.
+    fn behind(kind: Kind, change: impl FnOnce(&mut Answers)) -> Self {
+        Self::with(|a| {
+            a.proxy = Proxy::new(kind);
+            match kind {
+                Kind::Caddy => {}
+                Kind::Host => a.proxy.software = Some(Software::Nginx),
+                Kind::Container => {
+                    a.proxy.software = Some(Software::NginxProxyManager);
+                    a.proxy.network = Some("npm_default".to_owned());
+                }
+                Kind::Remote => {
+                    a.proxy.software = Some(Software::Nginx);
+                    a.proxy.listen = Some("10.8.0.2".parse().unwrap());
+                    a.proxy.trusted_proxies = vec!["10.8.0.1".to_owned()];
+                }
+                Kind::Tunnel => a.proxy.software = Some(Software::Cloudflared),
+            }
+            change(a);
+        })
+    }
+
     fn look(&self, w: &World) -> Report {
+        self.look_until(w, Instant::now() + Duration::from_secs(60))
+    }
+
+    fn look_until(&self, w: &World, until: Instant) -> Report {
         let sources = Sources {
             dns: w,
             http: w,
@@ -345,6 +483,7 @@ impl Stack {
             engine: w,
             clock: w,
             host: w,
+            until,
         };
         run(&self.dir, &sources, &|_| {}).unwrap()
     }
@@ -457,6 +596,7 @@ fn a_folder_without_a_server_cannot_be_looked_at() {
         engine: &w,
         clock: &w,
         host: &w,
+        until: Instant::now(),
     };
     assert!(run(tmp.path(), &sources, &|_| {}).is_err());
 }
@@ -618,7 +758,7 @@ fn the_clock() {
         Status::Problem,
         "10 minutes ahead",
     );
-    w.dns.remove("acme-v02.api.letsencrypt.org");
+    w.dns.remove(REGISTRY);
     is(&s.look(&w), "machine.clock", Status::Unknown, "");
 }
 
@@ -769,7 +909,7 @@ fn the_log_lines_that_matter() {
 fn a_certificate() {
     let s = Stack::new();
     let mut w = World::healthy();
-    let bad = Err(Failure::Certificate("expired".to_owned()));
+    let bad = Err(Failure::Certificate(Rejected::Time, "expired".to_owned()));
     w.answers.insert(format!("{DOMAIN} /readyz"), bad);
     let r = s.look(&w);
     is(&r, "web.certificate", Status::Problem, "expired");
@@ -905,4 +1045,658 @@ fn the_command_says_when_it_cannot_run() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2), "{out:?}");
+}
+
+fn redirect_to(url: &str) -> Result<Response, Failure> {
+    let mut r = response(301, "");
+    r.headers.push(("location".to_owned(), url.to_owned()));
+    Ok(r)
+}
+
+/// The home address, asked for by a name as an updater keeps it.
+const HOME: &str = "home.example.net";
+/// A rented server with the proxy.
+const RENTED: Ipv4Addr = ELSEWHERE;
+
+/// The proxy runs on a rented server and reaches this machine through a VPN. Voice goes to the
+/// address at home, which has a name.
+fn rented_proxy() -> (Stack, World) {
+    let s = Stack::behind(Kind::Remote, |a| {
+        a.voice.public_ips = vec![HOME.to_owned()];
+    });
+    let mut w = World::without_caddy(&s);
+    w.public_ip = None;
+    w.web_at(RENTED);
+    w.dns.insert(HOME.to_owned(), vec![HERE.into()]);
+    (s, w)
+}
+
+#[test]
+fn a_proxy_on_a_rented_server() {
+    // The router leads back in, does not, or answers for itself.
+    for router in 0..3 {
+        let (s, mut w) = rented_proxy();
+        match router {
+            0 => {}
+            1 => w.at_home(),
+            _ => w.at_home_with_login_page(),
+        }
+        let r = s.look(&w);
+        only(&r, &[]);
+        for id in [
+            "names.domain",
+            "names.auth",
+            "web.certificate",
+            "web.redirect",
+            "web.ready",
+            "web.discovery",
+            "web.signin",
+            "web.websocket",
+            "web.setup",
+            "web.ports",
+            "voice.media",
+        ] {
+            is(&r, id, Status::Ok, "");
+        }
+        let (status, says) = match router {
+            1 => (Status::Unknown, "router"),
+            _ => (Status::Ok, ""),
+        };
+        is(&r, "voice.address", status, says);
+        is(&r, "names.turn", status, says);
+        // The web side was seen through another machine; voice was not.
+        is(&r, "web.outside", Status::Unknown, "3478");
+        let c = check(&r, "web.outside");
+        assert!(!c.fix.as_ref().unwrap().contains("443"), "{}", text(&r));
+    }
+}
+
+#[test]
+fn a_rented_server_with_a_bad_certificate_is_no_router() {
+    let (s, mut w) = rented_proxy();
+    w.foreign.insert(RENTED.into());
+    let r = s.look(&w);
+    is(&r, "web.certificate", Status::Problem, "router.local");
+    is(&r, "web.ready", Status::Unknown, "Harmony itself answers");
+    assert!(!text(&r).contains("Caddy"), "{}", text(&r));
+}
+
+#[test]
+fn a_proxy_elsewhere_at_home_behind_a_router_that_answers() {
+    for voice in [true, false] {
+        let s = Stack::behind(Kind::Remote, |a| {
+            if !voice {
+                a.voice.mode = VoiceMode::Off;
+                a.voice.public_ips.clear();
+            }
+        });
+        let mut w = World::without_caddy(&s);
+        if !voice {
+            w.containers.retain(|c| c.service != "coturn");
+        }
+        w.at_home_with_login_page();
+        let r = s.look(&w);
+        is(&r, "web.certificate", Status::Unknown, "router");
+        is(&r, "web.redirect", Status::Unknown, "mobile data");
+        is(&r, "web.discovery", Status::Unknown, "mobile data");
+        only(&r, &[]);
+    }
+}
+
+#[test]
+fn a_tunnel() {
+    let s = Stack::behind(Kind::Tunnel, |_| {});
+    let mut w = World::without_caddy(&s);
+    w.at_home();
+    w.web_at(ELSEWHERE);
+    // The provider makes both records, and they are not this machine's.
+    for name in [DOMAIN, AUTH] {
+        w.dns
+            .get_mut(name)
+            .unwrap()
+            .push("2001:db8::1".parse().unwrap());
+    }
+    let r = s.look(&w);
+    is(&r, "names.domain", Status::Ok, "");
+    is(&r, "names.auth", Status::Ok, "");
+    is(&r, "web.ready", Status::Ok, "");
+    only(&r, &[]);
+
+    // There is no router in between: a refused certificate is a fault.
+    let none = "the server refused the handshake".to_owned();
+    for path in ["/.well-known/openid-configuration", "/setup"] {
+        let none = Err(Failure::Certificate(Rejected::Missing, none.clone()));
+        w.answers.insert(format!("{AUTH} {path}"), none);
+    }
+    let r = s.look(&w);
+    is(&r, "web.certificate", Status::Problem, "--auth-host");
+    let fix = check(&r, "web.certificate").fix.clone().unwrap();
+    assert!(!fix.contains("router"), "{fix}");
+    only(&r, &["web.certificate"]);
+}
+
+#[test]
+fn a_proxy_in_a_container() {
+    let s = Stack::behind(Kind::Container, |_| {});
+    let healthy = World::without_caddy(&s);
+    only(&s.look(&healthy), &[]);
+
+    // A router that answers for itself: the proxy is asked on this machine.
+    let mut w = healthy.clone();
+    w.at_home_with_login_page();
+    let r = s.look(&w);
+    is(&r, "web.certificate", Status::Ok, "on this machine");
+    is(&r, "web.redirect", Status::Ok, "on this machine");
+    only(&r, &[]);
+
+    // The proxy is not on port 443 here.
+    w.unreachable.insert(Ipv4Addr::LOCALHOST.into());
+    w.closed.clear();
+    let r = s.look(&w);
+    is(&r, "web.certificate", Status::Unknown, "router");
+    is(&r, "web.redirect", Status::Unknown, "mobile data");
+    let problems = text(&r);
+    assert!(!problems.contains("Problem web."), "{problems}");
+
+    // A certificate for the name that ran out is no router's.
+    let mut w = healthy.clone();
+    w.at_home_with_login_page();
+    let old = Err(Failure::Certificate(Rejected::Time, "expired".to_owned()));
+    w.answers
+        .insert(format!("here https://{DOMAIN} /readyz"), old);
+    is(&s.look(&w), "web.certificate", Status::Problem, "expired");
+
+    // A record that leads elsewhere.
+    let mut w = healthy;
+    w.web_at(ELSEWHERE);
+    w.unreachable.insert(ELSEWHERE.into());
+    let r = s.look(&w);
+    is(&r, "names.domain", Status::Problem, "198.51.100.7");
+    only(&r, &["names.domain", "names.auth"]);
+}
+
+#[test]
+fn a_proxy_on_this_machine() {
+    let s = Stack::behind(Kind::Host, |_| {});
+    let mut w = World::without_caddy(&s);
+    only(&s.look(&w), &[]);
+    w.at_home_with_login_page();
+    let r = s.look(&w);
+    is(&r, "web.certificate", Status::Ok, "on this machine");
+    only(&r, &[]);
+    // The proxy itself shows a wrong certificate.
+    for path in [
+        "/readyz",
+        "/.well-known/polyproto-core",
+        "/.p2/core/v1/gateway",
+    ] {
+        let why = "it is for old.example.org".to_owned();
+        let bad = Err(Failure::Certificate(Rejected::OtherName, why));
+        w.answers
+            .insert(format!("here https://{DOMAIN} {path}"), bad);
+    }
+    let r = s.look(&w);
+    is(&r, "web.certificate", Status::Problem, "old.example.org");
+}
+
+#[test]
+fn a_website_of_ones_own_on_the_domain() {
+    const SITE: &str = "example.org";
+    let s = Stack::with(|a| {
+        a.domain = SITE.to_owned();
+        a.web_host = Some(DOMAIN.to_owned());
+        a.auth_host = Some(AUTH.to_owned());
+        a.voice.turn_host = Some(TURN.to_owned());
+    });
+    let mut w = World::healthy();
+    w.dns.insert(SITE.to_owned(), vec![ELSEWHERE.into()]);
+    let r = s.look(&w);
+    // It does not pass on the one path yet: that is the fault, not the record.
+    is(&r, "web.discovery", Status::Problem, SITE);
+    is(&r, "names.domain", Status::Note, "another machine");
+    only(&r, &["web.discovery"]);
+    assert!(!text(&r).contains("Change the record"), "{}", text(&r));
+
+    // Also when it does not answer at all: this machine is not asked in its place.
+    w.unreachable.insert(ELSEWHERE.into());
+    let r = s.look(&w);
+    is(&r, "web.discovery", Status::Unknown, "mobile data");
+    only(&r, &[]);
+
+    w.unreachable.clear();
+    let api = format!("{{\"api\":\"{DOMAIN}/.p2/core/\"}}");
+    w.answer(SITE, "/.well-known/polyproto-core", 200, &api);
+    let r = s.look(&w);
+    is(&r, "names.domain", Status::Ok, "");
+    only(&r, &[]);
+}
+
+#[test]
+fn a_service_in_front_while_harmony_is_down() {
+    let s = Stack::new();
+    let mut w = World::healthy();
+    w.dns.insert(DOMAIN.to_owned(), vec![ELSEWHERE.into()]);
+    for path in [
+        "/readyz",
+        "/.well-known/polyproto-core",
+        "/.p2/core/v1/gateway",
+    ] {
+        w.answer(DOMAIN, path, 502, "");
+    }
+    let r = s.look(&w);
+    is(&r, "names.domain", Status::Note, "in front");
+    is(&r, "web.ready", Status::Problem, "502");
+    // The bundled Caddy is told by its own file.
+    is(&r, "web.ready", Status::Problem, "config/caddy/Caddyfile");
+}
+
+#[test]
+fn from_the_machine_itself_the_outside_is_not_seen() {
+    let s = Stack::new();
+    let r = s.look(&World::healthy());
+    is(&r, "web.outside", Status::Unknown, "443");
+    is(&r, "web.outside", Status::Unknown, "mobile data");
+    is(&r, "web.ready", Status::Ok, "from the machine itself");
+    is(&r, "voice.turn", Status::Ok, "from the machine itself");
+    let mut w = World::healthy();
+    w.public_ip = None;
+    is(&s.look(&w), "web.outside", Status::Unknown, "443");
+}
+
+#[test]
+fn a_router_does_not_redirect_for_us() {
+    let s = Stack::new();
+    let mut w = World::healthy();
+    w.at_home_with_login_page();
+    let r = s.look(&w);
+    is(&r, "web.redirect", Status::Ok, "on this machine");
+
+    // To its own page is not to ours.
+    let mut w = World::healthy();
+    w.answers.insert(
+        format!("{DOMAIN} /"),
+        redirect_to("https://router.local/login"),
+    );
+    let r = s.look(&w);
+    is(&r, "web.redirect", Status::Problem, "router.local");
+    let same = redirect_to("https://chat.example.org:443/");
+    w.answers.insert(format!("{DOMAIN} /"), same);
+    is(&s.look(&w), "web.redirect", Status::Ok, "");
+}
+
+#[test]
+fn an_address_at_home_that_may_have_changed() {
+    let s = Stack::new();
+    let mut w = World::healthy();
+    w.at_home();
+    let r = s.look(&w);
+    // DNS and the voice setting agree, which says nothing about today's address.
+    for id in ["names.domain", "names.auth", "names.turn", "voice.address"] {
+        is(&r, id, Status::Unknown, "your router");
+    }
+    only(&r, &[]);
+
+    // One name led here: the others with that address do too.
+    w.closed = vec![("udp", 3478)];
+    w.unreachable.clear();
+    let r = s.look(&w);
+    is(&r, "names.turn", Status::Ok, "");
+    w.closed.clear();
+
+    // Reached through the name: it is right.
+    w.unreachable.clear();
+    let r = s.look(&w);
+    for id in ["names.domain", "names.turn", "voice.address"] {
+        is(&r, id, Status::Ok, "");
+    }
+}
+
+#[test]
+fn a_changed_address_at_home() {
+    // DNS follows, the voice setting does not, and the router leads back in.
+    let s = Stack::new();
+    let mut w = World::healthy();
+    w.public_ip = None;
+    for name in [DOMAIN, AUTH, TURN] {
+        w.dns.insert(name.to_owned(), vec![ELSEWHERE.into()]);
+    }
+    let r = s.look(&w);
+    is(
+        &r,
+        "voice.address",
+        Status::Problem,
+        "--public-ips 198.51.100.7",
+    );
+    is(&r, "names.turn", Status::Ok, "");
+    only(&r, &["voice.address"]);
+
+    // It does not lead back in: one of the two is wrong, and which one cannot be told.
+    w.unreachable.insert(ELSEWHERE.into());
+    let r = s.look(&w);
+    is(&r, "names.turn", Status::Problem, "voice");
+    is(&r, "names.turn", Status::Problem, "your router");
+    assert!(!text(&r).contains("this machine is 203"), "{}", text(&r));
+
+    // A TURN server of somebody else proves nothing.
+    w.unreachable.clear();
+    w.turn_error = Some(401);
+    let r = s.look(&w);
+    assert!(
+        check(&r, "voice.address").status != Status::Problem,
+        "{}",
+        text(&r)
+    );
+}
+
+#[test]
+fn long_certificates() {
+    let s = Stack::new();
+    let mut w = World::healthy();
+    let mut look = |before: u64, after: u64| {
+        let mut r = response(200, "ok");
+        r.validity = Some((NOW - before * DAY, NOW + after * DAY));
+        w.answers.insert(format!("{DOMAIN} /readyz"), Ok(r));
+        check(&s.look(&w), "web.certificate").status
+    };
+    assert_eq!(look(323, 75), Status::Ok);
+    assert_eq!(look(2950, 700), Status::Ok);
+    assert_eq!(look(388, 10), Status::Problem);
+}
+
+#[test]
+fn a_clock_that_is_far_off() {
+    let s = Stack::new();
+    let mut w = World::healthy();
+    w.clock_off = 400 * DAY;
+    let r = s.look(&w);
+    is(&r, "machine.clock", Status::Problem, "400 days ahead");
+    is(&r, "web.certificate", Status::Unknown, "clock");
+    let problems: Vec<_> = r
+        .checks
+        .iter()
+        .filter(|c| c.status == Status::Problem)
+        .map(|c| c.id.as_str())
+        .collect();
+    assert_eq!(problems, ["machine.clock"], "{}", text(&r));
+}
+
+#[test]
+fn whom_it_talks_to() {
+    let s = Stack::new();
+    let mut w = World::healthy();
+    let many = (1..20).map(|n| IpAddr::V4(Ipv4Addr::new(198, 51, 100, n)));
+    w.dns.insert(AUTH.to_owned(), many.collect());
+    s.look(&w);
+    let own = [DOMAIN, AUTH, TURN, REGISTRY];
+    for (host, to) in w.asked.lock().unwrap().iter() {
+        assert!(own.contains(&host.as_str()), "{host}");
+        assert!(to.len() <= 4, "{host}: {to:?}");
+        // In the clear: with a wrong clock no certificate is good.
+        assert!(host != REGISTRY || to[0].port() == 80);
+    }
+}
+
+#[test]
+fn no_time_left() {
+    let s = Stack::new();
+    let w = World::healthy();
+    let r = s.look_until(&w, Instant::now());
+    for id in ["machine.all", "names.all", "web.all", "voice.all"] {
+        is(&r, id, Status::Unknown, "too long");
+    }
+    assert!(w.asked.lock().unwrap().is_empty());
+    only(&r, &[]);
+}
+
+#[test]
+fn colours_do_not_hide_the_cause() {
+    let s = Stack::new();
+    let mut w = World::healthy();
+    w.stop("harmony");
+    let request = "\x1b[32m INFO\x1b[0m request error=none path=/error ip=198.51.100.99\n";
+    w.log = format!(
+        "\x1b[2m12:00\x1b[0m \x1b[31mERROR\x1b[0m the \x1b]0;title\x07cause\x08\u{9b}2J\n{}",
+        request.repeat(3)
+    );
+    let r = s.look(&w);
+    is(&r, "services.harmony", Status::Problem, "ERROR the cause");
+    let shown = text(&r);
+    assert!(!shown.contains("request"), "{shown}");
+    assert!(
+        !shown.contains(|c: char| c.is_control() && c != '\n'),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn ordinary_lines_are_no_errors() {
+    let s = Stack::new();
+    let mut w = World::healthy();
+    w.log = "INFO request path=/a error=none\n\
+             {\"level\":\"info\",\"error\":null,\"msg\":\"handled\"}\n\
+             2026-12-26 10:00:00 UTC [1] LOG:  no error at all\n\
+             \"GET /error HTTP/1.1\" 200\n"
+        .to_owned();
+    // Unhealthy: nothing loud in the log, so only the command that shows it.
+    w.set("harmony").health = "unhealthy".to_owned();
+    let r = s.look(&w);
+    is(&r, "services.harmony", Status::Problem, "logs harmony");
+    let c = check(&r, "services.harmony");
+    assert!(!c.message.contains("Its log says"), "{}", c.message);
+
+    // Stopped by somebody.
+    for code in [0, 143] {
+        let mut w = w.clone();
+        w.stop("harmony");
+        w.set("harmony").exit_code = code;
+        let r = s.look(&w);
+        is(&r, "services.harmony", Status::Problem, "by somebody");
+        is(&r, "services.harmony", Status::Problem, "up -d");
+        let c = check(&r, "services.harmony");
+        assert!(!c.message.contains("Its log says"), "{}", c.message);
+    }
+
+    // It gave up: its last words count, however they look.
+    w.stop("harmony");
+    w.log += "harmony-server: invalid configuration: no domain\n";
+    let r = s.look(&w);
+    is(&r, "services.harmony", Status::Problem, "no domain");
+    assert!(!text(&r).contains("handled"), "{}", text(&r));
+
+    w.set("harmony").exit_code = 137;
+    w.set("harmony").out_of_memory = true;
+    is(&s.look(&w), "services.harmony", Status::Problem, "memory");
+}
+
+#[test]
+fn no_part_of_a_secret_is_shown() {
+    let s = Stack::new();
+    let env = s.dir.join(".env");
+    let own = "SMTP_PASSWORD=hunter2hunter2\nMY_PLAIN=visible-value\n";
+    fs::write(&env, fs::read_to_string(&env).unwrap() + own).unwrap();
+    let mut w = World::healthy();
+    w.stop("harmony");
+    let secret = s.secrets()[0].clone();
+    w.log = format!(
+        "ERROR {} {secret}\n\
+         ERROR 12:00:01 login of someone@example.net from 198.51.100.99:4711 and 2001:db8::77 \
+         with hunter2hunter2 visible-value\n\
+         ERROR at 12:00:02 api_token=abc123 Authorization: Bearer zyx987 smtp://me:pw99@mail\n",
+        "x".repeat(170)
+    );
+    let shown = text(&s.look(&w));
+    for hidden in [
+        &secret[..12],
+        "hunter2",
+        "someone@",
+        "198.51.100.99",
+        "2001:db8::77",
+        "abc123",
+        "zyx987",
+        "pw99",
+    ] {
+        assert!(!shown.contains(hidden), "{hidden} in {shown}");
+    }
+    assert!(shown.contains("visible-value"), "{shown}");
+    assert!(shown.contains("12:00:01"), "{shown}");
+}
+
+/// The report for somebody who does not own the folder.
+fn as_another_user(s: &Stack, w: &World) -> Report {
+    use rustix::thread::set_thread_res_uid;
+    let open = fs::Permissions::from_mode(0o755);
+    fs::set_permissions(s.tmp.path(), open.clone()).unwrap();
+    fs::set_permissions(&s.dir, open).unwrap();
+    std::thread::scope(|t| {
+        t.spawn(|| {
+            // Only root can become somebody else; everybody can take rights from themselves.
+            let nobody = rustix::process::Uid::from_raw(65534);
+            if set_thread_res_uid(nobody, nobody, nobody).is_err() {
+                let none = fs::Permissions::from_mode(0o000);
+                fs::set_permissions(s.dir.join(".env"), none.clone()).unwrap();
+                fs::set_permissions(s.dir.join("data"), none).unwrap();
+            }
+            let r = s.look(w);
+            for f in [".env", "data"] {
+                let _ = fs::set_permissions(s.dir.join(f), fs::Permissions::from_mode(0o700));
+            }
+            r
+        })
+        .join()
+        .unwrap()
+    })
+}
+
+#[test]
+fn another_user_sees_no_faults() {
+    let s = Stack::new();
+    let data = fs::Permissions::from_mode(0o700);
+    fs::set_permissions(s.dir.join("data"), data).unwrap();
+    let mut w = World::healthy();
+    w.set("harmony").health = "unhealthy".to_owned();
+    w.log = "ERROR something-with-a-secret".to_owned();
+    let r = as_another_user(&s, &w);
+    is(&r, "folder.files", Status::Unknown, "sudo");
+    is(&r, "folder.data", Status::Unknown, "sudo");
+    // Without .env nobody knows what is secret.
+    assert!(!text(&r).contains("something-with"), "{}", text(&r));
+    only(&r, &["services.harmony"]);
+
+    // The containers are another user's too, and the router does not lead back in.
+    let mut w = World::healthy();
+    w.at_home();
+    w.containers.clear();
+    let r = as_another_user(&s, &w);
+    is(&r, "services.harmony", Status::Unknown, "sudo");
+    is(&r, "machine.ports", Status::Unknown, "sudo");
+    only(&r, &[]);
+}
+
+#[test]
+fn started_by_another_program() {
+    let s = Stack::new();
+    let mut w = World::healthy();
+    for c in &mut w.containers {
+        c.folder = "/data/compose/12".to_owned();
+    }
+    let r = s.look(&w);
+    is(&r, "services.engine", Status::Problem, "/data/compose/12");
+    let env = s.dir.join(".env");
+    let own = format!("STACK_DIR={}\n", s.dir.display());
+    fs::write(&env, fs::read_to_string(&env).unwrap() + &own).unwrap();
+    is(&s.look(&w), "services.engine", Status::Ok, "");
+}
+
+#[test]
+fn volumes_and_the_disk_of_the_engine() {
+    let s = Stack::with(|a| a.storage = Storage::Volumes);
+    let mut w = World::healthy();
+    let all = ["postgres", "harmony", "pocket-id", "caddy", "coturn"];
+    w.volumes = all.map(|v| format!("chat_{v}-data")).to_vec();
+    let r = s.look(&w);
+    is(&r, "folder.data", Status::Ok, "");
+    is(&r, "folder.disk", Status::Ok, "");
+    only(&r, &[]);
+    w.volumes.remove(1);
+    w.engine_disk = 100 << 20;
+    let r = s.look(&w);
+    is(&r, "folder.data", Status::Problem, "chat_harmony-data");
+    is(&r, "folder.disk", Status::Problem, "/var/lib/docker");
+    only(&r, &["folder.data", "folder.disk"]);
+}
+
+#[test]
+fn a_published_port_with_nobody_behind_it() {
+    let s = Stack::new();
+    let mut w = World::healthy();
+    w.empty = vec![7882];
+    let r = s.look(&w);
+    is(&r, "voice.media", Status::Problem, "7882");
+    only(&r, &["voice.media"]);
+}
+
+#[test]
+fn what_turn_answers() {
+    let s = Stack::behind(Kind::Container, |_| {});
+    let mut w = World::without_caddy(&s);
+    w.turn_error = Some(401);
+    let r = s.look(&w);
+    is(&r, "voice.turn", Status::Problem, "coturn chat-server");
+    is(
+        &r,
+        "voice.turn",
+        Status::Problem,
+        &format!("cd {} ", s.dir.display()),
+    );
+    w.turn_error = Some(486);
+    is(&s.look(&w), "voice.turn", Status::Unknown, "486");
+}
+
+#[test]
+fn a_first_start() {
+    let s = Stack::new();
+    let mut w = World::healthy();
+    w.set("postgres").health = "starting".to_owned();
+    let harmony = w.set("harmony");
+    harmony.state = "created".to_owned();
+    harmony.health = String::new();
+    w.listening.retain(|(_, port)| *port != 7882);
+    w.closed = vec![("tcp", 7882), ("udp", 7882)];
+    w.answer(DOMAIN, "/readyz", 502, "");
+    let r = s.look(&w);
+    is(&r, "services.harmony", Status::Note, "waits for postgres");
+    is(&r, "web.ready", Status::Unknown, "starting");
+    only(&r, &[]);
+}
+
+#[test]
+fn an_open_path_counts_when_another_is_silent() {
+    let s = Stack::new();
+    let mut w = World::healthy();
+    w.answer(AUTH, "/setup", 200, "");
+    let silent = Err(Failure::Other("timed out".to_owned()));
+    w.answers.insert(format!("{AUTH} /signup/setup"), silent);
+    is(&s.look(&w), "web.setup", Status::Problem, "/setup");
+}
+
+#[test]
+fn odd_records() {
+    let s = Stack::new();
+    let mut w = World::healthy();
+    w.dns
+        .insert(DOMAIN.to_owned(), vec!["127.0.1.1".parse().unwrap()]);
+    is(&s.look(&w), "names.domain", Status::Note, "/etc/hosts");
+
+    let own: IpAddr = "2001:db8::5".parse().unwrap();
+    w.interfaces = vec![own];
+    w.dns.insert(DOMAIN.to_owned(), vec![own]);
+    is(&s.look(&w), "names.domain", Status::Note, "IPv4");
+
+    // A second address of this machine is as good as the first.
+    let mut w = World::healthy();
+    w.public_ip = Some(ELSEWHERE);
+    w.interfaces = vec![HERE.into()];
+    let r = s.look(&w);
+    is(&r, "voice.address", Status::Ok, "203.0.113.5");
+    is(&r, "names.domain", Status::Ok, "");
 }

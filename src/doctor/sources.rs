@@ -5,7 +5,8 @@
 //! give their own answers.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 pub trait Dns: Sync {
     /// The addresses of a name, as this machine gets them. None at all is an error.
@@ -43,12 +44,25 @@ impl Response {
     }
 }
 
+/// What is wrong with a certificate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rejected {
+    /// It is for the name, but expired, or not valid yet.
+    Time,
+    /// It is for the name, but from nobody we trust.
+    Untrusted,
+    /// It is for another name.
+    OtherName,
+    /// The server showed none.
+    Missing,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
     /// Nobody answered.
     Connect(String),
     /// The certificate is not accepted.
-    Certificate(String),
+    Certificate(Rejected, String),
     /// Somebody answered, but not as expected.
     Other(String),
 }
@@ -72,6 +86,9 @@ pub trait Channel {
 
 pub trait Wire: Sync {
     fn open(&self, to: SocketAddr, protocol: Protocol) -> Result<Box<dyn Channel>, String>;
+    /// Whether somebody takes a TCP connection and keeps it. The engine itself accepts one to a
+    /// published port, and ends it at once when nothing listens in the container.
+    fn held(&self, to: SocketAddr) -> Result<(), String>;
 }
 
 /// A published port of a container.
@@ -95,6 +112,8 @@ pub struct Container {
     pub health: String,
     pub restarts: u64,
     pub exit_code: i64,
+    /// It was stopped because the memory ran out.
+    pub out_of_memory: bool,
     /// The folder compose made it from, if the engine knows.
     pub folder: String,
     pub bindings: Vec<Binding>,
@@ -108,6 +127,10 @@ pub trait Runtime: Sync {
     fn containers(&self, project: &str) -> Result<Vec<Container>, String>;
     /// The last lines a container wrote. May hold secrets.
     fn log(&self, container: &str) -> String;
+    /// The folder where it keeps images, volumes and logs.
+    fn storage(&self) -> Option<PathBuf>;
+    /// The names of the volumes it has.
+    fn volumes(&self) -> Result<Vec<String>, String>;
 }
 
 pub trait Clock: Sync {
@@ -136,4 +159,6 @@ pub struct Sources<'a> {
     pub engine: &'a dyn Runtime,
     pub clock: &'a dyn Clock,
     pub host: &'a dyn Host,
+    /// After this, nothing more is asked: the rest is reported as not checked.
+    pub until: Instant,
 }

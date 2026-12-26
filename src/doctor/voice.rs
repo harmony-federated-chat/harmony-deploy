@@ -5,9 +5,9 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 
-use super::sources::{Failure, Protocol};
-use super::{Asked, Check, Look, left, overdue, stun};
-use crate::answers::VoiceMode;
+use super::sources::{Failure, Protocol, Rejected};
+use super::{Asked, Check, Look, left, overdue, stun, v4};
+use crate::answers::{Certificate, VoiceMode};
 use crate::net;
 
 const HERE: Ipv4Addr = Ipv4Addr::LOCALHOST;
@@ -18,16 +18,19 @@ pub(super) fn checks(look: &Look<'_>) -> Asked {
         all.checks.push(Check::note(
             "voice.media",
             "Voice is switched off.",
-            "Switch it on with harmony-deploy init --voice coturn --up.",
+            format!(
+                "Switch it on with: {}",
+                look.command("init", "--voice coturn --up")
+            ),
         ));
         return all;
     }
     all.checks.push(media(look));
-    all.checks.push(address(look));
     if look.a.has_coturn() {
         let turn = turn(look, &mut all);
         all.checks.push(turn);
-        all.checks.push(turns(look));
+        let turns = turns(look, &mut all);
+        all.checks.push(turns);
     }
     all
 }
@@ -50,15 +53,12 @@ fn media(look: &Look<'_>) -> Check {
         "See that compose.yaml publishes {port} for Harmony, TCP and UDP, then: {} up -d",
         look.compose()
     );
-    let tcp = look
-        .sources
-        .wire
-        .open(SocketAddr::from((HERE, port)), Protocol::Tcp);
-    if tcp.is_err() {
+    let logs = format!("{} logs {}", look.compose(), look.a.harmony_service());
+    if let Err(e) = look.sources.wire.held(SocketAddr::from((HERE, port))) {
         return Check::problem(
             ID,
-            format!("Nothing answers on TCP port {port}, the media server's."),
-            fix,
+            format!("The media server does not answer on TCP port {port} ({e})."),
+            format!("{fix}. Its reason is in: {logs}"),
         );
     }
     let published = look.containers.iter().flatten().any(|c| {
@@ -78,23 +78,19 @@ fn media(look: &Look<'_>) -> Check {
     Check::ok(
         ID,
         format!(
-            "The media server listens on port {port}. Whether the internet reaches it shows in a \
-             call from another network."
+            "The media server answers on TCP port {port}, and UDP port {port} is open for it. \
+             Whether UDP gets through shows in a call from another network."
         ),
     )
 }
 
-fn address(look: &Look<'_>) -> Check {
+/// What clients are told. `web` and `voice`: which names led here.
+pub(super) fn address(look: &Look<'_>, web: &Asked, voice: &Asked) -> Check {
     const ID: &str = "voice.address";
     let told = look.voice_addresses();
     let list: Vec<_> = told.iter().map(Ipv4Addr::to_string).collect();
     let list = list.join(", ");
-    let change = |ip: String| {
-        format!(
-            "harmony-deploy init --dir {} --public-ips {ip} --up",
-            look.dir.display()
-        )
-    };
+    let change = |ip: &str| look.command("init", &format!("--public-ips {ip} --up"));
     if told.is_empty() {
         return Check::problem(
             ID,
@@ -102,17 +98,18 @@ fn address(look: &Look<'_>) -> Check {
                 "Clients are told to reach voice at {}, which has no address.",
                 look.a.voice.public_ips.join(", ")
             ),
-            change("<your public address>".to_owned()),
+            change("<your public address>"),
         );
     }
-    if let Some(ip) = look.sources.host.public_ip() {
-        return if told.contains(&ip) {
+    let own = look.own_public();
+    if let Some(ip) = own.first() {
+        return if let Some(ip) = told.iter().find(|ip| own.contains(ip)) {
             Check::ok(ID, format!("Voice is told the public address, {ip}."))
         } else {
             Check::problem(
                 ID,
                 format!("Voice is told {list}, but this machine is {ip}."),
-                change(ip.to_string()),
+                change(&ip.to_string()),
             )
         };
     }
@@ -120,33 +117,57 @@ fn address(look: &Look<'_>) -> Check {
         return Check::note(
             ID,
             format!("Voice is told {list}: calls work only inside that network."),
-            change("<your public address>".to_owned()),
+            change("<your public address>"),
         );
     }
-    // Behind NAT: the names of this machine are the other thing to compare with.
-    let name = if look.a.has_coturn() {
-        look.a.turn_host()
-    } else {
-        look.a.web_host().to_owned()
+    // At home only a name that led here shows today's address.
+    let leads_to = |name: &str| {
+        let ip = look.lookup(name).first().copied().and_then(v4);
+        ip.filter(|ip| net::is_public(*ip))
     };
-    let points: Vec<_> = look
-        .lookup(&name)
-        .into_iter()
-        .filter_map(|ip| match ip {
-            std::net::IpAddr::V4(ip) if net::is_public(ip) => Some(ip),
-            _ => None,
-        })
-        .collect();
-    if points.iter().any(|ip| told.contains(ip)) {
-        return Check::ok(ID, format!("Voice is told {list}, as {name} points to."));
+    let turn = look.a.turn_host();
+    let turn = Some(turn).filter(|t| voice.reached.contains(t));
+    if let Some((name, ip)) = turn.and_then(|t| leads_to(&t).map(|ip| (t, ip))) {
+        return if told.contains(&ip) {
+            Check::ok(ID, format!("Voice is told {list}, and {name} leads here."))
+        } else {
+            Check::problem(
+                ID,
+                format!(
+                    "Voice is told {list}, but {name} leads here at {ip}: the address has changed."
+                ),
+                change(&ip.to_string()),
+            )
+        };
     }
+    // The web names lead here only without another machine in between.
+    let led = web
+        .reached
+        .iter()
+        .find(|name| look.has_proxy_here() && leads_to(name).is_some_and(|ip| told.contains(&ip)));
+    if let Some(name) = led {
+        return Check::ok(ID, format!("Voice is told {list}, and {name} leads here."));
+    }
+    let by_name = look
+        .a
+        .voice
+        .public_ips
+        .iter()
+        .find(|n| n.parse::<Ipv4Addr>().is_err());
     Check::unknown(
         ID,
         format!("Voice is told {list}. Whether that is still your public address is not known."),
-        format!(
-            "Compare it with what your router shows. If it changed: {}",
-            change("<the new address>".to_owned())
-        ),
+        match by_name {
+            Some(name) => format!(
+                "Compare it with the address your router shows for its internet side. If it \
+                 differs, what keeps {name} up to date does not work."
+            ),
+            None => format!(
+                "Compare it with the address your router shows for its internet side. If it \
+                 changed: {}",
+                change("<the new address>")
+            ),
+        },
     )
 }
 
@@ -189,20 +210,32 @@ fn turn(look: &Look<'_>, all: &mut Asked) -> Check {
                     ),
                 );
             }
-            Err(stun::Refused::Code(code)) => {
+            Err(stun::Refused::Code(code @ (401 | 441))) => {
                 return Check::problem(
                     ID,
                     format!("TURN refuses the credentials Harmony would give (error {code})."),
                     format!(
                         "It runs with another secret or another configuration than the files \
-                         have: {} up -d --force-recreate coturn harmony",
+                         have: {} up -d --force-recreate coturn {}",
+                        look.compose(),
+                        look.a.harmony_service()
+                    ),
+                );
+            }
+            Err(stun::Refused::Code(code)) => {
+                return Check::unknown(
+                    ID,
+                    format!("TURN answers, but gives no relay now (error {code})."),
+                    format!(
+                        "Error 486 means too many calls at once: try again later. Otherwise the \
+                         reason is in: {} logs coturn",
                         look.compose()
-                    )
-                    .replace("harmony", &look.a.harmony_service()),
+                    ),
                 );
             }
         }
     }
+    all.alive = true;
     if credentials.is_none() {
         return Check::unknown(
             ID,
@@ -220,27 +253,43 @@ fn turn(look: &Look<'_>, all: &mut Asked) -> Check {
         );
     };
     all.about.push((name.clone(), ID));
-    if answers(look, public, Protocol::Udp, None).is_ok() {
-        all.reached.insert(name.clone());
-        return Check::ok(
+    // With the credentials: only ours takes them.
+    match answers(look, public, Protocol::Udp, credentials.as_ref()) {
+        Ok(()) => {
+            all.reached.insert(name.clone());
+            let itself = if look.is_own(&name) {
+                " (Asked from the machine itself.)"
+            } else {
+                ""
+            };
+            Check::ok(
+                ID,
+                format!("TURN relays with Harmony's credentials, and answers on {name}.{itself}"),
+            )
+        }
+        Err(stun::Refused::Code(code)) => Check::unknown(
             ID,
-            format!("TURN relays with Harmony's credentials, and answers on {name}."),
-        );
+            format!(
+                "TURN works on this machine, but what answers on {name} does not take Harmony's \
+                 credentials (error {code}): it may be another server."
+            ),
+            format!("See whether {name} points to your public address."),
+        ),
+        Err(stun::Refused::Silent(_)) => Check::unknown(
+            ID,
+            format!(
+                "TURN works on this machine, but {name} port {port} does not answer from here. \
+                 Many routers cannot send a machine back to itself, so this may be no fault."
+            ),
+            format!(
+                "Make a call with a phone on mobile data. If there is no sound, open port {port}, \
+                 TCP and UDP, in the router and the firewall."
+            ),
+        ),
     }
-    Check::unknown(
-        ID,
-        format!(
-            "TURN works on this machine, but {name} port {port} does not answer from here. Many \
-             routers cannot send a machine back to itself, so this may be no fault."
-        ),
-        format!(
-            "Make a call with a phone on mobile data. If there is no sound, open port {port}, TCP \
-             and UDP, in the router and the firewall."
-        ),
-    )
 }
 
-fn turns(look: &Look<'_>) -> Check {
+fn turns(look: &Look<'_>, all: &mut Asked) -> Check {
     const ID: &str = "voice.turns";
     if !look.a.has_turns() {
         return Check::note(
@@ -253,16 +302,24 @@ fn turns(look: &Look<'_>) -> Check {
         return stopped(ID, "coturn");
     }
     let (port, name) = (look.a.voice.turns_port, look.a.turn_host());
-    let fix = format!(
-        "coturn takes the certificate over from data/coturn/turn.pem: {} logs coturn",
-        look.compose()
-    );
+    let fix = match look.a.certificate() {
+        Certificate::Files { .. } => format!(
+            "coturn gets a copy of your certificate: {0} logs turn-certificate, and {0} logs \
+             coturn",
+            look.compose()
+        ),
+        _ => format!(
+            "coturn gets its certificate from Caddy: {0} logs caddy, and {0} logs coturn",
+            look.compose()
+        ),
+    };
     let local = SocketAddr::from((HERE, port));
     match look.sources.http.certificate(local, &name) {
         Ok(validity) => {
             let now = look.sources.clock.now();
             let time = left(validity.1, now);
             if overdue(validity, now) {
+                all.dated.push(ID);
                 Check::problem(
                     ID,
                     format!("The certificate of TURN ends in {time}: it is not renewed."),
@@ -275,11 +332,16 @@ fn turns(look: &Look<'_>) -> Check {
                 )
             }
         }
-        Err(Failure::Certificate(why)) => Check::problem(
-            ID,
-            format!("The certificate of TURN over TLS is not accepted: {why}."),
-            fix,
-        ),
+        Err(Failure::Certificate(rejected, why)) => {
+            if rejected == Rejected::Time {
+                all.dated.push(ID);
+            }
+            Check::problem(
+                ID,
+                format!("The certificate of TURN over TLS is not accepted: {why}."),
+                fix,
+            )
+        }
         Err(Failure::Connect(e) | Failure::Other(e)) => Check::problem(
             ID,
             format!("No TLS answers on port {port} of this machine ({e})."),

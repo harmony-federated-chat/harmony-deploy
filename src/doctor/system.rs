@@ -4,17 +4,19 @@
 //! The sources of this machine.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
+use super::http::Timed;
 use super::sources::*;
 use crate::net;
-use crate::ops::{Context, engine::Engine};
+use crate::ops::{Context, engine::Engine, engine::TOO_LONG};
 
 /// The system's resolver, so what this machine gets. `pinned` names have their own answers.
 pub struct Resolver {
@@ -32,8 +34,19 @@ impl Dns for Resolver {
         if !pinned.is_empty() {
             return Ok(pinned);
         }
-        let found = (name, 0).to_socket_addrs().map_err(|e| e.to_string())?;
-        let mut all: Vec<_> = found.map(|a| a.ip()).collect();
+        // The system's own limit is long, and there is no way to give it another.
+        let (answer, found) = mpsc::channel();
+        let asked = name.to_owned();
+        std::thread::spawn(move || {
+            let found = (asked.as_str(), 0).to_socket_addrs();
+            let found = found.map(|all| all.map(|a| a.ip()).collect());
+            // Nobody waits for a late one.
+            let _ = answer.send(found);
+        });
+        let found = found
+            .recv_timeout(DNS_LIMIT)
+            .map_err(|_| "DNS took too long".to_owned())?;
+        let mut all: Vec<_> = found.map_err(|e| e.to_string())?;
         all.sort();
         all.dedup();
         if all.is_empty() {
@@ -42,6 +55,8 @@ impl Dns for Resolver {
         Ok(all)
     }
 }
+
+const DNS_LIMIT: Duration = Duration::from_secs(8);
 
 pub struct Sockets;
 
@@ -66,7 +81,7 @@ impl Channel for Udp {
     }
 }
 
-struct Tcp(TcpStream);
+struct Tcp(Timed);
 
 impl Channel for Tcp {
     fn exchange(&mut self, message: &[u8]) -> Result<Vec<u8>, String> {
@@ -82,6 +97,20 @@ impl Channel for Tcp {
 }
 
 impl Wire for Sockets {
+    fn held(&self, to: SocketAddr) -> Result<(), String> {
+        let text = |e: std::io::Error| e.to_string();
+        let mut stream = TcpStream::connect_timeout(&to, Duration::from_secs(3)).map_err(text)?;
+        let wait = Some(Duration::from_millis(700));
+        stream.set_read_timeout(wait).map_err(text)?;
+        match stream.read(&mut [0]) {
+            Ok(0) => Err("the connection ends at once".to_owned()),
+            Err(e) if !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                Err(text(e))
+            }
+            _ => Ok(()),
+        }
+    }
+
     fn open(&self, to: SocketAddr, protocol: Protocol) -> Result<Box<dyn Channel>, String> {
         let text = |e: std::io::Error| e.to_string();
         let wait = Some(Duration::from_secs(1));
@@ -99,9 +128,8 @@ impl Wire for Sockets {
             Protocol::Tcp => {
                 let stream =
                     TcpStream::connect_timeout(&to, Duration::from_secs(3)).map_err(text)?;
-                stream.set_read_timeout(wait).map_err(text)?;
-                stream.set_write_timeout(wait).map_err(text)?;
-                Ok(Box::new(Tcp(stream)))
+                let until = Instant::now() + Duration::from_secs(4);
+                Ok(Box::new(Tcp(Timed::new(stream, until))))
             }
         }
     }
@@ -126,7 +154,12 @@ impl Host for System {
         v6.lines()
             .filter_map(|l| u128::from_str_radix(l.split(' ').next()?, 16).ok())
             .map(|n| IpAddr::V6(Ipv6Addr::from(n)))
-            .chain(net::public_ip().map(IpAddr::V4))
+            .chain(
+                own_v4(&fs::read_to_string("/proc/net/fib_trie").unwrap_or_default())
+                    .into_iter()
+                    .chain(net::public_ip())
+                    .map(IpAddr::V4),
+            )
             .collect()
     }
 
@@ -165,17 +198,38 @@ impl Host for System {
     }
 }
 
+/// The machine's own addresses in the kernel's table of routes: each is a line, and the next one
+/// says `/32 host LOCAL`.
+fn own_v4(table: &str) -> Vec<Ipv4Addr> {
+    let lines: Vec<_> = table.lines().map(str::trim).collect();
+    let mut all: Vec<_> = lines
+        .windows(2)
+        .filter(|w| w[1] == "/32 host LOCAL")
+        .filter_map(|w| w[0].strip_prefix("|-- ")?.parse().ok())
+        .collect();
+    all.sort();
+    all.dedup();
+    all
+}
+
 static NEVER: AtomicBool = AtomicBool::new(false);
 const LIMIT: Duration = Duration::from_secs(12);
+/// For each engine to say whether it has the stack.
+const CHOICE: Duration = Duration::from_secs(8);
 
 /// docker or podman.
 pub struct Containers<'a> {
     engine: Result<Engine<'a>, String>,
+    until: Instant,
+    /// What it said when it did not answer in time. It is not asked again: the rest needs the
+    /// time.
+    hangs: Mutex<Option<String>>,
 }
 
 impl<'a> Containers<'a> {
-    /// `program`, or the one that has the stack called `project`.
-    pub fn new(program: Option<&'a str>, project: &str) -> Self {
+    /// `program`, or the one that has the stack called `project`. After `until` it is not asked
+    /// any more.
+    pub fn new(program: Option<&'a str>, project: &str, until: Instant) -> Self {
         let cx = Context {
             engine: program,
             cancel: &NEVER,
@@ -183,7 +237,9 @@ impl<'a> Containers<'a> {
             patience: LIMIT,
         };
         Self {
-            engine: Engine::with_project(&cx, project).map_err(|e| e.0),
+            engine: Engine::with_project_within(&cx, project, CHOICE).map_err(|e| e.0),
+            until,
+            hangs: Mutex::new(None),
         }
     }
 
@@ -192,8 +248,26 @@ impl<'a> Containers<'a> {
     }
 
     fn ask(&self, args: &[&str]) -> Result<String, String> {
-        let call = self.engine()?.call(args).limit(LIMIT);
-        call.output().map_err(|e| e.0)
+        let hangs = || self.hangs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(e) = &*hangs() {
+            return Err(e.clone());
+        }
+        let call = self.engine()?.call(args).limit(self.limit()?);
+        let answer = call.output().map_err(|e| e.0);
+        if let Err(e) = &answer
+            && e.contains(TOO_LONG)
+        {
+            *hangs() = Some(e.clone());
+        }
+        answer
+    }
+
+    fn limit(&self) -> Result<Duration, String> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("it took too long".to_owned());
+        }
+        Ok(left.min(LIMIT))
     }
 }
 
@@ -222,16 +296,30 @@ impl Runtime for Containers<'_> {
     }
 
     fn log(&self, container: &str) -> String {
-        let Ok(engine) = self.engine() else {
+        let (Ok(engine), Ok(limit)) = (self.engine(), self.limit()) else {
             return String::new();
         };
         let mut out = Vec::new();
         let call = engine.call(&["logs", "--tail", "60", container]);
         let said = call
-            .limit(LIMIT)
+            .limit(limit)
             .run(&mut std::io::empty(), &mut out)
             .unwrap_or_default();
         String::from_utf8_lossy(&out).into_owned() + &said
+    }
+
+    fn storage(&self) -> Option<PathBuf> {
+        let what = match self.engine().ok()?.is_podman() {
+            true => "{{.Store.GraphRoot}}",
+            false => "{{.DockerRootDir}}",
+        };
+        let folder = self.ask(&["info", "-f", what]).ok()?;
+        Some(PathBuf::from(folder.trim())).filter(|f| f.is_absolute())
+    }
+
+    fn volumes(&self) -> Result<Vec<String>, String> {
+        let list = self.ask(&["volume", "ls", "-q"])?;
+        Ok(list.lines().map(|l| l.trim().to_owned()).collect())
     }
 }
 
@@ -242,6 +330,13 @@ fn inspected(json: &str) -> Result<Vec<Container>, String> {
     let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
     Ok(all
         .iter()
+        // What `compose run` started has the name of the service too.
+        .filter(|c| {
+            let once = &c["Config"]["Labels"]["com.docker.compose.oneoff"];
+            !once
+                .as_str()
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        })
         .map(|c| {
             let labels = &c["Config"]["Labels"];
             let bindings = c["HostConfig"]["PortBindings"].as_object();
@@ -252,6 +347,7 @@ fn inspected(json: &str) -> Result<Vec<Container>, String> {
                 health: text(&c["State"]["Health"]["Status"]),
                 restarts: c["RestartCount"].as_u64().unwrap_or(0),
                 exit_code: c["State"]["ExitCode"].as_i64().unwrap_or(0),
+                out_of_memory: c["State"]["OOMKilled"].as_bool().unwrap_or(false),
                 folder: text(&labels["com.docker.compose.project.working_dir"]),
                 bindings: bindings
                     .into_iter()
@@ -300,5 +396,41 @@ mod tests {
         );
         assert!(c.bindings.iter().any(|b| b.host_ip == "127.0.0.1"));
         assert!(inspected("nothing").is_err());
+    }
+
+    #[test]
+    fn a_container_of_compose_run_is_not_the_service() {
+        let one = |once: &str| {
+            format!(
+                r#"[{{"State":{{"OOMKilled":true}},"Config":{{"Labels":{{
+                "com.docker.compose.service":"harmony","com.docker.compose.oneoff":"{once}"}}}}}}]"#
+            )
+        };
+        assert!(inspected(&one("True")).unwrap().is_empty());
+        assert!(inspected(&one("False")).unwrap()[0].out_of_memory);
+    }
+
+    #[test]
+    fn own_addresses() {
+        let table = "Local:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 192.0.2.0\n        /24 link UNICAST\n\
+                     \x20    |-- 192.0.2.7\n        /32 host LOCAL\n     |-- 192.0.2.255\n\
+                     \x20       /32 link BROADCAST\n";
+        assert_eq!(own_v4(table), [Ipv4Addr::new(192, 0, 2, 7)]);
+    }
+
+    #[test]
+    fn a_connection_that_ends_at_once() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            drop(listener.accept());
+            let kept = listener.accept();
+            std::thread::sleep(Duration::from_secs(1));
+            drop(kept);
+        });
+        assert!(Sockets.held(to).is_err());
+        assert!(Sockets.held(to).is_ok());
+        server.join().unwrap();
+        assert!(Sockets.held(to).is_err());
     }
 }

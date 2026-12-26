@@ -33,6 +33,8 @@ tar = { version = "0.4", default-features = false }
 toml = "1"
 
 [dev-dependencies]
+# For a look as another user.
+rustix = { version = "1", features = ["thread"] }
 tempfile = "3"
 
 [profile.release]

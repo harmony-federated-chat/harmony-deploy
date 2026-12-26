@@ -7,13 +7,13 @@ use std::fs;
 use std::net::SocketAddr;
 
 use super::sources::{Container, Protocol, Request};
-use super::{Check, Look, Status, http};
+use super::{Check, Look, Status, http, text};
 use crate::ops::size;
-use crate::{plan, render, secrets};
+use crate::{plan, render};
 
-/// Whose time the clock is compared with: the certificate authority, which a server with the
-/// bundled Caddy talks to anyway. Nothing about the server is sent.
-const TIME: &str = "acme-v02.api.letsencrypt.org";
+/// Whose time the clock is compared with: the registry of docker.io, from which the engine gets
+/// PostgreSQL in every setup. Nothing about the server is sent.
+const TIME: &str = "registry-1.docker.io";
 
 /// Causes before what depends on them.
 const ORDER: [&str; 4] = ["postgres", "pocket-id", "harmony", "coturn"];
@@ -47,24 +47,26 @@ fn services(look: &Look<'_>) -> Vec<(String, String)> {
     all
 }
 
+/// The lines of its log that tell of an error. One that ended by itself with an error may have
+/// said why in its own way: then the last line counts.
 fn said(look: &Look<'_>, container: &Container) -> String {
-    let log = look.sources.engine.log(&container.id);
+    // Without .env it is not known what is secret.
+    if !look.env_readable {
+        return String::new();
+    }
+    let log = text::plain(&look.sources.engine.log(&container.id));
     let lines: Vec<_> = log.lines().filter(|l| !l.trim().is_empty()).collect();
-    let loud = |l: &&&str| {
-        let l = l.to_lowercase();
-        // Whole words: `error_code=not_found` in a line about a request is none.
-        l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .any(|w| matches!(w, "error" | "err" | "fatal" | "ftl" | "panic" | "panicked"))
-    };
-    let mut chosen: Vec<_> = lines.iter().filter(loud).collect();
-    if chosen.is_empty() {
-        chosen = lines.iter().collect();
+    let mut chosen: Vec<_> = lines.iter().filter(|l| text::is_loud(l)).collect();
+    if chosen.is_empty() && container.state != "running" && container.exit_code != 0 {
+        chosen.extend(lines.last());
     }
     let last: Vec<String> = chosen
         .iter()
         .skip(chosen.len().saturating_sub(3))
+        // First without the secrets, then short: half a secret is not found.
         .map(|l| {
-            secrets::redact(l, "")
+            look.hidden
+                .hide_line(l)
                 .trim_end()
                 .chars()
                 .take(200)
@@ -113,12 +115,15 @@ pub(super) fn checks(look: &mut Look<'_>) -> Vec<Check> {
             return all;
         }
     };
-    let real = |p: &std::path::Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
-    let dir = real(look.dir);
+    let real = |p: &str| fs::canonicalize(p).unwrap_or_else(|_| p.into());
+    let dir = fs::canonicalize(look.dir).unwrap_or_else(|_| look.dir.to_owned());
+    // A program such as Portainer starts it from a copy elsewhere, and .env says where this is.
+    let told = look.env.get(render::STACK_DIR);
+    let is_told = told.is_some_and(|d| !d.is_empty() && real(d) == dir);
     let mut all = Vec::new();
     let other = containers
         .iter()
-        .find(|c| !c.folder.is_empty() && real(std::path::Path::new(&c.folder)) != dir);
+        .find(|c| !is_told && !c.folder.is_empty() && real(&c.folder) != dir);
     all.push(match other {
         Some(other) => Check::problem(
             "services.engine",
@@ -138,6 +143,7 @@ pub(super) fn checks(look: &mut Look<'_>) -> Vec<Check> {
         let container = containers.iter().find(|c| c.service == *service);
         let up = format!("{} up -d", look.compose());
         let logs = format!("{} logs {service}", look.compose());
+        let waits = container.is_some_and(|c| c.state == "created") && !look.starting.is_empty();
         let check = match container {
             None => Check::problem(
                 &check_id,
@@ -151,6 +157,24 @@ pub(super) fn checks(look: &mut Look<'_>) -> Vec<Check> {
                     said(look, c)
                 ),
                 format!("Read all of it with: {logs}"),
+            ),
+            Some(_) if waits => {
+                let first: Vec<_> = look.starting.iter().map(String::as_str).collect();
+                Check::note(
+                    &check_id,
+                    format!("{service} waits for {}.", first.join(", ")),
+                    "Run doctor again in a minute.",
+                )
+            }
+            Some(c) if c.out_of_memory && c.state != "running" => Check::problem(
+                &check_id,
+                format!("{service} was stopped because the memory ran out."),
+                format!("Stop something else, or give the machine more memory. Then: {up}"),
+            ),
+            Some(c) if c.state != "running" && matches!(c.exit_code, 0 | 143) => Check::problem(
+                &check_id,
+                format!("{service} was stopped, by somebody or by the system."),
+                up,
             ),
             Some(c) if c.state != "running" => Check::problem(
                 &check_id,
@@ -183,7 +207,9 @@ pub(super) fn checks(look: &mut Look<'_>) -> Vec<Check> {
             Some(_) => Check::ok(&check_id, format!("{service} runs.")),
         };
         all.push(check);
-        if container.is_none_or(|c| c.state != "running" || c.health == "unhealthy") {
+        if waits {
+            look.starting.insert(id.clone());
+        } else if container.is_none_or(|c| c.state != "running" || c.health == "unhealthy") {
             look.down.insert(id.clone());
         } else if container.is_some_and(|c| c.health == "starting") {
             look.starting.insert(id.clone());
@@ -200,7 +226,7 @@ pub(super) fn checks(look: &mut Look<'_>) -> Vec<Check> {
             .find(|c| c.id == "services.harmony" && c.status == Status::Problem)
     {
         harmony.message = format!(
-            "Harmony does not work, probably because {} does not.",
+            "Harmony does not work, probably because of {}.",
             needs.join(" and ")
         );
         harmony.fix = Some("Solve that first.".to_owned());
@@ -218,12 +244,17 @@ fn clock(look: &Look<'_>) -> Check {
     let by_hand = "Compare it by hand: date -u. timedatectl shows whether it is set from the \
                    network.";
     let to = look.sources.dns.lookup(TIME).unwrap_or_default();
+    // In the clear: with a wrong clock no certificate is good.
     let answer = look.sources.http.request(&Request {
-        https: true,
+        https: false,
         host: TIME.to_owned(),
-        to: to.iter().map(|ip| SocketAddr::new(*ip, 443)).collect(),
+        to: to
+            .iter()
+            .take(4)
+            .map(|ip| SocketAddr::new(*ip, 80))
+            .collect(),
         method: "GET",
-        path: "/directory".to_owned(),
+        path: "/v2/".to_owned(),
         headers: Vec::new(),
         body: String::new(),
     });
@@ -235,10 +266,11 @@ fn clock(look: &Look<'_>) -> Check {
         return Check::unknown(ID, "The clock could not be compared with another.", by_hand);
     };
     let off = now.abs_diff(there);
-    let by = if off < 120 {
-        format!("{off} seconds")
-    } else {
-        format!("{} minutes", off / 60)
+    let by = match off {
+        0..120 => format!("{off} seconds"),
+        120..7200 => format!("{} minutes", off / 60),
+        7200..172_800 => format!("{} hours", off / 3600),
+        _ => format!("{} days", off / 86_400),
     };
     let way = if now > there { "ahead" } else { "behind" };
     let fix = "Set it from the network: sudo timedatectl set-ntp true";
