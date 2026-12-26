@@ -52,7 +52,9 @@ fn said(look: &Look<'_>, container: &Container) -> String {
     let lines: Vec<_> = log.lines().filter(|l| !l.trim().is_empty()).collect();
     let loud = |l: &&&str| {
         let l = l.to_lowercase();
-        ["error", "fatal", "panic"].iter().any(|w| l.contains(w))
+        // Whole words: `error_code=not_found` in a line about a request is none.
+        l.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .any(|w| matches!(w, "error" | "err" | "fatal" | "ftl" | "panic" | "panicked"))
     };
     let mut chosen: Vec<_> = lines.iter().filter(loud).collect();
     if chosen.is_empty() {
@@ -85,12 +87,22 @@ pub(super) fn checks(look: &mut Look<'_>) -> Vec<Check> {
     let containers = match containers {
         Ok(c) => c,
         Err(e) => {
-            let mut all = vec![Check::problem(
-                "services.engine",
-                format!("{} with compose cannot be used: {e}", engine.name()),
-                "Install it or start it. If your user may not use it, run doctor with sudo, and \
-                 give another engine with --engine.",
-            )];
+            let message = format!("{} with compose cannot be used: {e}", engine.name());
+            // Missing rights say nothing about the server.
+            let engine_check = if e.to_lowercase().contains("permission denied") {
+                Check::unknown(
+                    "services.engine",
+                    message,
+                    "Run doctor as the user who runs the stack, or with sudo.",
+                )
+            } else {
+                Check::problem(
+                    "services.engine",
+                    message,
+                    "Install it or start it, or give another engine with --engine.",
+                )
+            };
+            let mut all = vec![engine_check];
             all.extend(services.iter().map(|(id, _)| {
                 Check::unknown(
                     &format!("services.{id}"),
@@ -173,6 +185,8 @@ pub(super) fn checks(look: &mut Look<'_>) -> Vec<Check> {
         all.push(check);
         if container.is_none_or(|c| c.state != "running" || c.health == "unhealthy") {
             look.down.insert(id.clone());
+        } else if container.is_some_and(|c| c.health == "starting") {
+            look.starting.insert(id.clone());
         }
     }
     // Harmony needs the two others.

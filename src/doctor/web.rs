@@ -12,7 +12,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use serde_json::Value;
 
 use super::sources::{Failure, Protocol, Request, Response};
-use super::{Asked, Check, Look};
+use super::{Asked, Check, Look, left, overdue};
 use crate::proxy::Kind;
 
 const GATEWAY: &str = "/.p2/core/v1/gateway";
@@ -29,7 +29,7 @@ struct Answer {
 impl Answer {
     fn note(&self) -> &'static str {
         if self.local {
-            " (Checked on this machine: from here the public address does not answer.)"
+            " (Checked on this machine: from here the public address does not lead here.)"
         } else {
             ""
         }
@@ -65,18 +65,25 @@ fn ask(
         body: body.to_owned(),
     };
     let result = look.sources.http.request(&request);
-    if matches!(result, Err(Failure::Connect(_))) && look.a.proxy.is_caddy() {
-        let proxy = &look.a.proxy;
-        let port = if https {
+    let proxy = &look.a.proxy;
+    if let Err(failure) = &result
+        && matches!(proxy.kind, Kind::Caddy | Kind::Host)
+    {
+        // The proxy is on this machine: it can be asked here. From inside, a router may not
+        // send the public address back, or answer for it itself.
+        let own = if https {
             proxy.https_port
         } else {
             proxy.http_port
         };
-        request.to = vec![SocketAddr::new(HERE, port.unwrap_or(443))];
-        return Some(Answer {
-            result: look.sources.http.request(&request),
-            local: true,
-        });
+        request.to = vec![SocketAddr::new(HERE, own.unwrap_or(port))];
+        let local = look.sources.http.request(&request);
+        if local.is_ok() || (proxy.is_caddy() && matches!(failure, Failure::Connect(_))) {
+            return Some(Answer {
+                result: local,
+                local: true,
+            });
+        }
     }
     Some(Answer {
         result,
@@ -232,10 +239,13 @@ fn certificate(look: &Look<'_>, answers: &[(&str, &Option<Answer>)]) -> Check {
             look.compose()
         )
     } else {
-        "Look at the certificates of your proxy or tunnel.".to_owned()
+        "Look at the certificates of your proxy or tunnel. From inside the proxy's network a \
+         router may answer in its place: check from a phone on mobile data."
+            .to_owned()
     };
     let now = look.sources.clock.now();
-    let mut shortest: Option<(u64, &str)> = None;
+    // The one that ends first, or one that is overdue.
+    let mut shortest: Option<(bool, u64, &str)> = None;
     let mut local = "";
     for (name, answer) in answers {
         let Some(answer) = answer else { continue };
@@ -248,10 +258,10 @@ fn certificate(look: &Look<'_>, answers: &[(&str, &Option<Answer>)]) -> Check {
                 );
             }
             Ok(r) => {
-                if let Some(end) = r.not_after {
-                    let days = end.saturating_sub(now) / 86_400;
-                    if shortest.is_none_or(|(least, _)| days < least) {
-                        shortest = Some((days, name));
+                if let Some(validity) = r.validity {
+                    let this = (overdue(validity, now), validity.1, *name);
+                    if shortest.is_none_or(|(late, end, _)| (!this.0, this.1) < (!late, end)) {
+                        shortest = Some(this);
                         local = answer.note();
                     }
                 }
@@ -265,16 +275,20 @@ fn certificate(look: &Look<'_>, answers: &[(&str, &Option<Answer>)]) -> Check {
             "No certificate could be seen from here.",
             format!("{PHONE} https://{}", look.a.web_host()),
         ),
-        Some((days, name)) if days < 14 => Check::problem(
+        Some((true, end, name)) => Check::problem(
             ID,
             format!(
-                "The certificate of {name} ends in {days} days: it is not being renewed.{local}"
+                "The certificate of {name} ends in {}: it is not being renewed.{local}",
+                left(end, now)
             ),
             fix,
         ),
-        Some((days, _)) => Check::ok(
+        Some((false, end, _)) => Check::ok(
             ID,
-            format!("The certificates are valid for at least {days} more days.{local}"),
+            format!(
+                "The certificates are valid for at least {} more.{local}",
+                left(end, now)
+            ),
         ),
     }
 }

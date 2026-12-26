@@ -227,6 +227,32 @@ A tag such as `main` moves, so `init --up` and `upgrade` write down the exact ve
 (`...:main@sha256:...`), and it changes only with `upgrade`. When an image cannot be fetched because its registry wants a
 login, the output has the command.
 
+## When something does not work
+
+```sh
+harmony-deploy doctor --dir /opt/stacks/harmony
+```
+
+`doctor` checks the folder, the containers, the machine, the DNS records, the web side through
+your public names, and voice. It starts at the causes, so deal with the first problem first.
+It only looks: nothing is changed, and no secrets are printed (read the log lines it quotes
+before you post them somewhere).
+
+Each result is `ok`, `note` (worth knowing), `PROBLEM`, or `not checked`. The last one means
+that it cannot be told from here, not that something is wrong. From your own network it often
+cannot be known whether the internet reaches a port: many routers cannot send a machine back to
+itself. Check with a phone on mobile data then: open `https://chat.example.org/readyz` and make
+a call. A faked visitor address cannot be tested without a login, so with your own proxy that
+is not checked either.
+
+Run it as the user who runs the stack (with `sudo` if that is root), with the program on the
+machine itself, not the container image. For a certificate authority of your own, add
+`--ca root.pem`. `--json` prints the results for programs. The exit code is 0 without problems,
+1 with problems, and 2 when it could not look at all.
+
+Who it talks to: your own names, the engine, and, to compare the clock,
+`acme-v02.api.letsencrypt.org` (the time in its answer; nothing about your server is sent).
+
 ## Files
 
 | In the stack's folder | |
@@ -294,6 +320,9 @@ when it points to this machine, docker gives all visitors over IPv6 one address 
   from `make image`. The folder has to exist. It writes the files; start the server yourself.
 
 ## Development
+
+`make smoke-doctor` starts a real stack and runs `doctor` on it, healthy and with one fault at a
+time (`scripts/smoke-doctor.sh`).
 
 Only podman is needed; the toolchain is in the `Containerfile`.
 

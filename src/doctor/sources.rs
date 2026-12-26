@@ -30,8 +30,8 @@ pub struct Response {
     /// Names in lower case.
     pub headers: Vec<(String, String)>,
     pub body: String,
-    /// When the certificate ends, in seconds since 1970. Only with HTTPS.
-    pub not_after: Option<u64>,
+    /// From when to when the certificate is valid, in seconds since 1970. Only with HTTPS.
+    pub validity: Option<(u64, u64)>,
 }
 
 impl Response {
@@ -55,8 +55,8 @@ pub enum Failure {
 
 pub trait Http: Sync {
     fn request(&self, request: &Request) -> Result<Response, Failure>;
-    /// The end of the certificate that `to` shows for `name`, in seconds since 1970.
-    fn certificate(&self, to: SocketAddr, name: &str) -> Result<u64, Failure>;
+    /// The validity of the certificate that `to` shows for `name`.
+    fn certificate(&self, to: SocketAddr, name: &str) -> Result<(u64, u64), Failure>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

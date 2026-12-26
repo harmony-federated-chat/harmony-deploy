@@ -10,6 +10,8 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde_json::Value;
+
 use super::sources::*;
 use crate::net;
 use crate::ops::{Context, engine::Engine};
@@ -213,15 +215,10 @@ impl Runtime for Containers<'_> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let format = "{{.Id}}|{{index .Config.Labels \"com.docker.compose.service\"}}|\
-            {{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}|\
-            {{.RestartCount}}|{{.State.ExitCode}}|\
-            {{index .Config.Labels \"com.docker.compose.project.working_dir\"}}|\
-            {{range $p, $b := .HostConfig.PortBindings}}{{range $b}}\
-            {{$p}}={{.HostIp}}={{.HostPort}};{{end}}{{end}}";
-        let mut args = vec!["inspect", "-f", format];
+        // As JSON: what a template can say about a missing health check differs between engines.
+        let mut args = vec!["inspect"];
         args.extend(&ids);
-        Ok(self.ask(&args)?.lines().filter_map(container).collect())
+        inspected(&self.ask(&args)?)
     }
 
     fn log(&self, container: &str) -> String {
@@ -238,35 +235,45 @@ impl Runtime for Containers<'_> {
     }
 }
 
-/// One line of `inspect`, as `containers` asks for it.
-fn container(line: &str) -> Option<Container> {
-    let mut f = line.split('|');
-    let mut next = || f.next().map(str::to_owned);
-    Some(Container {
-        id: next()?,
-        service: next()?,
-        state: next()?,
-        health: next()?,
-        restarts: next()?.parse().unwrap_or(0),
-        exit_code: next()?.parse().unwrap_or(0),
-        folder: next()?,
-        bindings: next()?
-            .split(';')
-            .filter_map(|b| {
-                let mut b = b.split('=');
-                let (port, protocol) = b.next()?.split_once('/')?;
-                Some(Binding {
-                    port: port.parse().ok()?,
-                    protocol: match protocol {
-                        "udp" => Protocol::Udp,
-                        _ => Protocol::Tcp,
-                    },
-                    host_ip: b.next()?.to_owned(),
-                    host_port: b.next()?.parse().ok()?,
-                })
-            })
-            .collect(),
-    })
+/// What `inspect` says about containers. Only what is needed is kept: it has their secrets too.
+fn inspected(json: &str) -> Result<Vec<Container>, String> {
+    let all: Vec<Value> =
+        serde_json::from_str(json).map_err(|_| "inspect gave no readable answer".to_owned())?;
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+    Ok(all
+        .iter()
+        .map(|c| {
+            let labels = &c["Config"]["Labels"];
+            let bindings = c["HostConfig"]["PortBindings"].as_object();
+            Container {
+                id: text(&c["Id"]),
+                service: text(&labels["com.docker.compose.service"]),
+                state: text(&c["State"]["Status"]),
+                health: text(&c["State"]["Health"]["Status"]),
+                restarts: c["RestartCount"].as_u64().unwrap_or(0),
+                exit_code: c["State"]["ExitCode"].as_i64().unwrap_or(0),
+                folder: text(&labels["com.docker.compose.project.working_dir"]),
+                bindings: bindings
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|(port, at)| {
+                        at.as_array().into_iter().flatten().filter_map(move |at| {
+                            let (port, protocol) = port.split_once('/')?;
+                            Some(Binding {
+                                port: port.parse().ok()?,
+                                protocol: match protocol {
+                                    "udp" => Protocol::Udp,
+                                    _ => Protocol::Tcp,
+                                },
+                                host_ip: text(&at["HostIp"]),
+                                host_port: at["HostPort"].as_str()?.parse().ok()?,
+                            })
+                        })
+                    })
+                    .collect(),
+            }
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -274,14 +281,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_line_of_inspect() {
-        let c = container(
-            "ab|harmony|running|healthy|2|0|/srv/chat|7882/udp==7882;8080/tcp=127.0.0.1=8080;",
+    fn what_inspect_says() {
+        let all = inspected(
+            r#"[{"Id":"ab","RestartCount":2,"State":{"Status":"running","ExitCode":0},
+            "Config":{"Labels":{"com.docker.compose.service":"harmony"}},
+            "HostConfig":{"PortBindings":{"7882/udp":[{"HostIp":"","HostPort":"7882"}],
+            "8080/tcp":[{"HostIp":"127.0.0.1","HostPort":"8080"}]}}}]"#,
         )
         .unwrap();
+        let c = &all[0];
         assert_eq!((c.service.as_str(), c.restarts), ("harmony", 2));
+        assert_eq!(c.health, "");
         assert_eq!(c.bindings.len(), 2);
-        assert_eq!(c.bindings[1].host_ip, "127.0.0.1");
-        assert_eq!(c.bindings[0].protocol, Protocol::Udp);
+        assert!(
+            c.bindings
+                .iter()
+                .any(|b| b.protocol == Protocol::Udp && b.host_port == 7882)
+        );
+        assert!(c.bindings.iter().any(|b| b.host_ip == "127.0.0.1"));
+        assert!(inspected("nothing").is_err());
     }
 }

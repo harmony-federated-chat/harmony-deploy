@@ -77,12 +77,8 @@ impl Client {
         Err(Failure::Connect(last))
     }
 
-    /// A connection with TLS whose certificate is good for `name`, and when that one ends.
-    fn tls(
-        &self,
-        mut stream: TcpStream,
-        name: &str,
-    ) -> Result<(StreamOwned<ClientConnection, TcpStream>, Option<u64>), Failure> {
+    /// A connection with TLS whose certificate is good for `name`, and that one's validity.
+    fn tls(&self, mut stream: TcpStream, name: &str) -> Result<Secured, Failure> {
         let other = |e: String| Failure::Other(e);
         let name = ServerName::try_from(name.to_owned()).map_err(|e| other(e.to_string()))?;
         let mut tls =
@@ -92,13 +88,15 @@ impl Client {
                 return Err(handshake_failure(&e));
             }
         }
-        let end = tls
+        let validity = tls
             .peer_certificates()
             .and_then(|c| c.first())
-            .and_then(|c| not_after(c));
-        Ok((StreamOwned::new(tls, stream), end))
+            .and_then(|c| validity(c));
+        Ok((StreamOwned::new(tls, stream), validity))
     }
 }
+
+type Secured = (StreamOwned<ClientConnection, TcpStream>, Option<(u64, u64)>);
 
 fn handshake_failure(e: &std::io::Error) -> Failure {
     match e.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>()) {
@@ -130,18 +128,18 @@ impl Http for Client {
         text += "\r\n";
         text += &r.body;
         if r.https {
-            let (mut tls, not_after) = self.tls(stream, &r.host)?;
+            let (mut tls, validity) = self.tls(stream, &r.host)?;
             let mut response = exchange(&mut tls, &text)?;
-            response.not_after = not_after;
+            response.validity = validity;
             Ok(response)
         } else {
             exchange(&mut { stream }, &text)
         }
     }
 
-    fn certificate(&self, to: SocketAddr, name: &str) -> Result<u64, Failure> {
-        let (_, end) = self.tls(self.connect(&[to])?, name)?;
-        end.ok_or_else(|| Failure::Other("the certificate cannot be read".into()))
+    fn certificate(&self, to: SocketAddr, name: &str) -> Result<(u64, u64), Failure> {
+        let (_, validity) = self.tls(self.connect(&[to])?, name)?;
+        validity.ok_or_else(|| Failure::Other("the certificate cannot be read".into()))
     }
 }
 
@@ -251,8 +249,8 @@ fn der(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     (rest.len() >= length).then(|| (tag, &rest[..length], &rest[length..]))
 }
 
-/// When an X.509 certificate ends, in seconds since 1970.
-fn not_after(certificate: &[u8]) -> Option<u64> {
+/// From when to when an X.509 certificate is valid, in seconds since 1970.
+fn validity(certificate: &[u8]) -> Option<(u64, u64)> {
     let (_, certificate, _) = der(certificate)?;
     let (_, mut tbs, _) = der(certificate)?;
     // The version is optional.
@@ -264,8 +262,13 @@ fn not_after(certificate: &[u8]) -> Option<u64> {
         tbs = der(tbs)?.2;
     }
     let (_, validity, _) = der(tbs)?;
-    let (_, _, rest) = der(validity)?;
-    let (tag, time, _) = der(rest)?;
+    let (tag, from, rest) = der(validity)?;
+    let (end_tag, end, _) = der(rest)?;
+    Some((utc(tag, from)?, utc(end_tag, end)?))
+}
+
+/// A UTCTime or GeneralizedTime.
+fn utc(tag: u8, time: &[u8]) -> Option<u64> {
     let time = std::str::from_utf8(time).ok()?;
     let (year, rest) = match tag {
         0x17 => {
@@ -331,18 +334,18 @@ mod tests {
     #[test]
     fn end_of_a_certificate() {
         let empty = value(0x30, &[]);
-        let validity = [value(0x17, b"260101000000Z"), value(0x17, b"270115080000Z")].concat();
+        let times = [value(0x17, b"260101000000Z"), value(0x17, b"270115080000Z")].concat();
         let tbs = [
             value(0xa0, &[2, 1, 2]),
             value(2, &[1]),
             empty.clone(),
             empty,
-            value(0x30, &validity),
+            value(0x30, &times),
         ]
         .concat();
         let certificate = value(0x30, &value(0x30, &tbs));
-        assert_eq!(not_after(&certificate), Some(1_800_000_000));
-        assert_eq!(not_after(&certificate[..20]), None);
+        assert_eq!(validity(&certificate), Some((1_767_225_600, 1_800_000_000)));
+        assert_eq!(validity(&certificate[..20]), None);
     }
 
     #[test]

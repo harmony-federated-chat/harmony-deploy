@@ -118,6 +118,8 @@ struct Look<'a> {
     containers: Option<Vec<Container>>,
     /// Services that do not run, or are unhealthy.
     down: BTreeSet<String>,
+    /// Services that run, but are not ready yet.
+    starting: BTreeSet<String>,
     /// Every name and what it resolves to.
     addresses: BTreeMap<String, std::result::Result<Vec<IpAddr>, String>>,
 }
@@ -227,6 +229,7 @@ pub fn run(dir: &Path, sources: &Sources<'_>, progress: &(dyn Fn(Group) + Sync))
         sources: *sources,
         containers: None,
         down: BTreeSet::new(),
+        starting: BTreeSet::new(),
         addresses: BTreeMap::new(),
     };
     let mut checks = folder::checks(&look);
@@ -280,6 +283,10 @@ pub fn run(dir: &Path, sources: &Sources<'_>, progress: &(dyn Fn(Group) + Sync))
     checks.extend(web.checks);
     progress(Group::Voice);
     checks.extend(voice.checks);
+    wait_for_starting(&mut checks, &look.starting);
+    if look.containers.as_ref().is_some_and(Vec::is_empty) {
+        not_visible(&mut checks, !reached.is_empty());
+    }
     hide_secrets(&mut checks, &look.env);
     Ok(Report { checks })
 }
@@ -292,6 +299,53 @@ struct Asked {
     reached: BTreeSet<String>,
     /// Which check depends on which name.
     about: Vec<(String, &'static str)>,
+}
+
+/// What does not work while something is still starting may work in a minute.
+fn wait_for_starting(checks: &mut [Check], starting: &BTreeSet<String>) {
+    if starting.is_empty() {
+        return;
+    }
+    let names: Vec<_> = starting.iter().map(String::as_str).collect();
+    let waiting = [
+        "web.ready",
+        "web.discovery",
+        "web.signin",
+        "web.websocket",
+        "voice.media",
+        "voice.turn",
+        "voice.turns",
+    ];
+    for check in checks {
+        if check.status == Status::Problem && waiting.contains(&check.id.as_str()) {
+            check.status = Status::Unknown;
+            check.message = format!("{} (still starting: {})", check.message, names.join(", "));
+            check.fix = Some("Run doctor again in a minute.".to_owned());
+        }
+    }
+}
+
+/// Without any container: an engine shows only those of its own user. If the server answers
+/// all the same, they are there.
+fn not_visible(checks: &mut [Check], answers: bool) {
+    const HINT: &str = "If another user started the stack (root, for example), run doctor as \
+                        that one, or with sudo.";
+    for check in checks {
+        let about = check.id.starts_with("services.") || check.id == "machine.ports";
+        if !about || check.status != Status::Problem {
+            continue;
+        }
+        if answers {
+            check.status = Status::Unknown;
+            check.message = "The server answers, but this user's engine does not show its \
+                             containers."
+                .to_owned();
+            check.fix = Some(HINT.to_owned());
+        } else {
+            let fix = check.fix.take().unwrap_or_default();
+            check.fix = Some(format!("{fix}. {HINT}"));
+        }
+    }
 }
 
 /// The folder and its answers. Answers that cannot be read are a fault to report.
@@ -323,6 +377,22 @@ fn open(dir: &Path) -> Result<(PathBuf, std::result::Result<Answers, Check>)> {
     Ok((dir.to_owned(), answers))
 }
 
+/// Whether a certificate should have been renewed by now: less than a fifth of its time is
+/// left. Those who get them renew at a third, whether they last twelve hours or ninety days.
+fn overdue((from, to): (u64, u64), now: u64) -> bool {
+    to.saturating_sub(now) < to.saturating_sub(from) / 5
+}
+
+/// `3 days`, or `11 hours` when it is less than two days.
+fn left(to: u64, now: u64) -> String {
+    let seconds = to.saturating_sub(now);
+    if seconds < 2 * 86_400 {
+        format!("{} hours", seconds / 3600)
+    } else {
+        format!("{} days", seconds / 86_400)
+    }
+}
+
 /// No secret may be shown, wherever it came from.
 fn hide_secrets(checks: &mut [Check], env: &BTreeMap<String, String>) {
     let secrets: Vec<_> = secrets::ALL
@@ -334,15 +404,17 @@ fn hide_secrets(checks: &mut [Check], env: &BTreeMap<String, String>) {
         for secret in &secrets {
             *text = text.replace(secret.as_str(), "***");
         }
-        // Pocket ID's one-time sign-in links.
-        let mut from = 0;
-        while let Some(at) = text[from..].find("/lc/") {
-            let start = from + at + 4;
-            let end = text[start..]
-                .find(|c: char| !c.is_ascii_alphanumeric())
-                .map_or(text.len(), |n| start + n);
-            text.replace_range(start..end, "***");
-            from = start;
+        // Pocket ID's one-time sign-in links, and what looks like a session token.
+        for marker in ["/lc/", "one-time-access-token/", "eyJ"] {
+            let mut from = 0;
+            while let Some(at) = text[from..].find(marker) {
+                let start = from + at + marker.len();
+                let end = text[start..]
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c)))
+                    .map_or(text.len(), |n| start + n);
+                text.replace_range(start..end, "***");
+                from = start;
+            }
         }
     };
     for check in checks {

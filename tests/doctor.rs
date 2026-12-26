@@ -33,6 +33,8 @@ struct World {
     public_ip: Option<Ipv4Addr>,
     /// Addresses that nothing answers on.
     unreachable: BTreeSet<IpAddr>,
+    /// Addresses where somebody else answers, as a router does for its own.
+    foreign: BTreeSet<IpAddr>,
     /// `host path` of a request, and its answer instead of the healthy one.
     answers: BTreeMap<String, Result<Response, Failure>>,
     closed: Vec<(&'static str, u16)>,
@@ -77,6 +79,7 @@ impl World {
                 .collect(),
             public_ip: Some(HERE),
             unreachable: BTreeSet::new(),
+            foreign: BTreeSet::new(),
             answers: BTreeMap::new(),
             closed: Vec::new(),
             turns_days: 60,
@@ -142,7 +145,7 @@ fn response(status: u16, body: &str) -> Response {
         status,
         headers: Vec::new(),
         body: body.to_owned(),
-        not_after: Some(NOW + 60 * DAY),
+        validity: Some((NOW - 30 * DAY, NOW + 60 * DAY)),
     }
 }
 
@@ -156,6 +159,9 @@ impl Http for World {
     fn request(&self, r: &Request) -> Result<Response, Failure> {
         if r.to.iter().all(|a| self.unreachable.contains(&a.ip())) {
             return Err(Failure::Connect("timed out".to_owned()));
+        }
+        if r.https && r.to.iter().all(|a| self.foreign.contains(&a.ip())) {
+            return Err(Failure::Certificate("unknown issuer".to_owned()));
         }
         if let Some(a) = self.answers.get(&format!("{} {}", r.host, r.path)) {
             return a.clone();
@@ -190,16 +196,17 @@ impl Http for World {
             _ => response(404, ""),
         };
         if !r.https {
-            ok.not_after = None;
+            ok.validity = None;
         }
         Ok(ok)
     }
 
-    fn certificate(&self, to: SocketAddr, _: &str) -> Result<u64, Failure> {
+    fn certificate(&self, to: SocketAddr, _: &str) -> Result<(u64, u64), Failure> {
         if self.closed.contains(&("tcp", to.port())) {
             return Err(Failure::Connect("refused".to_owned()));
         }
-        Ok(NOW + self.turns_days * DAY)
+        let end = NOW + self.turns_days * DAY;
+        Ok((end - 90 * DAY, end))
     }
 }
 
@@ -696,6 +703,69 @@ fn a_router_that_cannot_send_back() {
 }
 
 #[test]
+fn a_router_that_answers_for_itself() {
+    let s = Stack::new();
+    let mut w = World::healthy();
+    w.public_ip = None;
+    w.foreign.insert(HERE.into());
+    let r = s.look(&w);
+    is(&r, "web.certificate", Status::Ok, "on this machine");
+    only(&r, &[]);
+}
+
+#[test]
+fn what_is_still_starting_is_no_fault() {
+    let s = Stack::new();
+    let mut w = World::healthy();
+    w.set("harmony").health = "starting".to_owned();
+    w.answer(DOMAIN, "/readyz", 502, "");
+    let r = s.look(&w);
+    is(&r, "web.ready", Status::Unknown, "starting");
+    only(&r, &[]);
+}
+
+#[test]
+fn containers_of_another_user_are_no_fault() {
+    let s = Stack::new();
+    let mut w = World::healthy();
+    w.containers.clear();
+    let r = s.look(&w);
+    is(&r, "services.harmony", Status::Unknown, "sudo");
+    is(&r, "machine.ports", Status::Unknown, "sudo");
+    only(&r, &[]);
+
+    // When the server does not answer either, it is down.
+    w.unreachable.insert(HERE.into());
+    w.unreachable.insert(Ipv4Addr::LOCALHOST.into());
+    w.listening.clear();
+    let r = s.look(&w);
+    is(&r, "services.harmony", Status::Problem, "sudo");
+}
+
+#[test]
+fn an_engine_without_the_rights_is_no_fault() {
+    let s = Stack::new();
+    let mut w = World::healthy();
+    w.engine = Err("permission denied while trying to connect".to_owned());
+    let r = s.look(&w);
+    is(&r, "services.engine", Status::Unknown, "sudo");
+    only(&r, &[]);
+}
+
+#[test]
+fn the_log_lines_that_matter() {
+    let s = Stack::new();
+    let mut w = World::healthy();
+    w.stop("harmony");
+    w.log = "FATAL: the cause\nINF request error_code=not_found\n\
+             GET /api/one-time-access-token/Tok3nTok3n"
+        .to_owned();
+    let shown = text(&s.look(&w));
+    assert!(shown.contains("the cause"), "{shown}");
+    assert!(!shown.contains("error_code"), "{shown}");
+}
+
+#[test]
 fn a_certificate() {
     let s = Stack::new();
     let mut w = World::healthy();
@@ -707,9 +777,15 @@ fn a_certificate() {
 
     let mut w = World::healthy();
     let mut soon = response(200, "ok");
-    soon.not_after = Some(NOW + 3 * DAY);
+    soon.validity = Some((NOW - 87 * DAY, NOW + 3 * DAY));
     w.answers.insert(format!("{DOMAIN} /readyz"), Ok(soon));
     is(&s.look(&w), "web.certificate", Status::Problem, "3 days");
+
+    // Short-lived certificates are renewed late, and that is fine.
+    let mut fresh = response(200, "ok");
+    fresh.validity = Some((NOW - 3600, NOW + 11 * 3600));
+    w.answers.insert(format!("{DOMAIN} /readyz"), Ok(fresh));
+    is(&s.look(&w), "web.certificate", Status::Ok, "11 hours");
 }
 
 #[test]

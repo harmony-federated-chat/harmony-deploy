@@ -6,7 +6,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 
 use super::sources::{Failure, Protocol};
-use super::{Asked, Check, Look, stun};
+use super::{Asked, Check, Look, left, overdue, stun};
 use crate::answers::VoiceMode;
 use crate::net;
 
@@ -203,6 +203,14 @@ fn turn(look: &Look<'_>, all: &mut Asked) -> Check {
             }
         }
     }
+    if credentials.is_none() {
+        return Check::unknown(
+            ID,
+            "TURN answers on this machine. Whether it takes Harmony's credentials was not tried: \
+             TURN_SECRET cannot be read from .env.",
+            "Run doctor as the owner of the folder, or with sudo.",
+        );
+    }
     let name = look.a.turn_host();
     let Some(public) = look.at(&name, port) else {
         return Check::unknown(
@@ -251,18 +259,19 @@ fn turns(look: &Look<'_>) -> Check {
     );
     let local = SocketAddr::from((HERE, port));
     match look.sources.http.certificate(local, &name) {
-        Ok(end) => {
-            let days = end.saturating_sub(look.sources.clock.now()) / 86_400;
-            if days < 14 {
+        Ok(validity) => {
+            let now = look.sources.clock.now();
+            let time = left(validity.1, now);
+            if overdue(validity, now) {
                 Check::problem(
                     ID,
-                    format!("The certificate of TURN ends in {days} days: it is not renewed."),
+                    format!("The certificate of TURN ends in {time}: it is not renewed."),
                     fix,
                 )
             } else {
                 Check::ok(
                     ID,
-                    format!("TURN over TLS has a certificate for {days} more days."),
+                    format!("TURN over TLS has a certificate for {time} more."),
                 )
             }
         }
