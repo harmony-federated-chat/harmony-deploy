@@ -9,7 +9,7 @@ MUSL = $(shell uname -m)-unknown-linux-musl
 RUN = $(PODMAN) run --rm --cpus 3 --cpu-shares 16 --memory 4g --security-opt label=disable \
 	-v "$(CURDIR)":/src -v $(TARGET_VOL):/target $(TOOLCHAIN)
 
-.PHONY: check toolchain test lint fmt build config-check smoke smoke-docker image
+.PHONY: check toolchain test lint fmt build config-check smoke smoke-docker smoke-proxy image
 check: test lint
 
 toolchain:
@@ -40,6 +40,11 @@ smoke: build
 # The same with docker compose, in a throwaway docker of its own; see scripts/smoke-docker.sh.
 smoke-docker: build
 	scripts/smoke-docker.sh
+
+# Every snippet in the program it is for, also in a throwaway docker; see scripts/smoke-proxy.sh.
+# SMOKE_PROXY chooses: "container:nginx-proxy-manager host:nginx"
+smoke-proxy: build
+	SMOKE_SCRIPT=scripts/smoke-proxy.sh SMOKE_IMAGES="$$(sed -n 's/^[A-Z]*_IMAGE=\(docker.io.*\)$$/\1/p' scripts/smoke-proxy.sh | tr '\n' ' ')" scripts/smoke-docker.sh
 
 image:
 	$(PODMAN) build -t localhost/harmony-deploy .

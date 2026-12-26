@@ -4,7 +4,8 @@
 #
 # scripts/smoke.sh with docker compose, on a machine that only has podman: in a throwaway
 # privileged container with a docker of its own. Nothing is published, and all of it is removed
-# again. Environment: HARMONY_IMAGE (a local server image), SMOKE_STORAGE.
+# again. Environment: HARMONY_IMAGE (a local server image), SMOKE_STORAGE, SMOKE_SCRIPT (another
+# script to run there) with SMOKE_IMAGES (what else it needs) and SMOKE_PROXY.
 
 set -euo pipefail
 
@@ -29,9 +30,11 @@ podman exec "$name" docker version --format 'docker {{.Server.Version}}'
 podman exec "$name" docker compose version
 podman exec "$name" apk add -q bash curl python3 openssl findutils coreutils
 mapfile -t images < <(sed -n 's/^pub const [A-Z_]*: &str = "\(.*[/].*:.*\)";/\1/p' src/render.rs)
+# shellcheck disable=SC2206
+images+=(${SMOKE_IMAGES:-})
 for image in "$IMAGE" "${images[@]}"; do
     podman image exists "$image" || podman pull -q "$image" >/dev/null
     podman save "$image" | podman exec -i "$name" docker load
 done
-podman exec -e ENGINE=docker -e HARMONY_IMAGE="$IMAGE" -e SMOKE_STORAGE="${SMOKE_STORAGE:-bind}" "$name" \
-    bash /src/scripts/smoke.sh
+podman exec -e ENGINE=docker -e HARMONY_IMAGE="$IMAGE" -e SMOKE_STORAGE="${SMOKE_STORAGE:-bind}" \
+    -e SMOKE_PROXY="${SMOKE_PROXY:-}" "$name" bash "/src/${SMOKE_SCRIPT:-scripts/smoke.sh}"
