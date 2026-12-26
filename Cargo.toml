@@ -16,6 +16,8 @@ clap = { version = "4", features = ["derive", "env"] }
 # Ctrl-C and a stop from cron or systemd leave nothing half done.
 ctrlc = { version = "3", features = ["termination"] }
 getrandom = "0.3"
+# The wizard. crossterm comes with it.
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 # Free disk space, and stopping the programs we started.
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }

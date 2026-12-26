@@ -3,7 +3,6 @@
 
 //! Compares what the answers ask for with what is in the folder. Changes nothing.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::net::Ipv4Addr;
@@ -16,12 +15,15 @@ use crate::env_file::Parts;
 use crate::managed::{self, Action};
 use crate::proxy::{Kind, Publish};
 use crate::secrets::{self, Secrets};
+use crate::settings::{self, Installed};
 use crate::{Error, Result, apply, env_file, io_error, net, render, snippets};
 
 /// What may be done that is refused otherwise.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Allow {
     pub change_domain: bool,
+    /// The engine was asked, and the named volumes of this stack are not there.
+    pub no_volumes: bool,
 }
 
 pub struct Plan {
@@ -194,13 +196,12 @@ pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
     let env_entries = env_file::entries(env_text.as_deref().unwrap_or_default());
     let old_env = env_file::parse(env_text.as_deref().unwrap_or_default());
     let old_compose = compose_text.as_deref().unwrap_or_default();
-    refuse_new_identity(answers, &old_env, old_compose, allow)?;
-
-    refuse_missing_data(dir, answers, old_compose)?;
+    refuse_locked(dir, answers, allow)?;
+    refuse_missing_data(dir, old_compose)?;
 
     let saved = read(&dir.join(answers::FILE))?.unwrap_or_default();
     let has_data = managed::is_ours(old_compose)
-        || has_content(&dir.join("data/postgres"))
+        || settings::has_content(&dir.join("data/postgres"))
         || saved.starts_with(answers::HEADER);
     let secrets = Secrets::from_env(&env_entries, has_data)?;
 
@@ -277,7 +278,10 @@ pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
         dir: dir.to_owned(),
         project: answers.project.clone(),
         new_folder,
-        new_volumes: if has_data {
+        new_volumes: if has_data
+            && !allow.no_volumes
+            && settings::storage_of(old_compose) != Some(Storage::Bind)
+        {
             Vec::new()
         } else {
             render::volumes(answers)
@@ -421,7 +425,7 @@ fn answers_file(dir: &Path, answers: &Answers) -> Result<FileChange> {
 }
 
 /// Whether the folder exists. An error if it holds something that is not ours.
-fn check_folder(dir: &Path) -> Result<bool> {
+pub(crate) fn check_folder(dir: &Path) -> Result<bool> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
@@ -444,73 +448,23 @@ fn check_folder(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Refuses what would break an existing server. It looks at the generated files, not at the
-/// saved answers: those may be edited.
-fn refuse_new_identity(
-    a: &Answers,
-    env: &BTreeMap<String, String>,
-    compose: &str,
-    allow: Allow,
-) -> Result<()> {
-    let differs = |key: &str, new: &str| {
-        env.get(key)
-            .filter(|old| !old.is_empty() && *old != new)
-            .cloned()
+/// Refuses what would break a server that has been started.
+fn refuse_locked(dir: &Path, a: &Answers, allow: Allow) -> Result<()> {
+    let Some(installed) = Installed::find(dir, allow.no_volumes)? else {
+        return Ok(());
     };
-    if !allow.change_domain {
-        if let Some(old) = differs("HARMONY_DOMAIN", &a.domain) {
-            return Err(Error(format!(
-                "This server is {old}, and the answers now say {}. Nothing was changed.\n\
-                 The domain is part of everybody's address. With another one, all accounts on \
-                 this server become strangers to the people and servers that know them, and every \
-                 passkey stops working.\n\
-                 To keep the server, set the domain back to {old}. A second server needs \
-                 another folder (--dir), other ports and another voice.subnet.\n\
-                 If you really want this, run again with --change-domain.",
-                a.domain
-            )));
-        }
-        if let Some(old) = differs("AUTH_HOST", &a.auth_host()) {
-            return Err(Error(format!(
-                "Sign-in runs on {old}, and the answers now say {}. Nothing was changed.\n\
-                 Every passkey is bound to that name, so nobody could sign in any more.\n\
-                 To keep it, set auth_host = \"{old}\".\n\
-                 If you really want this, run again with --change-domain.",
-                a.auth_host()
-            )));
-        }
+    let named = |field| allow.change_domain && ["domain", "auth_host"].contains(&field);
+    let refused = installed.refusals(a).into_iter();
+    match refused.into_iter().find(|p| !named(p.field)) {
+        Some(p) => Err(Error(p.message)),
+        None => Ok(()),
     }
-
-    if let Some(old) = project_of(compose).filter(|old| *old != a.project) {
-        return Err(Error(format!(
-            "This stack is called {old}, and the answers now say {}. Nothing was changed.\n\
-             Compose would start a second stack next to the old one.\n\
-             Set the project back to {old}.",
-            a.project
-        )));
-    }
-    let old_storage = if compose.contains("/data/postgres") {
-        Some(Storage::Bind)
-    } else if compose.contains("postgres-data:/var/lib/postgresql/data") {
-        Some(Storage::Volumes)
-    } else {
-        None
-    };
-    if old_storage.is_some_and(|old| old != a.storage) {
-        return Err(Error(
-            "The answers now ask for another storage than this stack uses. Nothing was changed.\n\
-             The server would start with an empty database; harmony-deploy does not move data.\n\
-             Set storage back to what it was."
-                .into(),
-        ));
-    }
-    Ok(())
 }
 
 /// The data folders are made before `compose.yaml`, so one that is missing now was there: a disk
 /// that is not mounted, or an incomplete backup.
-fn refuse_missing_data(dir: &Path, a: &Answers, compose: &str) -> Result<()> {
-    if a.storage != Storage::Bind || !managed::is_ours(compose) {
+fn refuse_missing_data(dir: &Path, compose: &str) -> Result<()> {
+    if settings::storage_of(compose) != Some(Storage::Bind) || !managed::is_ours(compose) {
         return Ok(());
     }
     let missing: Vec<_> = render::SERVER_DATA
@@ -539,15 +493,6 @@ pub(crate) fn read(path: &Path) -> Result<Option<String>> {
             path.display()
         ))),
         Err(e) => Err(io_error("read", path, &e)),
-    }
-}
-
-/// Whether the folder has something in it. PostgreSQL's belongs to its own user: a folder we
-/// may not read counts as used.
-fn has_content(dir: &Path) -> bool {
-    match fs::read_dir(dir) {
-        Ok(mut entries) => entries.next().is_some(),
-        Err(e) => e.kind() != ErrorKind::NotFound,
     }
 }
 

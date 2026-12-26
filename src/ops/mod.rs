@@ -182,6 +182,19 @@ impl Stack {
     }
 }
 
+/// Whether the stack in the folder is one with named volumes that were never made: then it has not
+/// been started. `false` when no engine can tell.
+pub fn no_volumes(cx: &Context, dir: &Path) -> bool {
+    let Ok(Some(stack)) = Stack::find(dir) else {
+        return false;
+    };
+    let prefix = format!("{}_", stack.project);
+    stack.storage == Storage::Volumes
+        && Engine::with_project(cx, &stack.project)
+            .and_then(|e| e.ask(&["volume", "ls", "-q"]))
+            .is_ok_and(|all| !all.lines().any(|v| v.starts_with(&prefix)))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Service {
     Postgres,

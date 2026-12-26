@@ -69,6 +69,10 @@ impl Env {
     fn read(&self, name: &str) -> String {
         fs::read_to_string(self.dir().join(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
     }
+    /// As if the server had been started: the database has written something.
+    fn started(&self) {
+        fs::write(self.dir().join("data/postgres/PG_VERSION"), "17").unwrap();
+    }
     fn value(&self, key: &str) -> String {
         value(&self.read(".env"), key)
     }
@@ -501,6 +505,7 @@ fn the_override_file_is_never_touched() {
 fn another_domain_is_refused() {
     let e = Env::new();
     assert!(e.init(&[]).ok);
+    e.started();
     let before = snapshot(&e.dir());
     let out = e.init(&["--domain", "other.example"]);
     assert!(!out.ok);
@@ -523,9 +528,32 @@ fn another_domain_is_refused() {
 }
 
 #[test]
+fn until_the_first_start_everything_can_change() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    for change in [
+        ["--domain", "other.example"],
+        ["--auth-host", "id.example.org"],
+        ["--project", "chat"],
+        ["--storage", "volumes"],
+    ] {
+        let out = e.init(&change);
+        assert!(out.ok, "{change:?}: {}", out.text);
+    }
+    // Whether volumes are there, only the engine could tell, and there is none here.
+    let out = e.init(&["--storage", "volumes", "--domain", "third.example"]);
+    assert!(
+        !out.ok && out.text.contains("third.example"),
+        "{}",
+        out.text
+    );
+}
+
+#[test]
 fn another_storage_or_project_is_refused() {
     let e = Env::new();
     assert!(e.init(&[]).ok);
+    e.started();
     let out = e.init(&["--storage", "volumes"]);
     assert!(!out.ok && out.text.contains("empty"), "{}", out.text);
     assert!(!e.init(&["--project", "chat"]).ok);
@@ -536,6 +564,7 @@ fn another_storage_or_project_is_refused() {
 fn a_second_folder_is_a_second_project() {
     let e = Env::new();
     assert!(e.init(&[]).ok);
+    e.started();
     let out = e.init(&["--domain", "other.example"]);
     for part in ["--dir", "ports", "voice.subnet"] {
         assert!(out.text.contains(part), "no {part} in:\n{}", out.text);
@@ -565,6 +594,7 @@ fn the_project_name_is_a_string() {
     for name in ["true", "123", "null"] {
         let e = Env::new();
         assert!(e.init(&["--project", name]).ok);
+        e.started();
         assert!(
             e.read("compose.yaml")
                 .contains(&format!("\nname: \"{name}\"\n"))

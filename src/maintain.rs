@@ -277,6 +277,17 @@ pub fn upgrade(args: Upgrade) -> Result<()> {
     })
 }
 
+/// See [`harmony_deploy::ops::no_volumes`].
+pub fn no_volumes(dir: &Path, engine: Option<&str>) -> bool {
+    let cx = Context {
+        engine,
+        cancel: &CANCEL,
+        progress: &|_| {},
+        patience: Duration::ZERO,
+    };
+    harmony_deploy::ops::no_volumes(&cx, dir)
+}
+
 /// The exact version for `init`, see [`upgrade::pin`].
 pub fn pin(dir: &Path, image: &str, start: bool, engine: Option<&str>) -> Result<String> {
     let cx = Context {

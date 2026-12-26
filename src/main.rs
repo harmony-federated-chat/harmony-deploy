@@ -442,6 +442,7 @@ fn run(mut init: Init) -> Result<()> {
     }
     let allow = Allow {
         change_domain: init.change_domain,
+        no_volumes: !in_container && maintain::no_volumes(&dir, init.engine.as_deref()),
     };
     let mut plan = plan(&dir, &answers, allow)?;
     // In a container these are other files and addresses.
