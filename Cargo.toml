@@ -16,6 +16,13 @@ clap = { version = "4", features = ["derive", "env"] }
 # Ctrl-C and a stop from cron or systemd leave nothing half done.
 ctrlc = { version = "3", features = ["termination"] }
 getrandom = "0.3"
+# `doctor`: HTTPS and certificates from a static binary, without OpenSSL. `ring` is also the
+# HMAC-SHA1 of TURN, and `md-5` its long-term key.
+md-5 = "0.10"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+serde_json = "1"
 # Free disk space, and stopping the programs we started.
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
