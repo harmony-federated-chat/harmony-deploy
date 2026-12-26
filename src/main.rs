@@ -11,7 +11,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use harmony_deploy::answers::{Answers, Certificate, Storage, VoiceMode};
 use harmony_deploy::plan::{Allow, plan, saved_answers};
 use harmony_deploy::proxy::{Kind, Proxy, Software};
-use harmony_deploy::{Error, Result, apply::apply, net, render, report};
+use harmony_deploy::{Error, Result, apply::apply, local, net, render, report};
 
 mod engine;
 mod maintain;
@@ -449,7 +449,7 @@ fn run(mut init: Init) -> Result<()> {
     let mut plan = plan(&dir, &answers, allow)?;
     // In a container these are other files and addresses.
     if !in_container {
-        plan.warnings.extend(local_warnings(&answers));
+        plan.warnings.extend(local::warnings(&answers));
     }
     let plan = plan;
     if init.firewall_ready && plan.firewall.is_none() {
@@ -486,7 +486,7 @@ fn run(mut init: Init) -> Result<()> {
                 "Not started: merge the .new files first, then run again.".into(),
             ));
         }
-        if let Some(folder) = missing_certificate_folder(&answers) {
+        if let Some(folder) = local::missing_certificate_folder(&answers) {
             return Err(Error(format!(
                 "Not started: {} is not there, and the server does not start without it. Get the \
                  certificate first, or run again with --turn-certificate none.",
@@ -523,56 +523,6 @@ fn run(mut init: Init) -> Result<()> {
         );
     }
     Ok(())
-}
-
-/// Compose must not make a folder for certificates, so it stops when there is none.
-fn missing_certificate_folder(a: &Answers) -> Option<&Path> {
-    let Certificate::Files { certificate, key } = a.certificate() else {
-        return None;
-    };
-    [certificate, key]
-        .into_iter()
-        .map(|file| render::certificate_root(file))
-        .find(|dir| a.has_turns() && matches!(dir.try_exists(), Ok(false)))
-}
-
-/// What this machine shows: files that are not there, an address it does not have.
-fn local_warnings(a: &Answers) -> Vec<String> {
-    let mut all = Vec::new();
-    if let Some(folder) = missing_certificate_folder(a) {
-        all.push(format!(
-            "{} is not there. Until it is, the server does not start: get the certificate first.",
-            folder.display()
-        ));
-    } else if let Certificate::Files { certificate, key } = a.certificate()
-        && a.has_turns()
-    {
-        for file in [certificate, key] {
-            if let Err(e) = std::fs::File::open(file) {
-                all.push(if e.kind() == std::io::ErrorKind::PermissionDenied {
-                    format!(
-                        "You may not read {}. That is right for a key, and root's containers can. \
-                         Podman without root cannot.",
-                        file.display()
-                    )
-                } else {
-                    format!(
-                        "{} is not there. Until it is, there is no TURN over TLS.",
-                        file.display()
-                    )
-                });
-            }
-        }
-    }
-    if let Some(ip) = a.proxy.listen
-        && std::net::UdpSocket::bind((ip, 0)).is_err()
-    {
-        all.push(format!(
-            "This machine does not have the address {ip}, so the server cannot start with it. If it \
-             is a VPN's, start that first."
-        ));
-    }
-    all
 }
 
 /// What only goes wrong in a container: it sees neither the engine nor the folder of the host.

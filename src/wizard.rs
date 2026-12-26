@@ -404,8 +404,10 @@ impl Wizard {
             all.iter()
                 .filter(|(v, ..)| fits(v))
                 .map(|(v, label, help)| {
-                    let taken =
-                        field == "proxy.kind" && *v == "caddy" && !self.look.taken.is_empty();
+                    let taken = field == "proxy.kind"
+                        && *v == "caddy"
+                        && !self.look.taken.is_empty()
+                        && !self.is_set_up();
                     Choice {
                         value: (*v).to_owned(),
                         label: (*label).to_owned(),

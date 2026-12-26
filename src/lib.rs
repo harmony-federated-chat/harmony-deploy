@@ -10,6 +10,7 @@ pub mod answers;
 pub mod apply;
 pub mod detect;
 pub mod env_file;
+pub mod local;
 pub mod managed;
 pub mod memory;
 pub mod net;
@@ -21,7 +22,9 @@ pub mod report;
 pub mod secrets;
 pub mod settings;
 pub mod snippets;
+pub mod tui;
 pub mod wizard;
+pub mod work;
 
 /// An error for the person at the keyboard: what is wrong and what to do next.
 #[derive(Debug)]

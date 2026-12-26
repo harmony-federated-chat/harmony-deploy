@@ -129,6 +129,15 @@ pub(crate) fn give(path: &Path, owner: Owner) -> Result<()> {
     }
 }
 
+/// Writes a text for the administrator into the stack's folder.
+pub(crate) fn write_note(dir: &Path, name: &str, text: &str) -> Result<PathBuf> {
+    let folder = fs::metadata(dir).map_err(|e| io_error("open", dir, &e))?;
+    let owner = is_root().then(|| (folder.uid(), folder.gid()));
+    let path = dir.join(name);
+    write(&path, text, 0o644, owner)?;
+    Ok(path)
+}
+
 /// Writes next to the file, then renames, so that a full disk or a crash leaves the old one.
 fn write(path: &Path, text: &str, mode: u32, owner: Owner) -> Result<()> {
     // A link stays a link: the file it points to is the one to replace.
