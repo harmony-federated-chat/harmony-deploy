@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use base64::Engine as _;
 
+use crate::env_file::Entry;
 use crate::{Error, Result};
 
 /// A secret: its variable, and whether existing data is useless without it.
@@ -43,17 +44,20 @@ fn hex(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// All secrets by variable name.
+/// All secrets by variable name, as they are written in `.env`: with quotes, if they have them.
 pub struct Secrets(BTreeMap<&'static str, String>);
 
 impl Secrets {
     /// Keeps the ones in `env` and makes the others. When `has_data` is set, one that the data
     /// depends on must not be missing.
-    pub fn from_env(env: &BTreeMap<String, String>, has_data: bool) -> Result<Self> {
+    pub fn from_env(env: &[Entry], has_data: bool) -> Result<Self> {
         let mut all = BTreeMap::new();
         for kind in &ALL {
-            let value = match env.get(kind.key).filter(|v| !v.is_empty()) {
-                Some(v) => v.clone(),
+            let value = match env
+                .iter()
+                .rfind(|e| e.key == kind.key && !e.value.is_empty())
+            {
+                Some(e) => e.raw.clone(),
                 None if has_data && kind.tied_to_data => {
                     return Err(Error(format!(
                         "{} is missing from .env, and the data of this server cannot be opened \
@@ -81,22 +85,40 @@ impl Secrets {
     }
 }
 
-/// `text` (an `.env` file) with the values of the secrets hidden, for diffs.
-pub fn redact(text: &str) -> String {
+/// A file other than `.env` for diffs: hides what looks like a secret that somebody wrote into
+/// it, unless the line is in `generated`, our own version.
+pub fn redact(text: &str, generated: &str) -> String {
     text.lines()
         .map(|line| {
-            let name = line.split('=').next().unwrap_or_default();
-            let name = name
-                .trim()
-                .trim_start_matches("export ")
-                .trim_start_matches(['#', ' ']);
-            if line.contains('=') && ALL.iter().any(|k| k.key == name.trim()) {
-                format!("{}=<hidden>\n", name.trim())
-            } else {
+            if generated.lines().any(|g| g == line) {
                 format!("{line}\n")
+            } else {
+                hide(line) + "\n"
             }
         })
         .collect()
+}
+
+fn hide(line: &str) -> String {
+    if let Some(at) = line.find([':', '=']) {
+        let (name, value) = (line[..at].to_lowercase(), line[at + 1..].trim());
+        if ["pass", "secret", "token", "key", "credential"]
+            .iter()
+            .any(|w| name.contains(w))
+            && !value.is_empty()
+            && !value.trim_start_matches(['"', '\'']).starts_with("${")
+        {
+            return format!("{} <hidden>", &line[..=at]);
+        }
+    }
+    // user:password@ in an address.
+    if let Some((scheme, rest)) = line.split_once("://")
+        && let Some((user, host)) = rest.rsplit_once('@')
+        && user.contains(':')
+    {
+        return format!("{scheme}://<hidden>@{host}");
+    }
+    line.to_owned()
 }
 
 #[cfg(test)]
@@ -105,17 +127,20 @@ mod tests {
 
     #[test]
     fn existing_secrets_are_kept() {
-        let env = BTreeMap::from([("POSTGRES_PASSWORD".to_owned(), "old".to_owned())]);
+        let env = crate::env_file::entries("POSTGRES_PASSWORD='old'\n");
         let s = Secrets::from_env(&env, false).unwrap();
-        assert_eq!(s.get("POSTGRES_PASSWORD"), "old");
+        assert_eq!(s.get("POSTGRES_PASSWORD"), "'old'");
         assert_eq!(s.get("TURN_SECRET").len(), 64);
         assert!(Secrets::from_env(&env, true).is_err());
     }
 
     #[test]
     fn redacted() {
-        let text = "A=1\nTURN_SECRET=abc\n POSTGRES_PASSWORD = 'abc'\n#POCKET_ID_API_KEY=abc\nexport TURN_SECRET=abc\n";
-        let out = redact(text);
-        assert!(out.starts_with("A=1\n") && !out.contains("abc"), "{out}");
+        let ours = "KEY: ours\n";
+        let text = "KEY: ours\nPORT: 1\nSMTP_PASSWORD: abc\n  - API_KEY=abc\nKEY: ${KEY:?}\nA: smtp://me:abc@host\n";
+        assert_eq!(
+            redact(text, ours),
+            "KEY: ours\nPORT: 1\nSMTP_PASSWORD: <hidden>\n  - API_KEY= <hidden>\nKEY: ${KEY:?}\nA: smtp://<hidden>@host\n"
+        );
     }
 }

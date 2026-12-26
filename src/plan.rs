@@ -12,9 +12,10 @@ use std::path::{Path, PathBuf};
 use similar::TextDiff;
 
 use crate::answers::{self, Answers, Storage};
+use crate::env_file::Parts;
 use crate::managed::{self, Action};
 use crate::proxy::Proxy;
-use crate::secrets::{Secrets, redact};
+use crate::secrets::{self, Secrets};
 use crate::{Error, Result, env_file, io_error, net, render};
 
 /// What may be done that is refused otherwise.
@@ -41,6 +42,8 @@ pub struct FileChange {
     pub path: &'static str,
     pub action: Action,
     pub diff: String,
+    /// The administrator's own variables in it, which come along.
+    pub own: Vec<String>,
     pub(crate) text: String,
     pub(crate) secret: bool,
 }
@@ -158,25 +161,37 @@ pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
     let new_folder = !check_folder(dir)?;
     let env_text = read(&dir.join(render::ENV))?;
     let compose_text = read(&dir.join(render::COMPOSE))?;
+    let env_entries = env_file::entries(env_text.as_deref().unwrap_or_default());
     let old_env = env_file::parse(env_text.as_deref().unwrap_or_default());
     let old_compose = compose_text.as_deref().unwrap_or_default();
     refuse_new_identity(answers, &old_env, old_compose, allow)?;
 
     let has_data = managed::is_ours(old_compose) || has_content(&dir.join("data/postgres"));
-    let secrets = Secrets::from_env(&old_env, has_data)?;
+    let secrets = Secrets::from_env(&env_entries, has_data)?;
 
     let mut files = Vec::new();
     for f in render::files(answers, &secrets) {
         let existing = read(&dir.join(f.path))?;
-        let action = managed::compare(existing.as_deref(), &f.body);
-        let text = managed::wrap(&f.body);
+        let mut text = managed::wrap(&f.body);
+        let mut own = Vec::new();
+        let action = match &existing {
+            Some(old) if f.path == render::ENV => {
+                let (written, body) = managed::split(old).unwrap_or(("", old));
+                let parts = Parts::of(body, |t| managed::hash(t) == written, is_ours, &text);
+                text += &parts.own_section();
+                own = parts.own_names();
+                managed::compare_body(written, &parts.ours, &f.body)
+            }
+            _ => managed::compare(existing.as_deref(), &f.body),
+        };
         files.push(FileChange {
             path: f.path,
             action,
             diff: match (&existing, action) {
-                (Some(old), Action::Update | Action::Conflict) => diff(old, &text),
+                (Some(old), Action::Update | Action::Conflict) => diff(f.path, old, &text),
                 _ => String::new(),
             },
+            own,
             text,
             secret: f.secret,
         });
@@ -214,7 +229,8 @@ fn answers_file(dir: &Path, answers: &Answers) -> Result<FileChange> {
     Ok(FileChange {
         path: answers::FILE,
         action,
-        diff: old.map_or(String::new(), |old| diff(&old, &text)),
+        diff: old.map_or(String::new(), |old| diff(answers::FILE, &old, &text)),
+        own: Vec::new(),
         text,
         secret: false,
     })
@@ -326,12 +342,33 @@ fn has_content(dir: &Path) -> bool {
     }
 }
 
-fn diff(old: &str, new: &str) -> String {
-    let (old, new) = (redact(old), redact(new));
-    TextDiff::from_lines(&old, &new)
+/// Whether a variable in `.env` is one of ours, and not the administrator's own.
+fn is_ours(key: &str) -> bool {
+    render::SETTINGS.contains(&key) || secrets::ALL.iter().any(|k| k.key == key)
+}
+
+/// The difference, without secrets and without the hash in the header.
+fn diff(path: &str, old: &str, new: &str) -> String {
+    let show = |text: &str| {
+        if path == render::ENV {
+            let harmless = |k: &str| render::SETTINGS.contains(&k) || k == render::STACK_DIR;
+            // Our comments are in the part of the new version before the administrator's lines.
+            let generated = new.split(env_file::OWN).next().unwrap_or_default();
+            env_file::redact(&without_hash(text), harmless, generated)
+        } else {
+            secrets::redact(&without_hash(text), new)
+        }
+    };
+    TextDiff::from_lines(&show(old), &show(new))
         .unified_diff()
         .context_radius(2)
         .to_string()
+}
+
+fn without_hash(text: &str) -> String {
+    text.lines()
+        .filter(|l| !l.starts_with(managed::MARK))
+        .fold(String::new(), |s, l| s + l + "\n")
 }
 
 fn ports(a: &Answers) -> Vec<Port> {

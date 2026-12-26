@@ -6,7 +6,7 @@
 
 use sha2::{Digest, Sha256};
 
-const MARK: &str = "# harmony-deploy-sha256: ";
+pub(crate) const MARK: &str = "# harmony-deploy-sha256: ";
 
 /// What to do with one generated file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +38,7 @@ pub fn wrap(body: &str) -> String {
 }
 
 /// The hash in the header and the body after it.
-fn split(text: &str) -> Option<(&str, &str)> {
+pub(crate) fn split(text: &str) -> Option<(&str, &str)> {
     let start = if text.starts_with(MARK) {
         0
     } else {
@@ -61,6 +61,11 @@ pub fn compare(existing: Option<&str>, body: &str) -> Action {
     let Some((written, current)) = split(existing) else {
         return Action::Conflict;
     };
+    compare_body(written, current, body)
+}
+
+/// The same for a body `current` whose header says `written`.
+pub(crate) fn compare_body(written: &str, current: &str, body: &str) -> Action {
     if current == body {
         Action::Unchanged
     } else if hash(current) == written {

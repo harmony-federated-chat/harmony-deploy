@@ -19,6 +19,25 @@ pub const COTURN: &str = "docker.io/coturn/coturn:4.19.2";
 pub const ENV: &str = ".env";
 pub const COMPOSE: &str = "compose.yaml";
 
+/// The settings in `.env` that this tool writes. Everybody may see them; the secrets are in
+/// [`crate::secrets::ALL`].
+pub const SETTINGS: [&str; 12] = [
+    "HARMONY_DOMAIN",
+    "AUTH_HOST",
+    "ADMIN_EMAIL",
+    "HARMONY_IMAGE",
+    "ALLOW_INVITE_SIGNUPS",
+    "HTTP_PORT",
+    "HTTPS_PORT",
+    "PUBLIC_IPS",
+    "SFU_PORT",
+    "TURN_HOST",
+    "TURN_PORT",
+    "TURNS_PORT",
+];
+/// Set by the administrator when the stack needs it.
+pub const STACK_DIR: &str = "STACK_DIR";
+
 /// One generated file: its path in the folder and its text without the header.
 pub struct Generated {
     pub path: &'static str,
@@ -126,9 +145,8 @@ SFU_PORT={}
         s += &format!("TURNS_PORT={}\n", a.voice.turns_port);
     }
     s += "
-# The folder of this stack. Set the full path if your tool starts it from another place
-# (Portainer's web editor does).
-#STACK_DIR=/opt/stacks/harmony
+# If your tool starts this stack from another place (Portainer's web editor does), add a line
+# with the full path of its folder at the end: STACK_DIR=/opt/stacks/harmony
 
 # Secrets, made once.
 ";
@@ -563,6 +581,19 @@ fn coturn_service(a: &Answers, config_hash: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A variable that is not in the lists would be taken for the administrator's own.
+    #[test]
+    fn every_line_of_env_is_known() {
+        let secrets = Secrets::from_env(&[], false).unwrap();
+        for e in crate::env_file::entries(&env(&Answers::default(), &secrets)) {
+            assert!(
+                SETTINGS.contains(&&*e.key) || crate::secrets::ALL.iter().any(|k| k.key == e.key),
+                "{}",
+                e.key
+            );
+        }
+    }
+
     /// The kinds that [`Proxy::unsupported`] still refuses fit in: no Caddy anywhere, and the
     /// services listen on the chosen address only.
     #[test]
@@ -573,7 +604,7 @@ mod tests {
         };
         a.proxy = toml::from_str("kind = \"host\"").unwrap();
         a.voice.certificate = crate::answers::Certificate::None;
-        let secrets = Secrets::from_env(&Default::default(), false).unwrap();
+        let secrets = Secrets::from_env(&[], false).unwrap();
         let files = files(&a, &secrets);
         assert!(files.iter().all(|f| !f.path.contains("caddy")));
         assert!(

@@ -317,6 +317,84 @@ fn an_edited_env_keeps_its_secrets_and_hides_them() {
     assert_eq!(mode(e.dir().join(".env.new")), 0o600);
 }
 
+const OWN: &str = "\n# mail, ask Kim\nSMTP_PASSWORD=hunter2-own\nSMTP_KEY=\"-----BEGIN\nhunter2 lines\n-----END\"\n#OLD_PASSWORD=hunter2-old\n";
+
+#[test]
+fn own_lines_in_env_come_along_and_are_not_shown() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    let path = e.dir().join(".env");
+    fs::write(&path, e.read(".env") + OWN).unwrap();
+    // Added lines are no edit of ours.
+    let out = e.init(&[]);
+    assert!(out.text.contains("Nothing to change"), "{}", out.text);
+    for port in ["7999", "7998"] {
+        let args = ["--sfu-port", port];
+        let dry = e.init(&[&args[..], &["--dry-run"]].concat());
+        let out = e.init(&args);
+        assert!(out.ok, "{}", out.text);
+        for text in [&dry.text, &out.text] {
+            assert!(!text.contains("hunter2") && !text.contains("Kim"), "{text}");
+            assert!(text.contains(&format!("+SFU_PORT={port}")), "{text}");
+            assert!(text.contains("SMTP_PASSWORD"), "{text}");
+        }
+        assert_eq!(e.value("SFU_PORT"), port);
+        assert!(
+            e.read(".env").contains(OWN.trim_start()),
+            "{}",
+            e.read(".env")
+        );
+        assert!(!e.dir().join(".env.new").exists());
+        assert!(e.init(&args).text.contains("Nothing to change"));
+    }
+    // A line put in between, and an edit of ours: a new version next to it, with everything.
+    e.edit(
+        ".env",
+        "SFU_PORT=7998",
+        "OTHER_TOKEN=hunter2-other\nSFU_PORT=1",
+    );
+    let out = e.init(&["--sfu-port", "7997"]);
+    assert!(out.ok && !out.text.contains("hunter2"), "{}", out.text);
+    let new = e.read(".env.new");
+    assert!(new.contains(OWN.trim_start()), "{new}");
+    assert!(new.contains("OTHER_TOKEN=hunter2-other\n") && new.contains("\nSFU_PORT=7997\n"));
+    fs::rename(e.dir().join(".env.new"), &path).unwrap();
+    let out = e.init(&["--sfu-port", "7997"]);
+    assert!(out.text.contains("Nothing to change"), "{}", out.text);
+}
+
+#[test]
+fn env_is_read_as_compose_reads_it() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    let secret = e.value("POSTGRES_PASSWORD");
+    e.edit(
+        ".env",
+        "HARMONY_DOMAIN=example.org",
+        "HARMONY_DOMAIN=example.org # mine",
+    );
+    let quoted = "POSTGRES_PASSWORD='with # and \"quotes\"'";
+    e.edit(".env", &format!("POSTGRES_PASSWORD={secret}"), quoted);
+    let out = e.init(&["--sfu-port", "7999"]);
+    assert!(out.ok, "{}", out.text);
+    assert!(!out.text.contains("with #"), "{}", out.text);
+    assert!(e.read(".env.new").contains(&format!("\n{quoted}\n")));
+}
+
+#[test]
+fn secrets_written_into_other_files_are_not_shown() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    e.edit(
+        "compose.yaml",
+        "      HARMONY_INTERNAL_URL:",
+        "      SMTP_PASSWORD: hunter2\n      MAIL: smtp://me:hunter2@mail.example.org\n      HARMONY_INTERNAL_URL:",
+    );
+    let out = e.init(&["--voice", "direct"]);
+    assert!(out.ok && !out.text.contains("hunter2"), "{}", out.text);
+    assert!(out.text.contains("SMTP_PASSWORD: <hidden>"), "{}", out.text);
+}
+
 #[test]
 fn the_override_file_is_never_touched() {
     let e = Env::new();

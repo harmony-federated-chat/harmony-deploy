@@ -31,6 +31,9 @@ pub fn changes(plan: &Plan) -> String {
     for f in &plan.files {
         if plan.is_written(f) && !f.diff.is_empty() {
             let _ = write!(s, "\n{} -> new version:\n{}", f.path, f.diff);
+            if !f.own.is_empty() {
+                let _ = writeln!(s, "Your own lines come along: {}", f.own.join(", "));
+            }
         }
     }
     if !plan.has_changes() {
