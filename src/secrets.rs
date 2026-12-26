@@ -99,12 +99,18 @@ pub fn redact(text: &str, generated: &str) -> String {
         .collect()
 }
 
+/// Whether a variable or a setting with this name may hold a secret.
+pub(crate) fn is_name_of_one(name: &str) -> bool {
+    let name = name.to_lowercase();
+    ["pass", "secret", "token", "key", "credential"]
+        .iter()
+        .any(|w| name.contains(w))
+}
+
 fn hide(line: &str) -> String {
     if let Some(at) = line.find([':', '=']) {
-        let (name, value) = (line[..at].to_lowercase(), line[at + 1..].trim());
-        if ["pass", "secret", "token", "key", "credential"]
-            .iter()
-            .any(|w| name.contains(w))
+        let (name, value) = (&line[..at], line[at + 1..].trim());
+        if is_name_of_one(name)
             && !value.is_empty()
             && !value.trim_start_matches(['"', '\'']).starts_with("${")
         {

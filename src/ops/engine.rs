@@ -20,6 +20,7 @@ use crate::{Error, Result, render, secrets};
 
 /// Something that hangs must not hang forever.
 const LIMIT: Duration = Duration::from_secs(600);
+pub(crate) const TOO_LONG: &str = "did not end in time";
 
 pub(crate) struct Engine<'a> {
     program: String,
@@ -45,6 +46,11 @@ impl Container {
 impl<'a> Engine<'a> {
     /// The engine to use. When several are installed, the one that has the stack.
     pub fn with_project(cx: &Context<'a>, project: &str) -> Result<Self> {
+        Self::with_project_within(cx, project, LIMIT)
+    }
+
+    /// The same, but each engine has only `limit` to say what it has.
+    pub fn with_project_within(cx: &Context<'a>, project: &str, limit: Duration) -> Result<Self> {
         let new = |program: &str| Self {
             program: program.to_owned(),
             cancel: Some(cx.cancel),
@@ -59,7 +65,7 @@ impl<'a> Engine<'a> {
             .filter(|name| std::env::split_paths(&path).any(|d| d.join(name).is_file()))
             .map(new)
             .collect();
-        let has_stack = |e: &Engine| e.containers(project).is_ok_and(|c| !c.is_empty());
+        let has_stack = |e: &Engine| e.list(project, limit).is_ok_and(|c| !c.is_empty());
         let mut best = 0;
         if installed.len() > 1 {
             best = installed.iter().position(has_stack).unwrap_or(0);
@@ -125,7 +131,11 @@ impl<'a> Engine<'a> {
     }
 
     pub fn containers(&self, project: &str) -> Result<Vec<Container>> {
-        let list = self.ask(&[
+        self.list(project, LIMIT)
+    }
+
+    fn list(&self, project: &str, limit: Duration) -> Result<Vec<Container>> {
+        let list = self.call(&[
             "ps",
             "-a",
             "--filter",
@@ -133,7 +143,8 @@ impl<'a> Engine<'a> {
             "--format",
             "{{.ID}}|{{.State}}|{{.Label \"com.docker.compose.service\"}}|\
              {{.Label \"com.docker.compose.project.working_dir\"}}",
-        ])?;
+        ]);
+        let list = list.limit(limit).output()?;
         Ok(list
             .lines()
             .filter_map(|line| {
@@ -420,7 +431,7 @@ impl Call<'_> {
                         "Stopped.".to_owned()
                     } else if self.limit.is_some_and(|l| started.elapsed() > l) {
                         let program = &self.engine.program;
-                        format!("{program} {} did not end in time.", self.what)
+                        format!("{program} {} {TOO_LONG}.", self.what)
                     } else {
                         continue;
                     };
