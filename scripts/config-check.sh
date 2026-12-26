@@ -29,5 +29,9 @@ for variant in "" "--storage volumes" "--voice direct" "--voice off" "--voice of
     echo "ok: docker compose accepts ${variant:-the defaults}"
 done
 sed -i '/^POSTGRES_PASSWORD=/d' "$work/stack1/.env"
-if config "$work/stack1" --quiet 2>/dev/null; then echo "FAIL: a missing secret was accepted" >&2; exit 1; fi
+if message=$(config "$work/stack1" --quiet 2>&1); then echo "FAIL: a missing secret was accepted" >&2; exit 1; fi
+case "$message" in
+    *POSTGRES_PASSWORD*) ;;
+    *) echo "FAIL: compose stopped for another reason: $message" >&2; exit 1 ;;
+esac
 echo "ok: a missing secret stops compose"

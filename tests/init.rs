@@ -135,9 +135,14 @@ fn writes_a_stack_with_bind_mounts() {
         );
     }
     assert!(!compose.contains("\nvolumes:"));
-    for line in compose.lines().filter(|l| {
-        l.trim_start().starts_with("image: docker.io") || l.contains("pocket-id/pocket-id")
-    }) {
+    // The server's own image is a moving tag until there are releases: that gives a note.
+    let images = compose
+        .lines()
+        .filter(|l| l.trim_start().starts_with("image: "));
+    let (own, others): (Vec<_>, Vec<_>) = images.partition(|l| l.contains("${HARMONY_IMAGE:?}"));
+    assert_eq!((own.len(), others.len()), (1, 4));
+    assert!(out.text.contains("moving tag"), "{}", out.text);
+    for line in others {
         let tag = line.rsplit(':').next().unwrap();
         assert!(tag.contains('.'), "not pinned: {line}");
     }
@@ -754,6 +759,70 @@ fn owners() {
         "{}",
         out.text
     );
+}
+
+#[test]
+fn a_moving_image_tag_gives_a_note() {
+    let e = Env::new();
+    let note = |image: &str| {
+        let out = e.init(&["--dry-run", "--image", image]);
+        assert!(out.ok, "{}", out.text);
+        out.text.contains("moving tag")
+    };
+    for image in [
+        "ghcr.io/x/harmony-server:main",
+        "x/server:latest",
+        "localhost:5000/server",
+    ] {
+        assert!(note(image), "{image}");
+    }
+    let digest = format!("ghcr.io/x/harmony-server:main@sha256:{}", "0a".repeat(32));
+    for image in ["ghcr.io/x/harmony-server:0.3.1", &digest] {
+        assert!(!note(image), "{image}");
+    }
+    assert!(!e.init(&["--image", "x/server@sha256:12"]).ok);
+    // The default is one, and says so. The other images are exact versions.
+    let out = e.init(&[]);
+    assert!(out.text.contains("harmony-server:main"), "{}", out.text);
+    assert!(out.text.contains("moving tag"), "{}", out.text);
+}
+
+#[test]
+fn what_the_admin_has_to_know_is_in_the_output() {
+    let e = Env::new();
+    let docker = e.init(&["--engine", "docker"]).text;
+    // An old AAAA record breaks the certificate, and voice breaks when the address changes.
+    for part in ["AAAA", "203.0.113.10 changes"] {
+        assert!(docker.contains(part), "no {part} in:\n{docker}");
+    }
+    let podman = e.init(&["--engine", "podman", "--sfu-port", "7999"]).text;
+    for part in ["podman-restart.service", "one address"] {
+        assert!(podman.contains(part), "no {part} in:\n{podman}");
+        assert!(!docker.contains(part), "{docker}");
+    }
+    let off = e.init(&["--voice", "off"]).text;
+    assert!(!off.contains("203.0.113.10 changes"), "{off}");
+    // An edit of a mounted file counts only after a restart.
+    e.edit("config/caddy/Caddyfile", "404", "403");
+    let out = e.init(&["--voice", "off"]).text;
+    assert!(out.contains("compose restart caddy"), "{out}");
+}
+
+/// In a container without the folder of the host, the files and their secrets would vanish.
+#[test]
+fn a_container_needs_the_folder() {
+    let e = Env::new();
+    let in_container = |args: &[&str]| {
+        let answers = e.tmp.path().join("answers.toml");
+        let mut c = e.command(&["--yes", "--answers", answers.to_str().unwrap()]);
+        run(c.args(args).env("HARMONY_DEPLOY_CONTAINER", "1"))
+    };
+    let out = in_container(&[]);
+    assert!(!out.ok && out.text.contains("-v "), "{}", out.text);
+    assert!(!e.dir().exists());
+    assert!(in_container(&["--dry-run"]).ok);
+    let out = in_container(&["--up"]);
+    assert!(!out.ok && out.text.contains("without --up"), "{}", out.text);
 }
 
 #[test]

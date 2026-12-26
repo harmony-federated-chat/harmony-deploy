@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 # The toolchain (tests, lint; see the Makefile), the static binary, and an image with only that
-# binary:  podman run --rm -it -v /opt/stacks/harmony:/out:z harmony-deploy init --domain ...
+# binary:  podman run --rm -it -v /opt/stacks/harmony:/out:z harmony-deploy init --project harmony ...
 FROM docker.io/library/rust:1.100.1-bookworm AS toolchain
 LABEL org.harmony.build="harmony-deploy"
 RUN rustup target add "$(uname -m)-unknown-linux-musl" && rustup component add clippy rustfmt
@@ -22,5 +22,5 @@ LABEL org.opencontainers.image.title="harmony-deploy" \
       org.opencontainers.image.licenses="AGPL-3.0-or-later" \
       org.opencontainers.image.source="https://github.com/harmony-federated-chat/harmony-deploy"
 COPY --from=build /harmony-deploy /harmony-deploy
-ENV HARMONY_DEPLOY_DIR=/out
+ENV HARMONY_DEPLOY_DIR=/out HARMONY_DEPLOY_CONTAINER=1
 ENTRYPOINT ["/harmony-deploy"]

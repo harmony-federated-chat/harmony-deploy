@@ -4,14 +4,14 @@
 //! The command line of harmony-deploy.
 
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use harmony_deploy::answers::{Answers, Storage, VoiceMode};
 use harmony_deploy::plan::{Allow, plan, saved_answers};
 use harmony_deploy::proxy::Proxy;
-use harmony_deploy::{Error, Result, apply::apply, net, report};
+use harmony_deploy::{Error, Result, apply::apply, net, render, report};
 
 mod engine;
 
@@ -195,8 +195,25 @@ fn run(mut init: Init) -> Result<()> {
         Some(a) => a,
         None => saved_answers(&dir)?.unwrap_or_default(),
     };
+    let in_container = std::env::var_os("HARMONY_DEPLOY_CONTAINER").is_some();
+    if in_container {
+        check_container(&init, &dir)?;
+    }
     init.given.put_into(&mut answers);
     answers.normalize();
+    // The project gets its name from the folder, and that name is only known outside.
+    if in_container
+        && answers.project.is_empty()
+        && net::is_mount(&dir)
+        && !dir.join(render::COMPOSE).exists()
+        && !init.dry_run
+    {
+        return Err(Error(
+            "Give the stack a name with --project, for example the name of its folder. Two servers \
+             on one machine need two names."
+                .into(),
+        ));
+    }
     if answers.has_voice()
         && answers.voice.public_ips.is_empty()
         && let Some(ip) = net::public_ip()
@@ -243,8 +260,39 @@ fn run(mut init: Init) -> Result<()> {
         print!(
             "\n{}\n{}",
             report::network(&plan),
-            report::next_steps(&plan, engine.name(), engine.is_podman(), init.up)
+            report::next_steps(
+                &plan,
+                &report::Start {
+                    engine: engine.name(),
+                    podman: engine.is_podman(),
+                    done: init.up,
+                    in_container,
+                }
+            )
         );
+    }
+    Ok(())
+}
+
+/// What only goes wrong in a container: it sees neither the engine nor the folder of the host.
+fn check_container(init: &Init, dir: &Path) -> Result<()> {
+    if init.up {
+        return Err(Error(
+            "In a container harmony-deploy cannot start the server. Run it without --up, and use \
+             the command it prints."
+                .into(),
+        ));
+    }
+    if init.dry_run {
+        return Ok(());
+    }
+    if !net::is_mounted(dir) {
+        return Err(Error(format!(
+            "{0} is inside this container, so the files and their secrets would vanish with it. \
+             Nothing was written.\n\
+             Mount the folder of the stack: -v /opt/stacks/harmony:{0}",
+            dir.display()
+        )));
     }
     Ok(())
 }

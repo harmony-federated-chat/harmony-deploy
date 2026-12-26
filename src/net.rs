@@ -50,6 +50,29 @@ fn overlap(routes: &str, subnet: &str) -> Option<String> {
     })
 }
 
+/// Whether `dir` or a folder above it is mounted from outside, seen from inside a container.
+/// The container's own root does not count.
+pub fn is_mounted(dir: &std::path::Path) -> bool {
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    dir.ancestors()
+        .filter(|d| d.parent().is_some())
+        .any(|d| is_mount_point(&mounts, d))
+}
+
+/// Whether `dir` itself is where something is mounted: then its name is not the one outside.
+pub fn is_mount(dir: &std::path::Path) -> bool {
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    is_mount_point(&mounts, dir)
+}
+
+fn is_mount_point(mounts: &str, dir: &std::path::Path) -> bool {
+    // A space is written as \040.
+    let dir = dir.to_string_lossy().replace(' ', "\\040");
+    mounts
+        .lines()
+        .any(|l| l.split(' ').nth(4).is_some_and(|at| at == dir))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,6 +89,14 @@ mod tests {
         assert_eq!(clash("192.168.1.0/24").as_deref(), Some("eth0"));
         assert_eq!(clash("10.100.7.0/24").as_deref(), Some("wg0"));
         assert_eq!(clash("10.7.6.0/24").as_deref(), Some("tun0"));
+    }
+
+    #[test]
+    fn mounts() {
+        let mounts = "22 1 0:5 / / rw - overlay overlay rw\n\
+                      23 22 0:6 /srv /my\\040stacks rw - ext4 /dev/sda rw\n";
+        let mount = |d: &str| is_mount_point(mounts, std::path::Path::new(d));
+        assert!(mount("/my stacks") && !mount("/my stacks/harmony") && !mount("/out"));
     }
 
     #[test]

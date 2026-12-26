@@ -91,7 +91,8 @@ fn lock(plan: &Plan) -> Result<File> {
     Ok(folder)
 }
 
-fn is_root() -> bool {
+/// Whether this process is root.
+pub fn is_root() -> bool {
     fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
 }
 

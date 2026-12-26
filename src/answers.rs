@@ -186,6 +186,13 @@ impl Answers {
             .unwrap_or_else(|| format!("turn.{}", self.domain))
     }
 
+    /// Whether the image is a tag that gets new contents, such as `main` or `latest`.
+    pub fn image_moves(&self) -> bool {
+        let name = self.image.rsplit('/').next().unwrap_or_default();
+        let version = |tag: &str| tag.contains(|c: char| c.is_ascii_digit());
+        !name.contains('@') && !name.split_once(':').is_some_and(|(_, tag)| version(tag))
+    }
+
     pub fn has_voice(&self) -> bool {
         self.voice.mode != VoiceMode::Off
     }
@@ -276,8 +283,15 @@ impl Answers {
             );
         }
         let image_char = |c: char| c.is_ascii_alphanumeric() || "._-/:@".contains(c);
+        let digest = self.image.split_once('@').map(|(_, digest)| digest);
+        let hex = |d: &str| d.len() == 64 && d.chars().all(|c| c.is_ascii_hexdigit());
         if self.image.is_empty() || !self.image.chars().all(image_char) {
             add("image", format!("{:?} is not an image name", self.image));
+        } else if digest.is_some_and(|d| !d.strip_prefix("sha256:").is_some_and(hex)) {
+            add(
+                "image",
+                format!("{:?}: a digest is sha256: and 64 digits", self.image),
+            );
         }
         let project_char =
             |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c);

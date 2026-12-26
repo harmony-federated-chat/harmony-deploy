@@ -5,6 +5,7 @@
 
 use std::fmt::Write as _;
 
+use crate::apply::is_root;
 use crate::managed::Action;
 use crate::plan::Plan;
 
@@ -16,6 +17,12 @@ pub fn changes(plan: &Plan) -> String {
             Action::Create => "new",
             Action::Update => "changed",
             Action::Unchanged => continue,
+            Action::KeepEdited if f.path.starts_with("config/caddy/") => {
+                "edited by you, left alone (an edit counts after: compose restart caddy)"
+            }
+            Action::KeepEdited if f.path.starts_with("config/coturn/") => {
+                "edited by you, left alone (an edit counts after: compose restart coturn)"
+            }
             Action::KeepEdited => "edited by you, left alone",
             Action::Conflict => "edited by you, left alone; the new version goes to",
         };
@@ -77,6 +84,15 @@ pub fn network(plan: &Plan) -> String {
     for r in &plan.dns {
         let _ = writeln!(s, "  {:<34} {}", r.name, r.value);
     }
+    s += "  Only type A: the server has no IPv6 yet. Remove AAAA records of these names, they break\n  \
+          the certificate or make all visitors look like one.\n";
+    if let Some(ip) = &plan.voice_ip {
+        let _ = writeln!(
+            s,
+            "  When {ip} changes (most home connections), change the records and run init again with\n  \
+             the new --public-ips. Until then voice does not work from outside."
+        );
+    }
     s += "Ports to open in the firewall, and to forward in the router if there is one:\n";
     for p in &plan.ports {
         let _ = writeln!(
@@ -89,29 +105,60 @@ pub fn network(plan: &Plan) -> String {
     s
 }
 
-/// How to start, and how to sign in the first time. podman-compose cannot replace the containers
-/// of a running stack, so they have to be removed first.
-pub fn next_steps(plan: &Plan, engine: &str, podman: bool, started: bool) -> String {
+/// How the server is started.
+pub struct Start<'a> {
+    pub engine: &'a str,
+    /// podman-compose cannot replace the containers of a running stack, so they have to be
+    /// removed first.
+    pub podman: bool,
+    /// By `--up`, just now.
+    pub done: bool,
+    /// harmony-deploy itself runs in a container, so the folder has another name outside.
+    pub in_container: bool,
+}
+
+/// How to start, and how to sign in the first time.
+pub fn next_steps(plan: &Plan, start: &Start) -> String {
+    let engine = start.engine;
     let mut s = String::new();
-    if started {
-        s += "Started. ";
+    if start.done {
+        s += "Started.\n";
     } else {
-        let _ = write!(
+        s += if plan.conflicts().next().is_some() {
+            "When you have merged the .new files:\n"
+        } else {
+            "To start it, or to use the changes:\n"
+        };
+        if start.in_container {
+            s += "  (in the folder you mounted, on the machine itself)\n";
+        } else {
+            let _ = writeln!(s, "  cd {}", plan.dir.display());
+        }
+        if start.podman && !plan.new_folder {
+            let _ = writeln!(s, "  {engine} compose down --remove-orphans");
+        }
+        let _ = writeln!(
             s,
-            "{}:\n  cd {}\n{}",
-            if plan.conflicts().next().is_some() {
-                "When you have merged the .new files"
+            "  {engine} compose up -d{}",
+            if start.podman {
+                ""
             } else {
-                "To start it, or to use the changes"
-            },
-            plan.dir.display(),
-            match (podman, plan.new_folder) {
-                (true, true) => format!("  {engine} compose up -d\n"),
-                (true, false) =>
-                    format!("  {engine} compose down --remove-orphans\n  {engine} compose up -d\n"),
-                (false, _) => format!("  {engine} compose up -d --remove-orphans\n"),
+                " --remove-orphans"
             }
         );
+        if start.in_container && !start.podman {
+            s += "  (with podman: run this again with --engine podman to see its commands)\n";
+        }
+    }
+    if start.podman {
+        s += "Once, so that the server is back after the machine restarts:\n";
+        s += if is_root() {
+            "  sudo systemctl enable podman-restart.service\n"
+        } else {
+            "  systemctl --user enable podman-restart.service\n  loginctl enable-linger\n"
+        };
+        s += "Without root, podman gives all visitors one address. They share the limits against\n\
+              abuse, so one of them can use those up for all.\n";
     }
     let _ = writeln!(
         s,

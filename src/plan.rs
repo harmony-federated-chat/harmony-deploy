@@ -36,6 +36,8 @@ pub struct Plan {
     pub files: Vec<FileChange>,
     pub ports: Vec<Port>,
     pub dns: Vec<DnsRecord>,
+    /// Where voice reaches this machine: a changed one has to be told.
+    pub voice_ip: Option<String>,
     pub warnings: Vec<String>,
 }
 
@@ -251,6 +253,12 @@ pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
         files,
         ports: ports(answers),
         dns: dns(answers),
+        voice_ip: answers
+            .voice
+            .public_ips
+            .first()
+            .filter(|_| answers.has_voice())
+            .cloned(),
         warnings,
     })
 }
@@ -523,6 +531,14 @@ fn warnings(a: &Answers) -> Vec<String> {
         all.push(format!(
             "People always use ports 80 and 443. Forward 80 to {http_port} and 443 to \
              {https_port} in your router or firewall."
+        ));
+    }
+    if a.image_moves() {
+        all.push(format!(
+            "{} is a moving tag: it can become a newer server that changes the database, and \
+             then there is no way back. Give a version or a digest (--image name@sha256:...), and \
+             make a backup before you change it.",
+            a.image
         ));
     }
     if a.has_voice() {
