@@ -218,6 +218,7 @@ fn run(mut init: Init) -> Result<()> {
 
     let engine = init.engine.unwrap_or_else(find_engine);
     let changed = plan.has_changes();
+    let replace = changed && !plan.new_folder && needs_down(&engine);
     if changed {
         if !init.yes {
             confirm(init.non_interactive)?;
@@ -232,13 +233,13 @@ fn run(mut init: Init) -> Result<()> {
                 "Not started: merge the .new files first, then run again.".into(),
             ));
         }
-        start(&engine, &dir)?;
+        start(&engine, &dir, replace)?;
     }
     if changed || init.up {
         print!(
             "\n{}\n{}",
             report::network(&plan),
-            report::next_steps(&plan, &engine, init.up)
+            report::next_steps(&plan, &engine, init.up, replace)
         );
     }
     Ok(())
@@ -272,10 +273,30 @@ fn find_engine() -> String {
         .to_owned()
 }
 
-fn start(engine: &str, dir: &Path) -> Result<()> {
-    println!("Starting: {engine} compose up -d");
+/// Whether containers from before a change have to go first. podman-compose 1.6 removes the
+/// whole stack when it replaces one container with --remove-orphans, and then waits forever.
+fn needs_down(engine: &str) -> bool {
+    Path::new(engine)
+        .file_name()
+        .is_some_and(|name| name == "podman")
+}
+
+/// Starts the stack; `replace` when it may be running with older files.
+fn start(engine: &str, dir: &Path, replace: bool) -> Result<()> {
+    if !needs_down(engine) {
+        return compose(engine, dir, &["up", "-d", "--remove-orphans"]);
+    }
+    if replace {
+        compose(engine, dir, &["down"])?;
+    }
+    compose(engine, dir, &["up", "-d"])
+}
+
+fn compose(engine: &str, dir: &Path, args: &[&str]) -> Result<()> {
+    println!("Running: {engine} compose {}", args.join(" "));
     let status = Command::new(engine)
-        .args(["compose", "up", "-d", "--remove-orphans"])
+        .arg("compose")
+        .args(args)
         .current_dir(dir)
         .status()
         .map_err(|e| {

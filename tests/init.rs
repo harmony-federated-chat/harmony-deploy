@@ -419,16 +419,43 @@ fn voice_modes() {
     assert_eq!(e.value("TURN_SECRET"), secret);
 }
 
+/// What a stand-in for the engine with this name is asked to do, run by run.
+fn engine_calls(name: &str, runs: &[&[&str]]) -> String {
+    let e = Env::new();
+    let fake = e.tmp.path().join(name);
+    fs::write(
+        &fake,
+        "#!/bin/sh\necho \"$(pwd | grep -o 'stacks/.*'): $*\" >> \"$0.log\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    for args in runs {
+        let mut all = vec!["--up", "--engine", fake.to_str().unwrap()];
+        all.extend(*args);
+        let out = e.init(&all);
+        assert!(out.ok, "{}", out.text);
+    }
+    fs::read_to_string(e.tmp.path().join(format!("{name}.log"))).unwrap()
+}
+
 #[test]
 fn up_runs_compose_in_the_folder() {
-    let e = Env::new();
-    let fake = e.tmp.path().join("engine");
-    fs::write(&fake, "#!/bin/sh\necho \"$(pwd): $*\" > \"$0.log\"\n").unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
-    let out = e.init(&["--up", "--engine", fake.to_str().unwrap()]);
-    assert!(out.ok, "{}", out.text);
-    let log = fs::read_to_string(e.tmp.path().join("engine.log")).unwrap();
-    assert!(log.contains("stacks/harmony: compose up -d"), "{log}");
+    let up = "stacks/harmony: compose up -d --remove-orphans\n";
+    assert_eq!(
+        engine_calls("docker", &[&[], &["--sfu-port", "7999"]]),
+        up.repeat(2)
+    );
+}
+
+/// podman-compose 1.6 removes too much when it replaces the containers of a running stack.
+#[test]
+fn podman_stops_a_changed_stack_first() {
+    let calls = engine_calls("podman", &[&[], &[], &["--sfu-port", "7999"]]);
+    let (up, down) = (
+        "stacks/harmony: compose up -d\n",
+        "stacks/harmony: compose down\n",
+    );
+    assert_eq!(calls, [up, up, down, up].concat());
 }
 
 #[test]

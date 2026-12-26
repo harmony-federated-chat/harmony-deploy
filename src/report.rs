@@ -78,16 +78,22 @@ pub fn network(plan: &Plan) -> String {
     s
 }
 
-/// How to start, and how to sign in the first time.
-pub fn next_steps(plan: &Plan, engine: &str, started: bool) -> String {
+/// How to start, and how to sign in the first time. `replace`: with this engine, containers
+/// from before the change have to be removed first.
+pub fn next_steps(plan: &Plan, engine: &str, started: bool, replace: bool) -> String {
     let mut s = String::new();
     if started {
         s += "Started. ";
     } else {
         let _ = write!(
             s,
-            "To start it, or to use the changes:\n  cd {}\n  {engine} compose up -d\n",
-            plan.dir.display()
+            "To start it, or to use the changes:\n  cd {}\n{}  {engine} compose up -d\n",
+            plan.dir.display(),
+            if replace {
+                format!("  {engine} compose down\n")
+            } else {
+                String::new()
+            }
         );
     }
     let _ = writeln!(

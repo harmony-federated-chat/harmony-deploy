@@ -146,7 +146,7 @@ impl Answers {
         };
         format!(
             "# The answers this folder was made from. No secrets here.\n\
-             # Change them and run `harmony-deploy init` in this folder's name again.\n\n{}",
+             # Change them, then run `harmony-deploy init --dir <this folder>` again.\n\n{}",
             toml::to_string(&kept).expect("answers are plain values")
         )
     }

@@ -181,6 +181,8 @@ copy_certificate() {
         echo "gave the TURN server a new certificate"
     fi
 }
+# The folder may be root's own; the TURN server must be able to look into it.
+chmod 755 /turn-cert
 while :; do
     if copy_certificate; then sleep 60; else sleep 5; fi
 done &
@@ -197,12 +199,12 @@ tls-listening-port=5349
 use-auth-secret
 fingerprint
 stale-nonce=600
-no-dtls
 no-tcp-relay
 no-multicast-peers
 denied-peer-ip=0.0.0.0-255.255.255.255
 denied-peer-ip=::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
-user-quota=12
+# Per credential, which lasts an hour: each join makes several, and lost ones linger.
+user-quota=100
 total-quota=1200
 log-file=stdout
 simple-log
@@ -221,6 +223,8 @@ conf=/tmp/turnserver.conf
     echo "realm=$TURN_HOST"
     echo "static-auth-secret=$TURN_SECRET"
     echo "allowed-peer-ip=$SFU_IP"
+    # This container's address on the compose network.
+    echo "relay-ip=$(hostname -i | tr ' ' '\n' | grep -m 1 -F .)"
 } > "$conf" || exit 1
 unset TURN_SECRET
 
