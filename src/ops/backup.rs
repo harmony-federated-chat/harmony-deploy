@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use super::archive::{self, Image, Manifest, Writer};
 use super::engine::{Container, Engine};
-use super::{Context, STACK_DIRS, Service, Stack, size, stack_files, stamp, unfinished};
+use super::{Context, STACK_DIRS, Service, Stack, exchange, size, stack_files, stamp, unfinished};
 use crate::{Error, Result, apply, io_error};
 
 /// Where backups go in the stack's folder.
@@ -72,7 +72,19 @@ pub fn make(cx: &Context, dir: &Path, options: &Options) -> Result<Backup> {
     }
     let _lock = apply::lock_folder(dir)?;
     unfinished::refuse(cx, dir)?;
-    make_held(cx, &stack, options).map_err(|e| match cx.check_cancel() {
+    let made = make_held(cx, &stack, options).map(|mut made| {
+        if let Ok((engine, _)) = stack.engine(cx) {
+            let left = exchange::left_overs(&engine, dir, &stack.project);
+            if !left.is_empty() {
+                made.notes.push(format!(
+                    "A restore that was cut off left copies that nobody needs. To remove them:\n  {}",
+                    left.join("\n  ")
+                ));
+            }
+        }
+        made
+    });
+    made.map_err(|e| match cx.check_cancel() {
         Err(_) => Error("Stopped. No backup was made.".into()),
         Ok(()) => e,
     })

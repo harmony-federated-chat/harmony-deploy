@@ -98,7 +98,10 @@ pub fn check(cx: &Context, dir: &Path, image: Option<&str>) -> Result<Offer> {
     let wanted = match image {
         Some(image) => image.to_owned(),
         None => match split_tag(&answers.image) {
-            (_, None) if answers.image.contains('@') => {
+            (_, tag)
+                if answers.image.starts_with("sha256:")
+                    || tag.is_none() && answers.image.contains('@') =>
+            {
                 return Err(Error(
                     "The image in use is given by its digest only, so there is no newer one to look \
                      for. Give the new one with --image."

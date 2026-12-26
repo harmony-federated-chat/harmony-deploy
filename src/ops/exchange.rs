@@ -564,6 +564,26 @@ pub(crate) fn remove_command(engine: &Engine, place: &str) -> String {
     }
 }
 
+/// What a restore left that was killed before it changed anything, as commands that remove it. For
+/// whoever holds the folder's lock: then no other restore is at work here.
+pub(crate) fn left_overs(engine: &Engine, dir: &Path, project: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for (at, is_ours) in [
+        (dir.to_owned(), ".harmony-restore-"),
+        (dir.join("data"), ".new-2"),
+    ] {
+        let entries = fs::read_dir(&at).into_iter().flatten().flatten();
+        let names = entries.map(|e| e.file_name().to_string_lossy().into_owned());
+        let ours = names.filter(|n| n.contains(is_ours));
+        found.extend(ours.map(|n| at.join(n).display().to_string()));
+    }
+    let volumes = engine.ask(&["volume", "ls", "-q"]).unwrap_or_default();
+    let ours = |v: &&str| v.starts_with(&format!("{project}_")) && v.contains("-data.new-2");
+    found.extend(volumes.lines().filter(ours).map(str::to_owned));
+    found.sort();
+    found.iter().map(|f| remove_command(engine, f)).collect()
+}
+
 /// The projects to stop: the backup's, and the one that is in the folder now.
 pub(crate) fn projects(project: &str, dir: &Path) -> Result<Vec<String>> {
     let mut all = vec![project.to_owned()];

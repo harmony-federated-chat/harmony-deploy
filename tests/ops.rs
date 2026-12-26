@@ -583,8 +583,10 @@ fn a_backup_without_the_key_or_the_sign_in_is_none() {
     let e = Env::new();
     e.state("variables-c2", "HARMONY_CHAT_STORAGE_DIR=/mnt/big");
     e.write("notes.txt", "x");
+    let left = "data/postgres.new-2026-01-01T00-00-00Z";
+    fs::create_dir(e.dir().join(left)).unwrap();
     let out = e.run("backup", &[]).good();
-    out.says(&["NOT in the backup", "/mnt/big", "notes.txt"]);
+    out.says(&["NOT in the backup", "/mnt/big", "notes.txt", "rm -rf", left]);
 }
 
 #[test]
@@ -622,6 +624,11 @@ fn an_upgrade_looks_for_everything_before_it_closes_the_server() {
     e.state("room", "1000000000000 90000000");
     e.run("upgrade", &new).bad(&["way back", "Make room"]);
     untouched(&e);
+    // Without a name there is no newer one to look for.
+    let e = Env::new();
+    e.run("init", &["--yes", "--image", "sha256:one"]).good();
+    e.run("upgrade", &["--yes"])
+        .bad(&["digest only", "--image"]);
     // Another service's image.
     let e = Env::new();
     e.state("missing", "coturn");
