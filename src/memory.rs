@@ -45,6 +45,11 @@ impl Memory {
         }
     }
 
+    /// Reads the file again.
+    pub fn again(&self) -> Self {
+        self.path.as_deref().map(Self::at).unwrap_or_default()
+    }
+
     /// The answers that were given for a folder and not written yet.
     pub fn draft(&self, dir: &Path) -> BTreeMap<&'static str, String> {
         let there = self.folders.get(&*dir.to_string_lossy());
