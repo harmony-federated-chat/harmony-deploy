@@ -14,9 +14,9 @@ use similar::TextDiff;
 use crate::answers::{self, Answers, Storage};
 use crate::env_file::Parts;
 use crate::managed::{self, Action};
-use crate::proxy::Proxy;
+use crate::proxy::{Kind, Publish};
 use crate::secrets::{self, Secrets};
-use crate::{Error, Result, apply, env_file, io_error, net, render};
+use crate::{Error, Result, apply, env_file, io_error, net, render, snippets};
 
 /// What may be done that is refused otherwise.
 #[derive(Clone, Copy, Debug, Default)]
@@ -36,6 +36,12 @@ pub struct Plan {
     pub files: Vec<FileChange>,
     pub ports: Vec<Port>,
     pub dns: Vec<DnsRecord>,
+    /// The name of Harmony's service in the compose file.
+    pub harmony_service: String,
+    /// What to do with a proxy outside the stack.
+    pub proxy_steps: Option<String>,
+    /// Only these may reach the services, and only a firewall can see to it.
+    pub firewall: Option<Firewall>,
     /// Where voice reaches this machine: a changed one has to be told.
     pub voice_ip: Option<String>,
     pub warnings: Vec<String>,
@@ -70,6 +76,12 @@ pub struct Port {
     pub number: u16,
     pub protocol: &'static str,
     pub purpose: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Firewall {
+    pub allowed: Vec<String>,
+    pub at: Publish,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,7 +121,12 @@ impl Plan {
 pub fn saved_answers(dir: &Path) -> Result<Option<Answers>> {
     let path = dir.join(answers::FILE);
     match read(&path)? {
-        Some(_) => Answers::load(&path).map(Some),
+        Some(_) => {
+            let mut saved = Answers::load(&path)?;
+            // So that only a difference in meaning counts.
+            saved.normalize();
+            Ok(Some(saved))
+        }
         None => Ok(None),
     }
 }
@@ -148,6 +165,7 @@ fn project_of(compose: &str) -> Option<&str> {
 
 pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
     let mut answers = answers.clone();
+    answers.normalize();
     if answers.project.is_empty() {
         answers.project = project(dir)?;
     }
@@ -253,6 +271,16 @@ pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
         files,
         ports: ports(answers),
         dns: dns(answers),
+        harmony_service: answers.harmony_service(),
+        proxy_steps: (!answers.proxy.is_caddy()).then(|| snippets::steps(answers)),
+        firewall: answers
+            .proxy
+            .publish()
+            .filter(|_| answers.proxy.kind == Kind::Remote)
+            .map(|at| Firewall {
+                allowed: answers.proxy.trusted_proxies.clone(),
+                at,
+            }),
         voice_ip: answers
             .voice
             .public_ips
@@ -500,39 +528,126 @@ fn ports(a: &Answers) -> Vec<Port> {
 }
 
 fn dns(a: &Answers) -> Vec<DnsRecord> {
-    let value = a
+    let here = "<public address of this machine>".to_owned();
+    let machine = a
         .voice
         .public_ips
         .first()
         .filter(|_| a.has_voice())
-        .cloned()
-        .unwrap_or_else(|| "<public address of this machine>".into());
-    let mut names = vec![a.domain.clone(), a.auth_host()];
-    if a.has_coturn() && !names.contains(&a.turn_host()) {
-        names.push(a.turn_host());
+        .map_or(here.clone(), |ip| match ip.parse::<Ipv4Addr>() {
+            Ok(_) => ip.clone(),
+            Err(_) => format!("the same address as {ip}"),
+        });
+    let web = match a.proxy.kind {
+        Kind::Remote => "<public address of your proxy>".to_owned(),
+        Kind::Tunnel => "<your tunnel, as its provider says>".to_owned(),
+        _ => machine.clone(),
+    };
+    let mut names = vec![a.web_host().to_owned()];
+    if a.has_web_host() {
+        names.push(a.domain.clone());
     }
-    names
-        .into_iter()
+    names.push(a.auth_host());
+    let mut all: Vec<_> = names
+        .iter()
         .map(|name| DnsRecord {
-            name,
-            value: value.clone(),
+            name: name.clone(),
+            value: web.clone(),
         })
-        .collect()
+        .collect();
+    if a.has_coturn() && !names.contains(&a.turn_host()) {
+        all.push(DnsRecord {
+            name: a.turn_host(),
+            value: machine,
+        });
+    }
+    // The name that follows the address by itself has its record already.
+    all.retain(|r| r.value != format!("the same address as {}", r.name));
+    all
+}
+
+/// What is different with the chosen proxy.
+fn proxy_warnings(a: &Answers) -> Vec<String> {
+    let mut all = Vec::new();
+    let proxy = &a.proxy;
+    if a.has_web_host() {
+        all.push(format!(
+            "People have addresses at {}, and the server runs on {}. So https://{}{} must be \
+             passed on to Harmony, also when another machine has that site.",
+            a.domain,
+            a.web_host(),
+            a.domain,
+            snippets::DISCOVERY
+        ));
+    }
+    if a.has_coturn() && !a.has_turns() && !proxy.is_caddy() {
+        all.push(
+            "No TURN over TLS, because this stack has no certificate: people behind the strictest \
+             firewalls have no voice. If your proxy or certbot keeps a certificate for the TURN \
+             name in files, give them with --turn-certificate and --turn-key."
+                .into(),
+        );
+    }
+    match proxy.kind {
+        Kind::Remote => {
+            all.push(
+                "Between your proxy and this machine the traffic is not encrypted. Use your own \
+                 network or a VPN such as WireGuard, never the open internet."
+                    .into(),
+            );
+            let public = |p: &&String| {
+                let ip = p.split('/').next().unwrap_or_default().parse();
+                ip.is_ok_and(|ip| !net::is_private(ip))
+            };
+            if let Some(p) = proxy.trusted_proxies.iter().find(public) {
+                all.push(format!(
+                    "{p} is a public address. Harmony believes only a proxy with a private one, \
+                     so all people look like one visitor and share the limits against abuse. \
+                     Connect the two machines with a VPN and give the addresses in it."
+                ));
+            }
+        }
+        Kind::Tunnel if a.has_voice() => {
+            all.push(format!(
+                "A tunnel carries only the web, not voice. Voice goes straight to this machine, so \
+                 the ports below must be open here{}. If you cannot open ports, use --voice off.",
+                if a.has_coturn() {
+                    format!(
+                        ", and {} must point to this machine itself (in Cloudflare: \"DNS only\", \
+                         the grey cloud)",
+                        a.turn_host()
+                    )
+                } else {
+                    String::new()
+                }
+            ));
+            if a.has_coturn()
+                && [&*a.domain, a.web_host(), &a.auth_host()].contains(&&*a.turn_host())
+            {
+                all.push(format!(
+                    "{} goes through the tunnel, so TURN cannot work there. Give another name \
+                     with --turn-host.",
+                    a.turn_host()
+                ));
+            }
+        }
+        _ => {}
+    }
+    all
 }
 
 fn warnings(a: &Answers) -> Vec<String> {
     let mut all = Vec::new();
-    if let Proxy::Caddy {
-        http_port,
-        https_port,
-    } = a.proxy
-        && (http_port, https_port) != (80, 443)
+    if a.proxy.is_caddy()
+        && let [(_, http), (_, https)] = a.proxy.host_ports()[..]
+        && (http, https) != (80, 443)
     {
         all.push(format!(
-            "People always use ports 80 and 443. Forward 80 to {http_port} and 443 to \
-             {https_port} in your router or firewall."
+            "People always use ports 80 and 443. Forward 80 to {http} and 443 to {https} in your \
+             router or firewall."
         ));
     }
+    all.extend(proxy_warnings(a));
     if a.image_moves() {
         all.push(format!(
             "{} is a moving tag: it can become a newer server that changes the database, and \

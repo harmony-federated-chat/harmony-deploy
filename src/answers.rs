@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::proxy::Proxy;
+use crate::proxy::{Kind, Proxy};
 use crate::{Error, Result, io_error};
 
 /// The name of the answers file in the stack's folder.
@@ -25,6 +25,10 @@ pub struct Answers {
     pub dir: Option<PathBuf>,
     pub domain: String,
     pub admin_email: String,
+    /// Where the web client and the API run, when that is not the domain itself. Default: the
+    /// domain, see [`Answers::web_host`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_host: Option<String>,
     /// Default: `auth.<domain>`, see [`Answers::auth_host`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_host: Option<String>,
@@ -61,20 +65,48 @@ pub struct Voice {
     /// The compose network of coturn and the media server: coturn may only relay to that one, so
     /// it needs a fixed address.
     pub subnet: String,
-    pub certificate: Certificate,
+    /// Default: follows the proxy, see [`Answers::certificate`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<Certificate>,
 }
 
 /// Where the TURN server's TLS certificate comes from.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "source", rename_all = "lowercase", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", try_from = "RawCertificate")]
 pub enum Certificate {
     /// The bundled Caddy gets it and hands over a copy.
-    #[default]
     Caddy,
-    /// Files that somebody else keeps up to date, such as an existing proxy. Not built yet.
+    /// Files that somebody else keeps up to date, such as an existing proxy or certbot.
     Files { certificate: PathBuf, key: PathBuf },
     /// No TURN over TLS.
     None,
+}
+
+/// As it is written. The first version called the kind `source`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCertificate {
+    #[serde(alias = "source")]
+    kind: String,
+    certificate: Option<PathBuf>,
+    key: Option<PathBuf>,
+}
+
+impl TryFrom<RawCertificate> for Certificate {
+    type Error = String;
+
+    fn try_from(raw: RawCertificate) -> std::result::Result<Self, String> {
+        match (&*raw.kind, raw.certificate, raw.key) {
+            ("caddy", None, None) => Ok(Self::Caddy),
+            ("none", None, None) => Ok(Self::None),
+            ("files", Some(certificate), Some(key)) => Ok(Self::Files { certificate, key }),
+            ("files", ..) => Err("\"files\" needs both certificate and key".into()),
+            ("caddy" | "none", ..) => Err("certificate and key are only for \"files\"".into()),
+            (other, ..) => Err(format!(
+                "{other:?} is not one of \"caddy\", \"files\" and \"none\""
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +125,7 @@ impl Default for Answers {
             dir: None,
             domain: String::new(),
             admin_email: String::new(),
+            web_host: None,
             auth_host: None,
             image: "ghcr.io/harmony-federated-chat/harmony-server:main".to_owned(),
             project: String::new(),
@@ -114,7 +147,7 @@ impl Default for Voice {
             turn_port: 3478,
             turns_port: 5349,
             subnet: "10.213.77.0/24".to_owned(),
-            certificate: Certificate::Caddy,
+            certificate: None,
         }
     }
 }
@@ -173,6 +206,38 @@ impl Answers {
         all
     }
 
+    pub fn web_host(&self) -> &str {
+        self.web_host.as_deref().unwrap_or(&self.domain)
+    }
+
+    /// Whether the domain itself only has to show where the server is.
+    pub fn has_web_host(&self) -> bool {
+        self.web_host() != self.domain
+    }
+
+    /// The name of Harmony's service. On a network with other stacks it must be nobody else's:
+    /// compose gives every container the name of its service there.
+    pub fn harmony_service(&self) -> String {
+        self.service("harmony", "server")
+    }
+
+    pub fn pocket_id_service(&self) -> String {
+        self.service("pocket-id", "pocket-id")
+    }
+
+    /// The name by which Harmony reaches the database, also when another stack on the shared
+    /// network has a `postgres`.
+    pub fn postgres_name(&self) -> String {
+        self.service("postgres", "postgres")
+    }
+
+    fn service(&self, alone: &str, shared: &str) -> String {
+        match self.proxy.shared_network() {
+            Some(_) => format!("{}-{shared}", self.project),
+            None => alone.to_owned(),
+        }
+    }
+
     pub fn auth_host(&self) -> String {
         self.auth_host
             .clone()
@@ -201,14 +266,24 @@ impl Answers {
         self.voice.mode == VoiceMode::Coturn
     }
 
+    /// Where the TURN server's certificate comes from. Without an answer: from the bundled Caddy
+    /// if it is there, or else nowhere.
+    pub fn certificate(&self) -> &Certificate {
+        match &self.voice.certificate {
+            Some(c) => c,
+            None if self.proxy.is_caddy() => &Certificate::Caddy,
+            None => &Certificate::None,
+        }
+    }
+
     /// Whether there is TURN over TLS.
     pub fn has_turns(&self) -> bool {
-        self.has_coturn() && self.voice.certificate != Certificate::None
+        self.has_coturn() && *self.certificate() != Certificate::None
     }
 
     /// Whether the bundled Caddy hands coturn its certificate.
     pub fn caddy_gives_certificate(&self) -> bool {
-        self.has_coturn() && self.voice.certificate == Certificate::Caddy
+        self.has_coturn() && *self.certificate() == Certificate::Caddy
     }
 
     /// The media server's fixed address.
@@ -232,6 +307,10 @@ impl Answers {
     pub fn normalize(&mut self) {
         let name = |s: &mut String| *s = s.trim().trim_end_matches('.').to_ascii_lowercase();
         name(&mut self.domain);
+        self.web_host.iter_mut().for_each(name);
+        if self.web_host.as_ref() == Some(&self.domain) {
+            self.web_host = None;
+        }
         self.auth_host.iter_mut().for_each(name);
         self.voice.turn_host.iter_mut().for_each(name);
         for s in [
@@ -242,8 +321,12 @@ impl Answers {
         ] {
             *s = s.trim().to_owned();
         }
-        for ip in &mut self.voice.public_ips {
-            *ip = ip.trim().to_owned();
+        self.voice.public_ips.iter_mut().for_each(name);
+        self.proxy.normalize();
+        // The default with that proxy. The first version always wrote it, so with another proxy
+        // it does not tell what somebody wants.
+        if self.voice.certificate == Some(Certificate::Caddy) {
+            self.voice.certificate = None;
         }
     }
 
@@ -264,12 +347,15 @@ impl Answers {
         if !self.domain.is_empty() {
             if let Err(m) = check_host(&self.auth_host()) {
                 add("auth_host", m);
-            } else if self.auth_host() == self.domain {
+            } else if [&*self.domain, self.web_host()].contains(&&*self.auth_host()) {
                 add(
                     "auth_host",
                     "sign-in needs a name of its own, for example auth.<domain>".into(),
                 );
             }
+        }
+        if let Some(Err(m)) = self.web_host.as_deref().map(check_host) {
+            add("web_host", m);
         }
         if self.admin_email.is_empty() {
             add(
@@ -307,8 +393,8 @@ impl Answers {
             );
         }
 
-        if let Some(message) = self.proxy.unsupported() {
-            add("proxy.kind", message);
+        for p in self.proxy.problems() {
+            add(p.field, p.message);
         }
         let mut used = HashMap::new();
         let mut ports = self.proxy.host_ports();
@@ -345,13 +431,19 @@ impl Answers {
                 );
             }
             for ip in &self.voice.public_ips {
+                let v4 = ip.parse::<Ipv4Addr>().ok();
                 if ip.parse::<std::net::Ipv6Addr>().is_ok() {
                     add(
                         "voice.public_ips",
                         format!("{ip}: voice works over IPv4 only for now; give the IPv4 address"),
                     );
-                } else if !ip.parse::<Ipv4Addr>().is_ok_and(|ip| !ip.is_unspecified()) {
-                    add("voice.public_ips", format!("{ip:?} is not an IPv4 address"));
+                } else if v4.is_some_and(|ip| ip.is_unspecified())
+                    || v4.is_none() && check_host(ip).is_err()
+                {
+                    add(
+                        "voice.public_ips",
+                        format!("{ip:?} is not an IPv4 address or a name that has one"),
+                    );
                 }
             }
         }
@@ -361,16 +453,24 @@ impl Answers {
             {
                 add("voice.turn_host", m);
             }
-            match self.voice.certificate {
-                Certificate::Files { .. } => add(
+            match self.certificate() {
+                Certificate::Caddy if self.proxy.kind != Kind::Caddy => add(
                     "voice.certificate",
-                    "\"files\" is not supported yet; use \"caddy\" or \"none\"".into(),
+                    "\"caddy\" needs the bundled Caddy; use \"files\" or \"none\"".into(),
                 ),
-                Certificate::Caddy if !self.proxy.is_caddy() => {
-                    add(
-                        "voice.certificate",
-                        "\"caddy\" needs the bundled Caddy; use \"none\"".into(),
-                    );
+                Certificate::Files { certificate, key } => {
+                    for path in [certificate, key] {
+                        if !is_plain_path(path) {
+                            add(
+                                "voice.certificate",
+                                format!(
+                                    "{:?}: give the full path of a file, with only letters, \
+                                     digits, spaces and . _ - @ + in it",
+                                    path.display().to_string()
+                                ),
+                            );
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -412,6 +512,17 @@ fn check_host(host: &str) -> std::result::Result<(), String> {
         return Err(format!("{host:?} is not a domain name such as example.org"));
     }
     Ok(())
+}
+
+/// A full path of a file, without characters that mean something in YAML or a shell.
+fn is_plain_path(path: &Path) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || " ._-@+/".contains(c);
+    path.is_absolute()
+        && path.file_name().is_some()
+        && path
+            .components()
+            .all(|c| c != std::path::Component::ParentDir)
+        && path.to_str().is_some_and(|p| p.chars().all(plain))
 }
 
 fn is_email(s: &str) -> bool {
@@ -490,13 +601,7 @@ mod tests {
     #[test]
     fn ports_clash() {
         assert_eq!(fields(|a| a.voice.turns_port = 443), ["voice.turns_port"]);
-        assert_eq!(
-            fields(|a| a.proxy = Proxy::Caddy {
-                http_port: 0,
-                https_port: 443
-            }),
-            ["proxy.http_port"]
-        );
+        assert_eq!(fields(|a| a.proxy.http_port = Some(0)), ["proxy.http_port"]);
         assert_eq!(fields(|a| a.voice.sfu_port = 8080), ["voice.sfu_port"]);
         assert!(
             fields(|a| {
@@ -512,6 +617,11 @@ mod tests {
         assert_eq!(fields(|a| a.voice.public_ips.clear()), ["voice.public_ips"]);
         assert_eq!(
             fields(|a| a.voice.public_ips = vec!["2001:db8::1".into()]),
+            ["voice.public_ips"]
+        );
+        assert!(fields(|a| a.voice.public_ips = vec!["home.example.net".into()]).is_empty());
+        assert_eq!(
+            fields(|a| a.voice.public_ips = vec!["1.2.3.4.5/".into()]),
             ["voice.public_ips"]
         );
         assert!(
@@ -557,6 +667,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         let mut full = Answers::parse(&all).unwrap();
+        full.normalize();
         assert_eq!(full.auth_host.take(), Some(a.auth_host()));
         assert_eq!(std::mem::take(&mut full.project), "harmony");
         assert_eq!(full.voice.turn_host.take(), Some(a.turn_host()));

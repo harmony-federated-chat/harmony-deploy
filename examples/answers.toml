@@ -18,18 +18,43 @@ admin_email = "admin@example.org"
 # May an invite link also create an account for somebody who has none?
 #allow_invite_signups = true
 
-# What receives the web traffic. "caddy": the bundled one, with automatic certificates. Planned,
-# not supported yet: "host", "container" and "remote" for a proxy you already run, and "tunnel".
+# The web client and the API run on this name. Default: the domain. With another name, the domain
+# only has to show /.well-known/polyproto-core.
+# web_host = "chat.example.org"
+
+# What receives the web traffic. "caddy": the bundled one, with automatic certificates.
 #[proxy]
 #kind = "caddy"
 #http_port = 80
 #https_port = 443
+#
+# A proxy you have. "host": installed on this machine. "container": in a container on this
+# machine. "remote": on another machine. "tunnel": such as Cloudflare Tunnel or Pangolin.
+# Only the answers that belong to the kind are allowed.
+# kind = "container"
+# Its program: caddy, nginx, nginx-proxy-manager, traefik, haproxy or other; for a tunnel:
+# cloudflared, pangolin or other.
+# software = "nginx-proxy-manager"
+# container, and a tunnel whose program is in a container: its network, which must exist.
+# network = "proxy"
+# host, remote, and a tunnel without a network: where the proxy reaches the services.
+# harmony_port = 8080
+# pocket_id_port = 1411
+# remote: the address of this machine that your proxy reaches, and the ones it connects from.
+# listen = "192.168.1.5"
+# trusted_proxies = ["192.168.1.2"]
+# How many proxies a request passes, when it is more than one.
+# hops = 2
+# traefik: its entry point, and the certificate resolver if it gets the certificates itself.
+# traefik_entrypoint = "websecure"
+# traefik_cert_resolver = "letsencrypt"
 
 [voice]
 # "coturn": voice with the bundled TURN server, for people behind strict firewalls.
 # "direct": voice without TURN. "off": no voice.
 #mode = "coturn"
-# The address people on the internet reach this machine at (IPv4).
+# The address people on the internet reach this machine at (IPv4), or a name that has it. A name
+# is looked up again and again, for an address that changes.
 public_ips = ["203.0.113.10"]
 #sfu_port = 7882
 # The TURN server's name. Default: turn.<domain>. May be the domain itself.
@@ -39,7 +64,10 @@ public_ips = ["203.0.113.10"]
 # The network of the TURN and the media server, a private /24. Change it if it clashes with a network you use.
 #subnet = "10.213.77.0/24"
 
-# Where the TURN server's certificate comes from. "caddy": the bundled Caddy. "none": TURN without
-# TLS, so people behind the strictest firewalls have no voice. "files" is planned.
+# Where the TURN server's certificate comes from. "caddy": the bundled Caddy, the default with it.
+# "files": files that your proxy or certbot keeps up to date. "none": TURN without TLS, so people
+# behind the strictest firewalls have no voice; the default with every other proxy.
 #[voice.certificate]
-#source = "caddy"
+#kind = "caddy"
+# certificate = "/etc/letsencrypt/live/turn.example.org/fullchain.pem"
+# key = "/etc/letsencrypt/live/turn.example.org/privkey.pem"

@@ -32,6 +32,26 @@ pub fn is_cgnat(ip: Ipv4Addr) -> bool {
     a == 100 && (64..128).contains(&b)
 }
 
+/// Whether Harmony takes the visitor's address from the proxy when it connects from `ip`: only
+/// from private addresses, VPNs with 100.64.0.0/10 included.
+pub fn is_private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || is_cgnat(ip),
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_loopback() || ip.is_unicast_link_local(),
+    }
+}
+
+/// `192.168.1.2` or `10.8.0.0/24`, but not everybody (`/0`).
+pub fn is_address_or_network(s: &str) -> bool {
+    let (ip, bits) = s.split_once('/').map_or((s, None), |(ip, b)| (ip, Some(b)));
+    let Ok(ip) = ip.parse::<IpAddr>() else {
+        return false;
+    };
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    !ip.is_unspecified()
+        && bits.is_none_or(|b| b.parse::<u8>().is_ok_and(|b| (1..=max).contains(&b)))
+}
+
 /// The interface whose network `subnet` (a /24) overlaps with, if this machine has one.
 pub fn clash(subnet: &str) -> Option<String> {
     overlap(&std::fs::read_to_string("/proc/net/route").ok()?, subnet)

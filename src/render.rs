@@ -5,10 +5,13 @@
 //! answer rarely changes a file that somebody may have edited, and Dockge and Portainer show
 //! the settings as variables.
 
-use crate::answers::{Answers, Storage};
+use std::path::Path;
+
+use crate::answers::{Answers, Certificate, Storage};
 use crate::managed::hash;
-use crate::proxy::{POCKET_ID_CLOSED, Proxy};
+use crate::proxy::{POCKET_ID_CLOSED, Software, closed_pattern};
 use crate::secrets::Secrets;
+use crate::snippets;
 
 /// Third-party images, always an exact version: an upgrade is a new harmony-deploy.
 pub const CADDY: &str = "docker.io/library/caddy:2.11.9";
@@ -21,14 +24,18 @@ pub const COMPOSE: &str = "compose.yaml";
 
 /// The settings in `.env` that this tool writes. Everybody may see them; the secrets are in
 /// [`crate::secrets::ALL`].
-pub const SETTINGS: [&str; 12] = [
+pub const SETTINGS: [&str; 16] = [
     "HARMONY_DOMAIN",
+    "WEB_HOST",
     "AUTH_HOST",
     "ADMIN_EMAIL",
     "HARMONY_IMAGE",
     "ALLOW_INVITE_SIGNUPS",
     "HTTP_PORT",
     "HTTPS_PORT",
+    "HARMONY_LISTEN",
+    "POCKET_ID_LISTEN",
+    "PROXY_NETWORK",
     "PUBLIC_IPS",
     "SFU_PORT",
     "TURN_HOST",
@@ -72,9 +79,22 @@ pub fn files(a: &Answers, secrets: &Secrets) -> Vec<Generated> {
         ));
         config.push(plain("config/coturn/run.sh", COTURN_RUN.to_owned()));
     }
+    if let Certificate::Files { certificate, key } = a.certificate()
+        && a.has_turns()
+    {
+        config.push(plain(
+            "config/turn-certificate/run.sh",
+            copy_certificate_run(certificate, key),
+        ));
+    }
     let compose = compose(a, &config);
     all.extend(config);
     all.push(plain(COMPOSE, compose));
+    all.extend(
+        snippets::files(a)
+            .into_iter()
+            .map(|(path, body)| plain(path, body)),
+    );
     all
 }
 
@@ -130,12 +150,30 @@ ALLOW_INVITE_SIGNUPS={}
         a.image,
         a.allow_invite_signups,
     );
-    if let Proxy::Caddy {
-        http_port,
-        https_port,
-    } = a.proxy
-    {
-        s += &format!("HTTP_PORT={http_port}\nHTTPS_PORT={https_port}\n");
+    if a.has_web_host() || a.proxy.is_traefik() {
+        s += &format!(
+            "# The web client and the API run on this name.\nWEB_HOST={}\n",
+            a.web_host()
+        );
+    }
+    if a.proxy.is_caddy() {
+        for (name, (_, port)) in ["HTTP_PORT", "HTTPS_PORT"].iter().zip(a.proxy.host_ports()) {
+            s += &format!("{name}={port}\n");
+        }
+    }
+    if let Some(p) = a.proxy.publish() {
+        s += &format!(
+            "# Where your proxy reaches Harmony and Pocket ID. Nobody else may.
+HARMONY_LISTEN={}
+POCKET_ID_LISTEN={}
+",
+            p.harmony, p.pocket_id
+        );
+    }
+    if let Some(network) = a.proxy.shared_network() {
+        s += &format!(
+            "# The existing network of your proxy's container.\nPROXY_NETWORK={network}\n"
+        );
     }
     if a.has_voice() {
         s += &format!(
@@ -171,7 +209,42 @@ SFU_PORT={}
 }
 
 fn caddyfile(a: &Answers) -> String {
-    let mut s = "
+    let mut s = if a.has_web_host() {
+        CADDYFILE.replacen(
+            "{$HARMONY_DOMAIN} {\n\treverse_proxy harmony:8080\n}\n",
+            "{$WEB_HOST} {
+	reverse_proxy harmony:8080
+}
+
+# The domain itself only shows where the server is.
+{$HARMONY_DOMAIN} {
+	handle /.well-known/polyproto-core {
+		reverse_proxy harmony:8080
+	}
+	handle {
+		redir https://{$WEB_HOST}{uri}
+	}
+}
+",
+            1,
+        )
+    } else {
+        CADDYFILE.to_owned()
+    }
+    .replace("CLOSED", &POCKET_ID_CLOSED.join(" "));
+    let others = [a.domain.clone(), a.auth_host(), a.web_host().to_owned()];
+    if a.caddy_gives_certificate() && !others.contains(&a.turn_host()) {
+        s += "
+# Only here to get a certificate for the TURN server.
+{$TURN_HOST} {
+	respond \"This name is for voice calls.\" 404
+}
+";
+    }
+    s
+}
+
+const CADDYFILE: &str = "
 # Automatic HTTPS. The names come from .env; the certificates from Let's Encrypt.
 {
 	email {$ADMIN_EMAIL}
@@ -188,18 +261,7 @@ fn caddyfile(a: &Answers) -> String {
 	respond @setup 404
 	reverse_proxy pocket-id:1411
 }
-"
-    .replace("CLOSED", &POCKET_ID_CLOSED.join(" "));
-    if a.caddy_gives_certificate() && ![a.domain.clone(), a.auth_host()].contains(&a.turn_host()) {
-        s += "
-# Only here to get a certificate for the TURN server.
-{$TURN_HOST} {
-	respond \"This name is for voice calls.\" 404
-}
 ";
-    }
-    s
-}
 
 /// Caddy has the certificates; coturn may see only its own. So Caddy's container hands that
 /// one over, in one file so that the certificate and the key always belong together.
@@ -224,6 +286,61 @@ while :; do
 done &
 exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
 "#;
+
+/// Somebody else has the certificate, in files only root may read. This container has nothing
+/// but them, and hands them over as Caddy's does.
+fn copy_certificate_run(certificate: &Path, key: &Path) -> String {
+    format!(
+        r#"
+# Gives the TURN server a copy of your certificate, also after each renewal.
+certificate="{}"
+key="{}"
+copy_certificate() {{
+    [ -s "$certificate" ] && [ -s "$key" ] || return 1
+    (umask 077 && {{ cat "$certificate" && echo && cat "$key"; }} > /turn-cert/.new) || return 1
+    # In the middle of a renewal the two may not belong together.
+    [ "$(openssl x509 -in "$certificate" -noout -pubkey)" = "$(openssl pkey -in "$key" -pubout)" ] || return 1
+    if cmp -s /turn-cert/.new /turn-cert/turn.pem; then
+        rm -f /turn-cert/.new
+    else
+        # 65534: the user of the coturn image.
+        chown 65534:65534 /turn-cert/.new && mv /turn-cert/.new /turn-cert/turn.pem
+        echo "gave the TURN server a new certificate"
+    fi
+}}
+trap 'exit 0' TERM INT
+# The folder may be root's own; the TURN server must be able to look into it.
+chmod 755 /turn-cert
+told=
+while :; do
+    if copy_certificate; then
+        told= wait=60
+    else
+        [ -n "$told" ] || echo "cannot read a certificate and its key in $certificate and $key"
+        told=yes wait=5
+    fi
+    sleep "$wait" &
+    wait $!
+done
+"#,
+        in_container(certificate, "certificate"),
+        in_container(key, "key")
+    )
+}
+
+/// The folder to mount for a file. certbot's `live/` holds links into `archive/` next to it.
+fn certificate_root(file: &Path) -> &Path {
+    file.ancestors()
+        .find(|d| d.file_name().is_some_and(|n| n == "live"))
+        .and_then(Path::parent)
+        .or_else(|| file.parent())
+        .expect("a full path of a file")
+}
+
+fn in_container(file: &Path, name: &str) -> String {
+    let rest = file.strip_prefix(certificate_root(file)).unwrap_or(file);
+    format!("/from/{name}/{}", rest.display())
+}
 
 /// No relay address or ports to publish: the media server is the only peer, and it is reached
 /// over the voice network.
@@ -366,6 +483,12 @@ services:
     if a.proxy.is_caddy() {
         services.push(caddy_service(a, &config_hash("config/caddy/")));
     }
+    if let Certificate::Files { certificate, key } = a.certificate()
+        && a.has_turns()
+    {
+        let hash = config_hash("config/turn-certificate/");
+        services.push(certificate_service(a, certificate, key, &hash));
+    }
     services.push(harmony_service(a));
     services.push(postgres_service(a));
     services.push(pocket_id_service(a));
@@ -377,7 +500,17 @@ services:
 # Each container reaches only what it needs. The internal ones have no way out.
 networks:
   web:
-  db:
+";
+    if a.proxy.shared_network().is_some() {
+        // One way out, so that replies never leave by another one than the question came in.
+        s += "    internal: true
+  # Your proxy's network, and the way to the internet.
+  proxy:
+    external: true
+    name: ${PROXY_NETWORK:?}
+";
+    }
+    s += "  db:
     internal: true
 ";
     if a.has_coturn() {
@@ -425,7 +558,7 @@ fn caddy_service(a: &Answers, config_hash: &str) -> String {
       HARMONY_DOMAIN: ${{HARMONY_DOMAIN:?}}
       AUTH_HOST: ${{AUTH_HOST:?}}
       ADMIN_EMAIL: ${{ADMIN_EMAIL:?}}
-{}    labels:
+{}{}    labels:
       org.harmony.config: \"{config_hash}\"
     volumes:
 {}{}{}    networks:
@@ -435,19 +568,83 @@ fn caddy_service(a: &Answers, config_hash: &str) -> String {
         aliases:
           - ${{HARMONY_DOMAIN:?}}
           - ${{AUTH_HOST:?}}
-",
+{}",
         when(turn, "    entrypoint: [\"sh\", \"/etc/caddy/run.sh\"]\n"),
         hardening(caps),
+        when(a.has_web_host(), "      WEB_HOST: ${WEB_HOST:?}\n"),
         when(turn, "      TURN_HOST: ${TURN_HOST:?}\n"),
         bind("config/caddy", "/etc/caddy", true),
         mount(a, "caddy", "/data", false),
         when(turn, &turn_cert),
+        when(a.has_web_host(), "          - ${WEB_HOST:?}\n"),
+    )
+}
+
+/// Uses the TURN server's image, which has a shell and openssl.
+fn certificate_service(a: &Answers, certificate: &Path, key: &Path, config_hash: &str) -> String {
+    let from = |file, name| {
+        format!(
+            "      - type: bind
+        source: \"{}\"
+        target: /from/{name}
+        read_only: true
+        bind: {{ create_host_path: false }}
+",
+            certificate_root(file).display()
+        )
+    };
+    format!(
+        "  # Copies your certificate for the TURN server. The files are not ours, so they are only
+  # read, and keep their labels where SELinux is on.
+  turn-certificate:
+    image: {COTURN}
+    restart: unless-stopped
+    user: \"0:0\"
+    entrypoint: [\"sh\", \"/etc/turn-certificate/run.sh\"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    security_opt: [\"no-new-privileges:true\", \"label=disable\"]
+    network_mode: none
+    read_only: true
+    labels:
+      org.harmony.config: \"{config_hash}\"
+    volumes:
+{}{}{}{}",
+        bind("config/turn-certificate", "/etc/turn-certificate", true),
+        from(certificate, "certificate"),
+        from(key, "key"),
+        mount(a, "coturn", "/turn-cert", false),
+    )
+}
+
+/// What Traefik reads from a container on its network. `rule` is in backticks, as Traefik wants.
+fn traefik_labels(a: &Answers, service: &str, rule: &str, port: u16) -> String {
+    if !a.proxy.is_traefik() || a.proxy.shared_network().is_none() {
+        return String::new();
+    }
+    let router = format!("traefik.http.routers.{service}");
+    let resolver = a.proxy.traefik_cert_resolver.as_ref();
+    format!(
+        "    labels:
+      traefik.enable: \"true\"
+      traefik.docker.network: ${{PROXY_NETWORK:?}}
+      {router}.rule: \"{rule}\"
+      {router}.entrypoints: \"{}\"
+      {router}.tls: \"true\"
+{}      traefik.http.services.{service}.loadbalancer.server.port: \"{port}\"
+",
+        snippets::entrypoint(a),
+        resolver.map_or(String::new(), |r| format!(
+            "      {router}.tls.certresolver: \"{r}\"\n"
+        )),
     )
 }
 
 fn harmony_service(a: &Answers) -> String {
-    let mut s = "  harmony:
-    image: ${HARMONY_IMAGE:?}
+    let service = a.harmony_service();
+    let pocket_id = a.pocket_id_service();
+    let mut s = format!("  {service}:\n");
+    s += "    image: ${HARMONY_IMAGE:?}
     restart: unless-stopped
     # Root only to give the data folder to the image's own user, then the server runs as that.
     user: \"0:0\"
@@ -457,24 +654,40 @@ fn harmony_service(a: &Answers) -> String {
       - >-
         find /var/lib/harmony ! -user harmony -exec chown harmony:harmony {} + &&
         exec setpriv --reuid=harmony --regid=harmony --init-groups --no-new-privs harmony-server
-"
-    .to_owned();
+";
     s += &hardening(&TO_OWN_USER);
-    s += "    environment:
-      HARMONY_DOMAIN: ${HARMONY_DOMAIN:?}
-      HARMONY_PUBLIC_URL: https://${HARMONY_DOMAIN:?}
-      HARMONY_DATABASE_URL: postgres://harmony:${POSTGRES_PASSWORD:?}@postgres:5432/harmony
-      ADMIN_EMAIL: ${ADMIN_EMAIL:?}
+    s += &format!(
+        "    environment:
+      HARMONY_DOMAIN: ${{HARMONY_DOMAIN:?}}
+      HARMONY_PUBLIC_URL: https://${{{}:?}}
+      HARMONY_DATABASE_URL: postgres://harmony:${{POSTGRES_PASSWORD:?}}@{}:5432/harmony
+",
+        if a.has_web_host() {
+            "WEB_HOST"
+        } else {
+            "HARMONY_DOMAIN"
+        },
+        a.postgres_name(),
+    );
+    s += "      ADMIN_EMAIL: ${ADMIN_EMAIL:?}
       HARMONY_ALLOW_INVITE_SIGNUPS: \"${ALLOW_INVITE_SIGNUPS:?}\"
       HARMONY_OIDC_DISCOVERY_URL: https://${AUTH_HOST:?}/.well-known/openid-configuration
       HARMONY_POCKET_ID_PUBLIC_URL: https://${AUTH_HOST:?}
       HARMONY_POCKET_ID_API_KEY: ${POCKET_ID_API_KEY:?}
       # Harmony and Pocket ID reach each other over the compose network.
-      HARMONY_POCKET_ID_URL: http://pocket-id:1411
-      HARMONY_INTERNAL_URL: http://harmony:8080
-      # One proxy in front: its X-Forwarded-For tells who a request is from.
-      HARMONY_TRUSTED_PROXY_HOPS: \"1\"
 ";
+    s += &format!(
+        "      HARMONY_POCKET_ID_URL: http://{pocket_id}:1411
+      HARMONY_INTERNAL_URL: http://{service}:8080
+      # {} in front: its X-Forwarded-For tells who a request is from.
+      HARMONY_TRUSTED_PROXY_HOPS: \"{}\"
+",
+        match a.proxy.hops() {
+            1 => "One proxy".to_owned(),
+            n => format!("{n} proxies"),
+        },
+        a.proxy.hops(),
+    );
     if !a.has_voice() {
         s += "      HARMONY_VOICE: \"false\"\n";
     } else if a.has_coturn() {
@@ -494,8 +707,8 @@ fn harmony_service(a: &Answers) -> String {
 ";
     }
     let mut ports = Vec::new();
-    if let Some(p) = a.proxy.publish() {
-        ports.push(std::net::SocketAddr::new(p.listen, p.harmony_port).to_string() + ":8080/tcp");
+    if a.proxy.publish().is_some() {
+        ports.push("${HARMONY_LISTEN:?}:8080/tcp".to_owned());
     }
     if a.has_voice() {
         // The media server tells clients its port: the same inside and outside.
@@ -503,16 +716,20 @@ fn harmony_service(a: &Answers) -> String {
         ports.push("${SFU_PORT:?}:${SFU_PORT:?}/tcp".to_owned());
     }
     s += &port_list(&ports);
+    let mut rule = "Host(`${WEB_HOST:?}`)".to_owned();
+    if a.has_web_host() {
+        rule += " || (Host(`${HARMONY_DOMAIN:?}`) && Path(`/.well-known/polyproto-core`))";
+    }
+    s += &traefik_labels(a, &service, &rule, 8080);
     s += &format!(
         "    volumes:
       # The key of this server (server-key.pem). Back it up.
 {}",
         mount(a, "harmony", "/var/lib/harmony", false)
     );
-    s += "    networks:
-      web:
-      db:
-";
+    s += "    networks:\n      web:\n";
+    s += when(a.proxy.shared_network().is_some(), "      proxy:\n");
+    s += "      db:\n";
     if a.has_coturn() {
         s += &format!(
             "      voice:
@@ -522,10 +739,11 @@ fn harmony_service(a: &Answers) -> String {
             a.sfu_ip()
         );
     }
-    s + "    depends_on:
+    s + &format!(
+        "    depends_on:
       postgres:
         condition: service_healthy
-      pocket-id:
+      {pocket_id}:
         condition: service_healthy
     healthcheck:
       test: [\"CMD\", \"harmony-server\", \"healthcheck\"]
@@ -534,6 +752,7 @@ fn harmony_service(a: &Answers) -> String {
       retries: 6
       start_period: 30s
 "
+    )
 }
 
 fn port_list(ports: &[String]) -> String {
@@ -556,7 +775,7 @@ fn postgres_service(a: &Answers) -> String {
     volumes:
 {}    networks:
       db:
-    healthcheck:
+{}    healthcheck:
       test: [\"CMD-SHELL\", \"pg_isready -U harmony -d harmony\"]
       interval: 5s
       timeout: 5s
@@ -565,19 +784,32 @@ fn postgres_service(a: &Answers) -> String {
       start_period: 120s
 ",
         hardening(&TO_OWN_USER),
-        mount(a, "postgres", "/var/lib/postgresql/data", false)
+        mount(a, "postgres", "/var/lib/postgresql/data", false),
+        // Another stack on the shared network may have a `postgres` too.
+        when(
+            a.proxy.shared_network().is_some(),
+            &format!("        aliases:\n          - {}\n", a.postgres_name())
+        ),
     )
 }
 
 fn pocket_id_service(a: &Answers) -> String {
+    let service = a.pocket_id_service();
+    let shared = a.proxy.shared_network().is_some();
     let ports: Vec<_> = a
         .proxy
         .publish()
-        .map(|p| std::net::SocketAddr::new(p.listen, p.pocket_id_port).to_string() + ":1411/tcp")
+        .map(|_| "${POCKET_ID_LISTEN:?}:1411/tcp".to_owned())
         .into_iter()
         .collect();
+    // Not at the beginning only: Traefik does not clean every path as Pocket ID does.
+    let rule = format!(
+        "Host(`${{AUTH_HOST:?}}`) && !PathRegexp(`(?i){}`)",
+        closed_pattern("(/|%2f)+")
+    );
+    let cloudflare = a.proxy.software == Some(Software::Cloudflared);
     format!(
-        "  pocket-id:
+        "  {service}:
     image: {POCKET_ID}
     restart: unless-stopped
 {}    environment:
@@ -587,11 +819,11 @@ fn pocket_id_service(a: &Answers) -> String {
       STATIC_API_KEY: ${{POCKET_ID_API_KEY:?}}
       # The proxy sets the X-Forwarded-* headers.
       TRUST_PROXY: \"true\"
-      ANALYTICS_DISABLED: \"true\"
-{}    volumes:
+{}      ANALYTICS_DISABLED: \"true\"
+{}{}    volumes:
 {}    networks:
       web:
-    healthcheck:
+{}    healthcheck:
       test: [\"CMD\", \"/app/pocket-id\", \"healthcheck\"]
       interval: 10s
       timeout: 5s
@@ -599,8 +831,16 @@ fn pocket_id_service(a: &Answers) -> String {
       start_period: 120s
 ",
         hardening(&TO_OWN_USER),
+        when(
+            cloudflare,
+            "      # Cloudflare adds to an X-Forwarded-For that a visitor made up; this one it replaces.
+      TRUSTED_PLATFORM: CF-Connecting-IP
+"
+        ),
         port_list(&ports),
+        traefik_labels(a, &service, &rule, 1411),
         mount(a, "pocket-id", "/app/data", false),
+        when(shared, "      proxy:\n"),
     )
 }
 
@@ -651,40 +891,44 @@ fn coturn_service(a: &Answers, config_hash: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proxy::{Kind, Proxy};
 
     /// A variable that is not in the lists would be taken for the administrator's own.
     #[test]
     fn every_line_of_env_is_known() {
         let secrets = Secrets::from_env(&[], false).unwrap();
-        for e in crate::env_file::entries(&env(&Answers::default(), &secrets)) {
+        let mut web = Answers {
+            web_host: Some("web.example.org".into()),
+            ..Answers::default()
+        };
+        let mut all = env(&web, &secrets);
+        web.proxy = Proxy::new(Kind::Host);
+        all += &env(&web, &secrets);
+        web.proxy = Proxy::new(Kind::Container);
+        web.proxy.network = Some("proxy".into());
+        all += &env(&web, &secrets);
+        for e in crate::env_file::entries(&all) {
             assert!(
                 SETTINGS.contains(&&*e.key) || crate::secrets::ALL.iter().any(|k| k.key == e.key),
                 "{}",
                 e.key
             );
         }
+        for key in SETTINGS {
+            assert!(all.contains(&format!("\n{key}=")), "{key}");
+        }
     }
 
-    /// The kinds that [`Proxy::unsupported`] still refuses fit in: no Caddy anywhere, and the
-    /// services listen on the chosen address only.
     #[test]
-    fn a_stack_without_caddy() {
-        let mut a = Answers {
-            domain: "example.org".into(),
-            ..Answers::default()
-        };
-        a.proxy = toml::from_str("kind = \"host\"").unwrap();
-        a.voice.certificate = crate::answers::Certificate::None;
-        let secrets = Secrets::from_env(&[], false).unwrap();
-        let files = files(&a, &secrets);
-        assert!(files.iter().all(|f| !f.path.contains("caddy")));
-        assert!(
-            files
-                .iter()
-                .all(|f| !f.body.to_lowercase().contains("caddy"))
+    fn certbots_links_stay_inside_the_mount() {
+        let live = Path::new("/etc/letsencrypt/live/example.org/fullchain.pem");
+        assert_eq!(certificate_root(live), Path::new("/etc/letsencrypt"));
+        assert_eq!(
+            in_container(live, "certificate"),
+            "/from/certificate/live/example.org/fullchain.pem"
         );
-        let compose = &files.last().unwrap().body;
-        assert!(compose.contains("\"127.0.0.1:8080:8080/tcp\""));
-        assert!(compose.contains("\"127.0.0.1:1411:1411/tcp\""));
+        let plain = Path::new("/srv/certs/example.key");
+        assert_eq!(certificate_root(plain), Path::new("/srv/certs"));
+        assert_eq!(in_container(plain, "key"), "/from/key/example.key");
     }
 }

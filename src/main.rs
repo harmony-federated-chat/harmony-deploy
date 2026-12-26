@@ -8,14 +8,23 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use harmony_deploy::answers::{Answers, Storage, VoiceMode};
+use harmony_deploy::answers::{Answers, Certificate, Storage, VoiceMode};
 use harmony_deploy::plan::{Allow, plan, saved_answers};
-use harmony_deploy::proxy::Proxy;
+use harmony_deploy::proxy::{Kind, Proxy, Software};
 use harmony_deploy::{Error, Result, apply::apply, net, render, report};
 
 mod engine;
 
-const DEFAULT_DIR: &str = "/opt/stacks/harmony";
+/// Where a stack goes without `--dir`. An existing one stays where it is, also when somebody
+/// makes `/opt/stacks` (the folder of Dockge) later.
+fn default_dir(opt: &Path) -> PathBuf {
+    let own = opt.join("harmony");
+    if opt.join("stacks").is_dir() && !own.join(harmony_deploy::answers::FILE).exists() {
+        opt.join("stacks/harmony")
+    } else {
+        own
+    }
+}
 
 /// Sets up a Harmony server. It writes plain compose files that you own.
 #[derive(Parser)]
@@ -61,10 +70,10 @@ struct Init {
 }
 
 /// The answers as flags and variables.
-#[derive(Args)]
+#[derive(Args, Clone)]
 #[command(next_help_heading = "Answers")]
 struct Given {
-    /// The folder of the stack [default: /opt/stacks/harmony]
+    /// The folder of the stack [default: /opt/harmony, or /opt/stacks/harmony if /opt/stacks exists]
     #[arg(long, env = "HARMONY_DEPLOY_DIR")]
     dir: Option<PathBuf>,
     /// The name people will use, for example example.org
@@ -88,6 +97,42 @@ struct Given {
     /// May invite links create accounts? [default: true]
     #[arg(long, env = "HARMONY_DEPLOY_ALLOW_INVITE_SIGNUPS")]
     allow_invite_signups: Option<bool>,
+    /// The name the web client and the API run on, when it is not the domain itself
+    #[arg(long, env = "HARMONY_DEPLOY_WEB_HOST")]
+    web_host: Option<String>,
+    /// What receives the web traffic: the bundled Caddy, or a proxy you have [default: caddy]
+    #[arg(long, env = "HARMONY_DEPLOY_PROXY")]
+    proxy: Option<ProxyArg>,
+    /// The program of your proxy, for its snippets
+    #[arg(long, env = "HARMONY_DEPLOY_PROXY_SOFTWARE")]
+    proxy_software: Option<SoftwareArg>,
+    /// The existing container network your proxy is on (kinds container and tunnel)
+    #[arg(long, env = "HARMONY_DEPLOY_PROXY_NETWORK")]
+    proxy_network: Option<String>,
+    /// How many proxies a request passes, for example 2 with a cloud proxy in front [default: 1]
+    #[arg(long, env = "HARMONY_DEPLOY_PROXY_HOPS")]
+    proxy_hops: Option<u8>,
+    /// The port your proxy reaches Harmony at [default: 8080]
+    #[arg(long, env = "HARMONY_DEPLOY_HARMONY_PORT")]
+    harmony_port: Option<u16>,
+    /// The port your proxy reaches Pocket ID at [default: 1411]
+    #[arg(long, env = "HARMONY_DEPLOY_POCKET_ID_PORT")]
+    pocket_id_port: Option<u16>,
+    /// The address of this machine that a proxy on another machine reaches (kind remote)
+    #[arg(long, env = "HARMONY_DEPLOY_LISTEN")]
+    listen: Option<std::net::IpAddr>,
+    /// Allow --listen 0.0.0.0 or ::, every address of this machine
+    #[arg(long, env = "HARMONY_DEPLOY_LISTEN_ON_ALL", num_args = 0..=1, default_missing_value = "true")]
+    listen_on_all: Option<bool>,
+    /// The addresses your proxy connects from (kind remote); several with commas
+    #[arg(long, env = "HARMONY_DEPLOY_TRUSTED_PROXIES", value_delimiter = ',')]
+    trusted_proxies: Option<Vec<String>>,
+    /// Traefik's entry point for HTTPS [default: websecure]
+    #[arg(long, env = "HARMONY_DEPLOY_TRAEFIK_ENTRYPOINT")]
+    traefik_entrypoint: Option<String>,
+    /// Traefik's certificate resolver [default: none, Traefik has the certificates]
+    #[arg(long, env = "HARMONY_DEPLOY_TRAEFIK_CERT_RESOLVER")]
+    traefik_cert_resolver: Option<String>,
     /// The bundled Caddy's port for HTTP [default: 80]
     #[arg(long, env = "HARMONY_DEPLOY_HTTP_PORT")]
     http_port: Option<u16>,
@@ -97,7 +142,7 @@ struct Given {
     /// Voice with the bundled TURN server, without TURN, or no voice [default: coturn]
     #[arg(long, env = "HARMONY_DEPLOY_VOICE")]
     voice: Option<VoiceArg>,
-    /// Public IPv4 address of this machine, for voice; several with commas
+    /// Public IPv4 address of this machine for voice, or a name that has it; several with commas
     #[arg(long, env = "HARMONY_DEPLOY_PUBLIC_IPS", value_delimiter = ',')]
     public_ips: Option<Vec<String>>,
     /// Voice and video, UDP and TCP [default: 7882]
@@ -112,6 +157,17 @@ struct Given {
     /// TURN over TLS [default: 5349]
     #[arg(long, env = "HARMONY_DEPLOY_TURNS_PORT")]
     turns_port: Option<u16>,
+    /// The TURN server's certificate: "caddy" (the bundled one), "none", or the full path of a
+    /// file with the whole chain, which needs --turn-key too [default: caddy with that proxy]
+    #[arg(
+        long,
+        env = "HARMONY_DEPLOY_TURN_CERTIFICATE",
+        value_name = "caddy|none|FILE"
+    )]
+    turn_certificate: Option<String>,
+    /// The file with the key of that certificate
+    #[arg(long, env = "HARMONY_DEPLOY_TURN_KEY", value_name = "FILE")]
+    turn_key: Option<PathBuf>,
     /// The compose network with coturn, a private /24 [default: 10.213.77.0/24]
     #[arg(long, env = "HARMONY_DEPLOY_SUBNET")]
     subnet: Option<String>,
@@ -130,8 +186,100 @@ enum VoiceArg {
     Off,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum ProxyArg {
+    /// The bundled one
+    Caddy,
+    /// Installed on this machine
+    Host,
+    /// In a container on this machine
+    Container,
+    /// On another machine
+    Remote,
+    /// A tunnel, such as Cloudflare Tunnel or Pangolin
+    Tunnel,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum SoftwareArg {
+    Caddy,
+    Nginx,
+    #[value(alias = "npm")]
+    NginxProxyManager,
+    Traefik,
+    Haproxy,
+    Cloudflared,
+    Pangolin,
+    Other,
+}
+
 impl Given {
-    fn put_into(self, a: &mut Answers) {
+    /// Refuses flags that would change nothing. [`Proxy::problems`] does it for the proxy's.
+    fn check(&self, a: &Answers) -> Result<()> {
+        let voice = "voice is off";
+        let coturn = "there is no TURN server without --voice coturn";
+        let turns = "TURN over TLS is off: it needs a certificate (--turn-certificate)";
+        let caddy = "voice.certificate can only be \"caddy\" with the bundled Caddy";
+        let asks_caddy = self.turn_certificate.as_deref() == Some("caddy");
+        for (flag, given, why, has_effect) in [
+            ("--sfu-port", self.sfu_port.is_some(), voice, a.has_voice()),
+            (
+                "--turn-host",
+                self.turn_host.is_some(),
+                coturn,
+                a.has_coturn(),
+            ),
+            (
+                "--turn-port",
+                self.turn_port.is_some(),
+                coturn,
+                a.has_coturn(),
+            ),
+            ("--subnet", self.subnet.is_some(), coturn, a.has_coturn()),
+            (
+                "--turn-certificate (voice.certificate)",
+                self.turn_certificate.is_some(),
+                coturn,
+                a.has_coturn(),
+            ),
+            ("--turn-certificate", asks_caddy, caddy, a.proxy.is_caddy()),
+            (
+                "--turns-port",
+                self.turns_port.is_some(),
+                turns,
+                a.has_turns(),
+            ),
+        ] {
+            if given && !has_effect {
+                return Err(Error(format!("{flag} has no effect: {why}.")));
+            }
+        }
+        Ok(())
+    }
+
+    /// `None` when neither flag is there.
+    fn certificate(&self) -> Result<Option<Certificate>> {
+        match (self.turn_certificate.as_deref(), &self.turn_key) {
+            (None, None) => Ok(None),
+            (Some("caddy"), None) => Ok(Some(Certificate::Caddy)),
+            (Some("none"), None) => Ok(Some(Certificate::None)),
+            (Some("caddy" | "none") | None, Some(_)) => Err(Error(
+                "--turn-key is for a certificate in a file: give that with --turn-certificate."
+                    .into(),
+            )),
+            (Some(_), None) => Err(Error(
+                "--turn-certificate with a file also needs the file with its key: --turn-key."
+                    .into(),
+            )),
+            (Some(certificate), Some(key)) => Ok(Some(Certificate::Files {
+                certificate: certificate.into(),
+                key: key.clone(),
+            })),
+        }
+    }
+
+    fn put_into(self, a: &mut Answers) -> Result<()> {
+        let given = self.clone();
         fn set<T>(to: &mut T, from: Option<T>) {
             if let Some(v) = from {
                 *to = v;
@@ -148,26 +296,79 @@ impl Given {
         });
         set(&mut a.storage, storage);
         set(&mut a.allow_invite_signups, self.allow_invite_signups);
-        if let Proxy::Caddy {
-            http_port,
-            https_port,
-        } = &mut a.proxy
-        {
-            set(http_port, self.http_port);
-            set(https_port, self.https_port);
-        }
+        a.web_host = self.web_host.or(a.web_host.take());
+        given.clone().put_proxy(&mut a.proxy);
         let mode = self.voice.map(|v| match v {
             VoiceArg::Coturn => VoiceMode::Coturn,
             VoiceArg::Direct => VoiceMode::Direct,
             VoiceArg::Off => VoiceMode::Off,
         });
         set(&mut a.voice.mode, mode);
+        if let Some(c) = given.certificate()? {
+            a.voice.certificate = Some(c);
+        }
+        given.check(a)?;
         set(&mut a.voice.public_ips, self.public_ips);
         set(&mut a.voice.sfu_port, self.sfu_port);
         a.voice.turn_host = self.turn_host.or(a.voice.turn_host.take());
         set(&mut a.voice.turn_port, self.turn_port);
         set(&mut a.voice.turns_port, self.turns_port);
         set(&mut a.voice.subnet, self.subnet);
+        Ok(())
+    }
+
+    /// Another kind starts with its own defaults, not with the ports of the old one.
+    fn put_proxy(self, p: &mut Proxy) {
+        fn set<T>(to: &mut Option<T>, from: Option<T>) {
+            if from.is_some() {
+                *to = from;
+            }
+        }
+        let kind = self.proxy.map(|k| match k {
+            ProxyArg::Caddy => Kind::Caddy,
+            ProxyArg::Host => Kind::Host,
+            ProxyArg::Container => Kind::Container,
+            ProxyArg::Remote => Kind::Remote,
+            ProxyArg::Tunnel => Kind::Tunnel,
+        });
+        if let Some(kind) = kind.filter(|k| *k != p.kind) {
+            *p = Proxy::new(kind);
+        }
+        let software = self.proxy_software.map(|s| match s {
+            SoftwareArg::Caddy => Software::Caddy,
+            SoftwareArg::Nginx => Software::Nginx,
+            SoftwareArg::NginxProxyManager => Software::NginxProxyManager,
+            SoftwareArg::Traefik => Software::Traefik,
+            SoftwareArg::Haproxy => Software::Haproxy,
+            SoftwareArg::Cloudflared => Software::Cloudflared,
+            SoftwareArg::Pangolin => Software::Pangolin,
+            SoftwareArg::Other => Software::Other,
+        });
+        if software.is_some_and(|s| s != Software::Traefik) {
+            p.traefik_entrypoint = None;
+            p.traefik_cert_resolver = None;
+        }
+        if self.proxy_network.is_some() && p.kind == Kind::Tunnel {
+            // It takes the place of the ports.
+            p.harmony_port = None;
+            p.pocket_id_port = None;
+        }
+        set(&mut p.software, software);
+        set(&mut p.network, self.proxy_network);
+        set(&mut p.hops, self.proxy_hops);
+        set(&mut p.harmony_port, self.harmony_port);
+        set(&mut p.pocket_id_port, self.pocket_id_port);
+        set(&mut p.listen, self.listen);
+        if let Some(all) = self.listen_on_all {
+            p.listen_on_all = all;
+        }
+        if let Some(t) = self.trusted_proxies {
+            p.trusted_proxies = t;
+        }
+        set(&mut p.traefik_entrypoint, self.traefik_entrypoint);
+        set(&mut p.traefik_cert_resolver, self.traefik_cert_resolver);
+        set(&mut p.http_port, self.http_port);
+        set(&mut p.https_port, self.https_port);
     }
 }
 
@@ -189,7 +390,7 @@ fn run(mut init: Init) -> Result<()> {
         .dir
         .take()
         .or_else(|| from_file.as_ref()?.dir.clone())
-        .unwrap_or_else(|| DEFAULT_DIR.into());
+        .unwrap_or_else(|| default_dir(Path::new("/opt")));
     let dir = std::path::absolute(&dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
     let mut answers = match from_file {
         Some(a) => a,
@@ -199,7 +400,7 @@ fn run(mut init: Init) -> Result<()> {
     if in_container {
         check_container(&init, &dir)?;
     }
-    init.given.put_into(&mut answers);
+    init.given.put_into(&mut answers)?;
     answers.normalize();
     // The project gets its name from the folder, and that name is only known outside.
     if in_container
@@ -225,7 +426,12 @@ fn run(mut init: Init) -> Result<()> {
     let allow = Allow {
         change_domain: init.change_domain,
     };
-    let plan = plan(&dir, &answers, allow)?;
+    let mut plan = plan(&dir, &answers, allow)?;
+    // In a container these are other files and addresses.
+    if !in_container {
+        plan.warnings.extend(local_warnings(&answers));
+    }
+    let plan = plan;
     print!("{}{}", report::changes(&plan), report::warnings(&plan));
     if init.dry_run {
         print!(
@@ -274,6 +480,40 @@ fn run(mut init: Init) -> Result<()> {
     Ok(())
 }
 
+/// What this machine shows: files that are not there, an address it does not have.
+fn local_warnings(a: &Answers) -> Vec<String> {
+    let mut all = Vec::new();
+    if let Certificate::Files { certificate, key } = a.certificate()
+        && a.has_turns()
+    {
+        for file in [certificate, key] {
+            if let Err(e) = std::fs::File::open(file) {
+                all.push(if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    format!(
+                        "You may not read {}. That is right for a key, and root's containers can. \
+                         Podman without root cannot.",
+                        file.display()
+                    )
+                } else {
+                    format!(
+                        "{} is not there. Until it is, there is no TURN over TLS.",
+                        file.display()
+                    )
+                });
+            }
+        }
+    }
+    if let Some(ip) = a.proxy.listen
+        && std::net::UdpSocket::bind((ip, 0)).is_err()
+    {
+        all.push(format!(
+            "This machine does not have the address {ip}, so the server cannot start with it. If it \
+             is a VPN's, start that first."
+        ));
+    }
+    all
+}
+
 /// What only goes wrong in a container: it sees neither the engine nor the folder of the host.
 fn check_container(init: &Init, dir: &Path) -> Result<()> {
     if init.up {
@@ -313,5 +553,23 @@ fn confirm(non_interactive: bool) -> Result<()> {
         Ok(())
     } else {
         Err(Error("Nothing was written.".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_folder() {
+        let opt = tempfile::TempDir::new().unwrap();
+        let opt = opt.path();
+        assert_eq!(default_dir(opt), opt.join("harmony"));
+        std::fs::create_dir(opt.join("stacks")).unwrap();
+        assert_eq!(default_dir(opt), opt.join("stacks/harmony"));
+        // A stack that is there already is not left for a new one.
+        std::fs::create_dir(opt.join("harmony")).unwrap();
+        std::fs::write(opt.join("harmony/harmony-deploy.toml"), "").unwrap();
+        assert_eq!(default_dir(opt), opt.join("harmony"));
     }
 }

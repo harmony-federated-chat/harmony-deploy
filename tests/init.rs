@@ -1090,26 +1090,6 @@ fn a_new_server_does_not_take_over_old_volumes() {
 }
 
 #[test]
-fn proxies_that_are_not_built_yet_say_so() {
-    let e = Env::new();
-    for proxy in [
-        "kind = \"host\"",
-        "kind = \"container\"\nnetwork = \"traefik\"\ntrusted_proxies = [\"172.18.0.0/16\"]",
-        "kind = \"remote\"\nlisten = \"192.168.1.5\"\ntrusted_proxies = [\"192.168.1.2\"]",
-        "kind = \"tunnel\"",
-    ] {
-        e.answers(&format!("{ANSWERS}\n[proxy]\n{proxy}\n"));
-        let out = e.init(&[]);
-        assert!(
-            !out.ok && out.text.contains("not supported yet"),
-            "{proxy}: {}",
-            out.text
-        );
-        assert!(!e.dir().exists());
-    }
-}
-
-#[test]
 fn turn_without_a_certificate_has_no_tls() {
     let e = Env::new();
     e.answers(&format!(
@@ -1129,10 +1109,8 @@ fn turn_without_a_certificate_has_no_tls() {
     e.answers(&format!(
         "{ANSWERS}\n[voice.certificate]\nsource = \"files\"\ncertificate = \"/a\"\nkey = \"/b\"\n"
     ));
-    let out = e.init(&[]);
-    assert!(
-        !out.ok && out.text.contains("not supported yet"),
-        "{}",
-        out.text
-    );
+    assert!(e.init(&[]).ok);
+    let compose = e.read("compose.yaml");
+    assert!(compose.contains("turns:") && compose.contains("  turn-certificate:"));
+    assert!(!e.read("config/caddy/Caddyfile").contains("TURN_HOST"));
 }

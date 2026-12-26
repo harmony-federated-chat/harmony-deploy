@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 use crate::apply::is_root;
 use crate::managed::Action;
-use crate::plan::Plan;
+use crate::plan::{Firewall, Plan};
 
 /// What a run would change.
 pub fn changes(plan: &Plan) -> String {
@@ -22,6 +22,9 @@ pub fn changes(plan: &Plan) -> String {
             }
             Action::KeepEdited if f.path.starts_with("config/coturn/") => {
                 "edited by you, left alone (an edit counts after: compose restart coturn)"
+            }
+            Action::KeepEdited if f.path.starts_with("config/turn-certificate/") => {
+                "edited by you, left alone (an edit counts after: compose restart turn-certificate)"
             }
             Action::KeepEdited => "edited by you, left alone",
             Action::Conflict => "edited by you, left alone; the new version goes to",
@@ -86,12 +89,18 @@ pub fn network(plan: &Plan) -> String {
     }
     s += "  Only type A: the server has no IPv6 yet. Remove AAAA records of these names, they break\n  \
           the certificate or make all visitors look like one.\n";
-    if let Some(ip) = &plan.voice_ip {
+    if let Some(ip) = &plan.voice_ip
+        && ip.parse::<std::net::Ipv4Addr>().is_ok()
+    {
         let _ = writeln!(
             s,
             "  When {ip} changes (most home connections), change the records and run init again with\n  \
-             the new --public-ips. Until then voice does not work from outside."
+             the new --public-ips. Until then voice does not work from outside. Better: give\n  \
+             --public-ips a name that follows the address (dynamic DNS)."
         );
+    }
+    if plan.ports.is_empty() {
+        return s + "Ports to open for people on the internet: none on this machine.\n";
     }
     s += "Ports to open in the firewall, and to forward in the router if there is one:\n";
     for p in &plan.ports {
@@ -101,6 +110,56 @@ pub fn network(plan: &Plan) -> String {
             format!("{}/{}", p.number, p.protocol),
             p.purpose
         );
+    }
+    if plan.proxy_steps.is_some() {
+        s += "  Those for the web (80 and 443) are your proxy's.\n";
+    }
+    s
+}
+
+/// The rules that keep everybody but the proxy away from the services.
+fn firewall(f: &Firewall, podman: bool) -> String {
+    let ports = [f.at.harmony.port(), f.at.pocket_id.port()];
+    let mut s = format!(
+        "Let only your proxy ({}) reach ports {} and {}. Anybody else who does can pretend to be\n\
+         somebody else, and can open Pocket ID's setup.",
+        f.allowed.join(", "),
+        ports[0],
+        ports[1]
+    );
+    if podman {
+        s += " In the firewall of this machine (ufw, firewalld), allow\n\
+              these two ports only from there. Podman as root goes past those two: then use the\n\
+              firewall between the machines, or a listen address only the proxy can reach.\n";
+        return s;
+    }
+    s += " Docker goes past ufw and firewalld, so it\n\
+          needs rules of its own (as root; put them where they run after each start of docker):\n";
+    for v6 in [false, true] {
+        let ours = |p: &&String| p.contains(':') == v6;
+        let all = f.at.harmony.ip().is_unspecified();
+        if !all && f.at.harmony.is_ipv6() != v6 {
+            continue;
+        }
+        let to = if all {
+            String::new()
+        } else {
+            format!(" --ctorigdst {}", f.at.harmony.ip())
+        };
+        let program = if v6 { "ip6tables" } else { "iptables" };
+        for port in ports {
+            let rule = |from: &str, then: &str| {
+                format!(
+                    "  {program} -I DOCKER-USER{from} -p tcp -m conntrack --ctstate NEW \
+                     --ctdir ORIGINAL{to} --ctorigdstport {port} -j {then}\n"
+                )
+            };
+            // -I puts each before the last, so the one for everybody comes first.
+            s += &rule("", "DROP");
+            for p in f.allowed.iter().filter(ours) {
+                s += &rule(&format!(" -s {p}"), "RETURN");
+            }
+        }
     }
     s
 }
@@ -160,11 +219,22 @@ pub fn next_steps(plan: &Plan, start: &Start) -> String {
         s += "Without root, podman gives all visitors one address. They share the limits against\n\
               abuse, so one of them can use those up for all.\n";
     }
+    if let Some(f) = &plan.firewall {
+        s += &firewall(f, start.podman);
+    }
+    if let Some(steps) = &plan.proxy_steps {
+        let _ = write!(
+            s,
+            "Then your proxy (these steps are also in {}):\n{steps}",
+            crate::snippets::STEPS
+        );
+    }
     let _ = writeln!(
         s,
         "The first time, get the link that makes you the administrator:\n  \
-         {engine} compose logs harmony | grep \"ADMIN SETUP\"\n\
-         Keep a backup of .env: it holds the secrets, and they are made only once."
+         {engine} compose logs {} | grep \"ADMIN SETUP\"\n\
+         Keep a backup of .env: it holds the secrets, and they are made only once.",
+        plan.harmony_service
     );
     s
 }

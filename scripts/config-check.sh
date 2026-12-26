@@ -19,7 +19,15 @@ config() { # folder
             docker.io/library/docker:cli docker compose config "${@:2}"
     fi
 }
-for variant in "" "--storage volumes" "--voice direct" "--voice off" "--voice off --storage volumes"; do
+files="--turn-certificate /etc/letsencrypt/live/turn.example.org/fullchain.pem --turn-key /etc/letsencrypt/live/turn.example.org/privkey.pem"
+for variant in "" "--storage volumes" "--voice direct" "--voice off" "--voice off --storage volumes" \
+    "--web-host chat.example.org" \
+    "--proxy host --proxy-software nginx" "--proxy host --proxy-software nginx --storage volumes $files" \
+    "--proxy container --proxy-network proxy --proxy-software nginx-proxy-manager" \
+    "--proxy container --proxy-network proxy --proxy-software traefik --traefik-cert-resolver le --web-host chat.example.org" \
+    "--proxy remote --proxy-software haproxy --listen 192.168.1.5 --trusted-proxies 192.168.1.2" \
+    "--proxy remote --proxy-software caddy --listen fd00::5 --trusted-proxies fd00::2" \
+    "--proxy tunnel --proxy-software cloudflared" "--proxy tunnel --proxy-software pangolin --proxy-network proxy --voice off"; do
     n=$((n + 1))
     dir=$work/stack$n
     # shellcheck disable=SC2086

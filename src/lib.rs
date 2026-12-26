@@ -15,6 +15,7 @@ pub mod proxy;
 pub mod render;
 pub mod report;
 pub mod secrets;
+pub mod snippets;
 
 /// An error for the person at the keyboard: what is wrong and what to do next.
 #[derive(Debug)]
