@@ -144,8 +144,17 @@ flags() {
 init() {
     # shellcheck disable=SC2046
     dist/harmony-deploy init --dir "$stack" --yes --engine docker --domain "$DOMAIN" --web-host "$WEB" \
-        --admin-email admin@example.org --image "$HARMONY_IMAGE" --public-ips 127.0.0.1 $(flags) --proxy-software "$software" "$@"
+        --admin-email admin@example.org --image "$HARMONY_IMAGE" --public-ips 127.0.0.1 $(flags) --proxy-software "$software" --proxy-hops "${HOPS:-1}" "$@"
 }
+# A certificate as certbot keeps it, with links, for the TURN server.
+renew() { # number
+    mkdir -p "$work/le/archive/turn" "$work/le/live/turn"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=turn.$DOMAIN/serialNumber=$1" \
+        -keyout "$work/le/archive/turn/privkey$1.pem" -out "$work/le/archive/turn/fullchain$1.pem" 2>/dev/null
+    chmod 600 "$work/le/archive/turn/privkey$1.pem"
+    for f in privkey fullchain; do ln -sf "../../archive/turn/$f$1.pem" "$work/le/live/turn/$f.pem"; done
+}
+turn_has() { openssl s_client -connect 127.0.0.1:5349 </dev/null 2>/dev/null | openssl x509 -noout -subject | grep -q "serialNumber *= *$1"; }
 firewall_check() {
     grep -o 'iptables .*DOCKER-USER.*' "$work/init.log" > "$work/rules.sh"
     [ "$(wc -l < "$work/rules.sh")" = 4 ] || fail "firewall rules"
@@ -164,7 +173,12 @@ firewall_check() {
 for entry in $CHOICE; do
     kind=${entry%%:*} software=${entry#*:}
     docker rm -fv proxy echo >/dev/null 2>&1 || true
-    init --up > "$work/init.log" 2>&1 || { tail -30 "$work/init.log" >&2; fail "init"; }
+    extra=(--turn-certificate none)
+    if [ "$entry" = host:nginx ]; then
+        renew 1
+        extra=(--turn-certificate "$work/le/live/turn/fullchain.pem" --turn-key "$work/le/live/turn/privkey.pem")
+    fi
+    init --up "${extra[@]}" > "$work/init.log" 2>&1 || { tail -30 "$work/init.log" >&2; fail "init"; }
     if [ "$software" = cloudflared ]; then
         # Without an account: the program itself says which rule a request gets.
         rule() { docker run --rm -v "$stack/proxy:/p:ro" "$CLOUDFLARED_IMAGE" tunnel --config /p/cloudflared.yml ingress rule "$1" 2>&1; }
@@ -191,6 +205,13 @@ for entry in $CHOICE; do
         -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "https://$WEB$GATEWAY" || true)
     [ "$status" = 101 ] || fail "WebSocket: $status"
     echo "ok: $kind:$software: web client, sign-in, WebSocket, and the way from the domain"
+
+    if [ "$entry" = host:nginx ]; then
+        wait_until "TURN over TLS with the certificate from files" turn_has 1
+        renew 2
+        wait_until "TURN over TLS with the renewed certificate" turn_has 2
+        echo "ok: $kind:$software: TURN over TLS with certificate files, also after a renewal"
+    fi
 
     (cd "$stack" && docker compose stop -t 5) >/dev/null 2>&1
     case $kind in
@@ -233,6 +254,22 @@ PY
         case $code in 404 | 400) ;; *) fail "$path answers $code: $(head -c 300 "$work/closed")" ;; esac
     done
     echo "ok: $kind:$software: a large upload arrives, a made-up address does not, Pocket ID's setup is closed"
+    case $software in caddy | nginx | haproxy)
+        # Another proxy before this one adds what it sees to what the visitor sent.
+        docker rm -f proxy >/dev/null
+        HOPS=2 init > "$work/init.log" 2>&1 || fail "init with two proxies"
+        start_proxy
+        for name in "$WEB" "$AUTH"; do
+            wait_until "the echo behind $name and two proxies" is_echo
+            xff=$(https -fsS -H "X-Forwarded-For: $FAKE, 198.51.100.7" "https://$name/x" | json "[v for k,v in d['headers'] if k=='x-forwarded-for']")
+            case $name:$software:$xff in
+                "$AUTH":caddy:*) ;; # Caddy cannot pick one entry; the steps say so.
+                "$AUTH":*) [ "$xff" = "['198.51.100.7']" ] || fail "Pocket ID behind two proxies: $xff" ;;
+                *) python3 -c "import sys; e=','.join(eval(sys.argv[1])).split(','); assert e[-2].strip()=='198.51.100.7'" "$xff" || fail "Harmony behind two proxies: $xff" ;;
+            esac
+        done
+        echo "ok: $kind:$software: the visitor's address behind two proxies"
+    esac
     docker rm -fv echo echo-server echo-pocket-id proxy >/dev/null 2>&1 || true
 done
 echo "proxy smoke test passed"

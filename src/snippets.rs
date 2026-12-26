@@ -18,6 +18,10 @@ use crate::proxy::{Kind, POCKET_ID_CLOSED, Software, closed_pattern};
 pub const DISCOVERY: &str = "/.well-known/polyproto-core";
 pub const STEPS: &str = "proxy/steps.txt";
 
+/// For programs that cannot pick one address from the header.
+const POCKET_ID_FIRST: &str = " Let the first proxy replace X-Forwarded-For instead of adding to \
+     it, if it can: Pocket ID believes the first address in it (for its limits and its log).";
+
 /// Where Traefik takes HTTPS in.
 pub fn entrypoint(a: &Answers) -> &str {
     a.proxy.traefik_entrypoint.as_deref().unwrap_or("websecure")
@@ -560,14 +564,14 @@ pub fn steps(a: &Answers) -> String {
         n => steps.push(format!(
             "A request passes {n} proxies. The last one must take connections only from the one \
              before it, or anybody can pretend to be somebody else.{}",
-            if a.proxy.is_traefik() {
-                format!(
+            match a.proxy.software {
+                Some(Software::Traefik) => format!(
                     " Traefik must trust it: --entrypoints.{}.forwardedheaders.trustedips=<its \
-                     address>",
+                     address>.{POCKET_ID_FIRST}",
                     entrypoint(a)
-                )
-            } else {
-                String::new()
+                ),
+                Some(Software::Caddy) => POCKET_ID_FIRST.to_owned(),
+                _ => String::new(),
             }
         )),
     }
