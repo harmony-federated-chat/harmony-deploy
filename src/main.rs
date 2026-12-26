@@ -13,6 +13,7 @@ use harmony_deploy::plan::{Allow, plan, saved_answers};
 use harmony_deploy::proxy::{Kind, Proxy, Software};
 use harmony_deploy::{Error, Result, apply::apply, net, render, report};
 
+mod doctor_cmd;
 mod engine;
 mod maintain;
 
@@ -42,6 +43,8 @@ enum Cmd {
     Backup(maintain::Backup),
     Restore(maintain::Restore),
     Upgrade(maintain::Upgrade),
+    /// Finds out why the server does not work, and says what to do. Changes nothing.
+    Doctor(doctor_cmd::Doctor),
 }
 
 #[derive(Args)]
@@ -385,6 +388,10 @@ fn main() -> ExitCode {
         Cmd::Backup(args) => maintain::backup(args),
         Cmd::Restore(args) => maintain::restore(args),
         Cmd::Upgrade(args) => maintain::upgrade(args),
+        // It has exit codes of its own.
+        Cmd::Doctor(args) => {
+            return doctor_cmd::command(args, default_dir(Path::new("/opt")));
+        }
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,

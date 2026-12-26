@@ -8,6 +8,7 @@
 
 pub mod answers;
 pub mod apply;
+pub mod doctor;
 pub mod env_file;
 pub mod managed;
 pub mod net;
