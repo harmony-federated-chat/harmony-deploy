@@ -27,6 +27,7 @@ macro_rules! say {
 mod engine;
 mod launch;
 mod maintain;
+mod proxy_cmd;
 
 /// Where a stack goes without `--dir`. An existing one stays where it is, also when somebody
 /// makes `/opt/stacks` (the folder of Dockge) later.
@@ -63,6 +64,7 @@ enum Cmd {
     /// Finds out why the server does not work, and says what to do. Changes nothing.
     Doctor(doctor_cmd::Doctor),
     Recover(maintain::Recover),
+    Proxy(Box<proxy_cmd::Proxy>),
 }
 
 #[derive(Args)]
@@ -424,6 +426,7 @@ fn main() -> ExitCode {
                 return doctor_cmd::command(args, default_dir(Path::new("/opt")));
             }
             Cmd::Recover(args) => maintain::recover(args),
+            Cmd::Proxy(args) => proxy_cmd::proxy(*args),
         }
     };
     match done {

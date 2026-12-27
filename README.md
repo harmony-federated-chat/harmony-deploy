@@ -146,8 +146,19 @@ called after the project: `harmony-server` and `harmony-pocket-id` for a project
 `docker compose logs`). Everything else on that network can reach them past the proxy, so share it only with
 containers you trust.
 
-**Nginx Proxy Manager:** make a proxy host for each of the two names, as the steps say, and paste the files
+**Nginx Proxy Manager:** `harmony-deploy proxy --dir <folder>` sets it up through its API, and the wizard offers
+that at the end. It asks for its address (such as `192.168.1.2:81`), your email and password, shows what it would
+make, change or leave alone, and writes only after a yes. It makes the two proxy hosts, the redirection host of
+the domain (when the web client has another name), their Advanced texts and SSL settings, and uses a certificate
+that is there or asks it for one from Let's Encrypt. Hosts that are not ours are left alone, nothing is deleted,
+and the sign-in is not saved. Run it again after a change: it says when there is nothing to change.
+Without questions: `HARMONY_DEPLOY_NPM_URL`, `HARMONY_DEPLOY_NPM_EMAIL`, `HARMONY_DEPLOY_NPM_PASSWORD` (or
+`--npm-password-file`) and `--yes`, which accepts the terms of Let's Encrypt for new certificates. An account with
+a second factor needs a terminal. HTTP goes without a warning only to private addresses (`--allow-plain-http`).
+
+By hand: make a proxy host for each of the two names, as the steps say, and paste the files
 `proxy/npm-chat.conf` and `proxy/npm-auth.conf` into their Advanced parts.
+
 **Traefik** (version 3) needs no file: it reads labels in `compose.yaml`. `--traefik-entrypoint` (default `websecure`) and
 `--traefik-cert-resolver` fit them to yours.
 

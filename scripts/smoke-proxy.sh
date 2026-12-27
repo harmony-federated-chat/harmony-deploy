@@ -87,38 +87,34 @@ start_npm() {
     npm_token=
     wait_until "the web page of Nginx Proxy Manager" npm_api POST tokens --json '{"identity":"a@example.org","secret":"smoke-proxy-1"}'
     npm_token=$(npm_api POST tokens --json '{"identity":"a@example.org","secret":"smoke-proxy-1"}' | json "d['token']")
-    cert=$(npm_api POST nginx/certificates --json '{"provider":"other","nice_name":"smoke"}' | json "d['id']")
-    npm_api POST "nginx/certificates/$cert/upload" -F "certificate=@$work/cert.pem" -F "certificate_key=@$work/key.pem" >/dev/null
-    # Exactly what the printed steps say.
-    # From another machine it is the address of --listen, not the containers' names.
-    local chat=$PROJECT-server auth=$PROJECT-pocket-id
-    case $kind in remote | all) chat=172.17.0.1 auth=172.17.0.1 ;; esac
-    npm_host "$WEB" "$chat" 8080 npm-chat.conf
-    npm_host "$AUTH" "$auth" 1411 npm-auth.conf
-    python3 - "$DOMAIN" "$WEB" "$cert" "$stack/proxy/npm-domain.conf" > "$work/host.json" <<'PY'
-import json, sys
-name, web, cert, file = sys.argv[1:]
-print(json.dumps({"domain_names": [name], "forward_scheme": "https", "forward_domain_name": web, "forward_http_code": 302,
-    "preserve_path": True, "block_exploits": False, "certificate_id": int(cert), "ssl_forced": True, "http2_support": True,
-    "advanced_config": open(file).read(), "meta": {}}))
-PY
-    npm_online redirection-hosts npm-domain.conf
+    # A certificate for the domain, and a wildcard for the names under it: no Let's Encrypt here.
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=*.$DOMAIN" \
+        -addext "subjectAltName=DNS:*.$DOMAIN" -keyout "$work/wild-key.pem" -out "$work/wild.pem" 2>/dev/null
+    npm_certificate "$work/cert.pem" "$work/key.pem"
+    npm_certificate "$work/wild.pem" "$work/wild-key.pem"
+    local to=()
+    [ "$kind" != all ] || to=(--forward-to 172.17.0.1)
+    printf 'smoke-proxy-1\n' > "$work/npm-password"
+    set_up() {
+        dist/harmony-deploy proxy --dir "$stack" --yes --npm-url "http://$at:81" --npm-email a@example.org \
+            --npm-password-file "$work/npm-password" "${to[@]}"
+    }
+    set_up > "$work/npm.log" 2>&1 || { cat "$work/npm.log" >&2; fail "harmony-deploy proxy"; }
+    set_up > "$work/npm.log" 2>&1 && grep "Nothing to change" "$work/npm.log" >/dev/null ||
+        { cat "$work/npm.log" >&2; fail "a second run finds something to change"; }
+    # Edited as the web page does it, which sends meta back as it got it: the host stays ours.
+    local id meta
+    id=$(npm_api GET nginx/proxy-hosts | json "[h['id'] for h in d if '$WEB' in h['domain_names']][0]")
+    meta=$(npm_api GET "nginx/proxy-hosts/$id" | json "json.dumps(d['meta'])")
+    npm_api PUT "nginx/proxy-hosts/$id" --json "{\"forward_port\": 9, \"meta\": $meta}" >/dev/null
+    set_up > "$work/npm.log" 2>&1 && grep "changed .*forward port" "$work/npm.log" >/dev/null ||
+        { cat "$work/npm.log" >&2; fail "an edited host of ours is not changed back"; }
+    echo "ok: $kind:$software: made by harmony-deploy proxy, nothing to change after, an edit is put back"
 }
-npm_online() { # what, file
-    id=$(npm_api POST "nginx/$1" --json "@$work/host.json" | json "d['id']")
-    state=$(npm_api GET "nginx/$1/$id" | json "d['meta'].get('nginx_online'), d['meta'].get('nginx_err')")
-    case $state in *True*) ;; *) fail "Nginx Proxy Manager does not take $2: $state" ;; esac
-}
-npm_host() {
-    python3 - "$@" "$cert" "$stack/proxy/$4" > "$work/host.json" <<'PY'
-import json, sys
-name, to, port, _, cert, file = sys.argv[1:]
-print(json.dumps({"domain_names": [name], "forward_scheme": "http", "forward_host": to, "forward_port": int(port),
-    "allow_websocket_upgrade": True, "caching_enabled": False, "block_exploits": False, "certificate_id": int(cert),
-    "ssl_forced": True, "http2_support": True, "advanced_config": open(file).read(), "locations": [], "access_list_id": 0,
-    "meta": {}}))
-PY
-    npm_online proxy-hosts "$4"
+npm_certificate() { # certificate, key
+    local id
+    id=$(npm_api POST nginx/certificates --json '{"provider":"other","nice_name":"smoke"}' | json "d['id']")
+    npm_api POST "nginx/certificates/$id/upload" -F "certificate=@$1" -F "certificate_key=@$2" >/dev/null
 }
 json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 

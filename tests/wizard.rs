@@ -444,6 +444,17 @@ fn proxies_in_containers() {
         s.same_as(&format!(
             "[proxy]\nkind = \"container\"\nsoftware = \"{software}\"\nnetwork = \"{network}\"\n{VOICE}"
         ));
+        // One question at the end, only for Nginx Proxy Manager. It is answered in the
+        // terminal, after the wizard.
+        assert!(s.app.wants_proxy().is_none());
+        if software == "nginx-proxy-manager" {
+            s.sees(&["> Set up Nginx Proxy Manager"]);
+            s.enter();
+            assert!(s.app.is_over());
+            assert_eq!(s.app.wants_proxy(), Some(&*s.dir()));
+        } else {
+            assert!(!s.show().contains("Set up Nginx"), "{software}");
+        }
     }
 }
 

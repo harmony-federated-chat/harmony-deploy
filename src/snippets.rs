@@ -522,7 +522,14 @@ pub fn steps(a: &Answers) -> String {
     let certificates = "Both names need a certificate in the proxy.";
     let test = |command: &str| format!("Check the configuration and load it: {command}");
     match a.proxy.software {
-        Some(Software::NginxProxyManager) => npm_steps(a, &harmony, &pocket_id, &mut steps),
+        Some(Software::NginxProxyManager) => {
+            steps.push(
+                "harmony-deploy proxy can do the following for you: it asks for the sign-in of \
+                 Nginx Proxy Manager and shows what it would make first."
+                    .into(),
+            );
+            npm_steps(a, &mut steps);
+        }
         Some(Software::Caddy) => steps.extend([
             "Copy the text of proxy/Caddyfile into your Caddyfile. Caddy gets the certificates \
              itself."
@@ -677,7 +684,153 @@ pub fn steps(a: &Answers) -> String {
     s
 }
 
-fn npm_steps(a: &Answers, harmony: &str, pocket_id: &str, steps: &mut Vec<String>) {
+/// A host in Nginx Proxy Manager: the printed steps and `harmony-deploy proxy` both go by this.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NpmHost {
+    pub name: String,
+    pub to: NpmTo,
+    pub websockets: bool,
+    pub cache: bool,
+    pub block_exploits: bool,
+    pub force_ssl: bool,
+    pub http2: bool,
+    /// The file with the Advanced text, and the text.
+    pub advanced_file: &'static str,
+    pub advanced: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NpmTo {
+    /// A proxy host.
+    Forward {
+        scheme: &'static str,
+        host: String,
+        port: u16,
+    },
+    /// A redirection host.
+    Redirect {
+        scheme: &'static str,
+        domain: String,
+        code: u16,
+        preserve_path: bool,
+    },
+}
+
+/// The hosts that Nginx Proxy Manager needs for these answers: Harmony's, Pocket ID's and, when
+/// the web client has a name of its own, the domain.
+pub fn npm_hosts(a: &Answers) -> Vec<NpmHost> {
+    let (harmony, pocket_id) = upstreams(a);
+    let forward = |name: &str, to: &str, advanced_file, advanced| {
+        // An address may have colons of its own.
+        let (host, port) = to.rsplit_once(':').unwrap_or((to, "80"));
+        NpmHost {
+            name: name.to_owned(),
+            to: NpmTo::Forward {
+                scheme: "http",
+                host: host.to_owned(),
+                port: port.parse().unwrap_or(80),
+            },
+            websockets: true,
+            cache: false,
+            block_exploits: false,
+            force_ssl: true,
+            http2: true,
+            advanced_file,
+            advanced,
+        }
+    };
+    let mut all = vec![
+        forward(
+            a.web_host(),
+            &harmony,
+            "proxy/npm-chat.conf",
+            npm(a, false),
+        ),
+        forward(
+            &a.auth_host(),
+            &pocket_id,
+            "proxy/npm-auth.conf",
+            npm(a, true),
+        ),
+    ];
+    if a.has_web_host() {
+        all.push(NpmHost {
+            name: a.domain.clone(),
+            to: NpmTo::Redirect {
+                scheme: "https",
+                domain: a.web_host().to_owned(),
+                code: 302,
+                preserve_path: true,
+            },
+            websockets: false,
+            cache: false,
+            block_exploits: false,
+            force_ssl: true,
+            http2: true,
+            advanced_file: "proxy/npm-domain.conf",
+            advanced: npm_domain(a),
+        });
+    }
+    all
+}
+
+fn on(yes: bool) -> &'static str {
+    if yes { "on" } else { "off" }
+}
+
+impl NpmHost {
+    /// What to click for this one.
+    pub fn steps(&self) -> String {
+        let Self {
+            name,
+            advanced_file: file,
+            ..
+        } = self;
+        let force = on(self.force_ssl);
+        let http2 = on(self.http2);
+        match &self.to {
+            NpmTo::Forward { scheme, host, port } => {
+                let websockets = on(self.websockets);
+                let others = if !self.cache && !self.block_exploits {
+                    "leave Cache Assets and Block Common Exploits off".to_owned()
+                } else {
+                    format!(
+                        "switch Cache Assets {} and Block Common Exploits {}",
+                        on(self.cache),
+                        on(self.block_exploits)
+                    )
+                };
+                format!(
+                    "For {name}:\n\
+                     Details: Domain Names {name}; Scheme {scheme}; Forward Hostname / IP {host}; \
+                     Forward Port {port}. Switch Websockets Support {websockets}, and {others}.\n\
+                     SSL: choose a certificate for {name} or request a new one. Switch Force SSL \
+                     {force} and HTTP/2 Support {http2}.\n\
+                     Advanced (the gear in newer versions): paste the text of {file}.\n\
+                     Save."
+                )
+            }
+            NpmTo::Redirect {
+                scheme,
+                domain,
+                code,
+                preserve_path,
+            } => format!(
+                "For {name}, which only shows where the server is:\n\
+                 If Hosts, Proxy Hosts or Redirection Hosts has it already: edit it and add the \
+                 text of {file} to its Advanced part.\n\
+                 If not: Hosts, Redirection Hosts, Add Redirection Host. Details: Domain Names \
+                 {name}; Scheme {scheme}; Forward Domain {domain}; HTTP Code {code}; switch \
+                 Preserve Path {}. SSL: a certificate for {name}, Force SSL {force} and HTTP/2 \
+                 Support {http2}. Advanced: paste the text of {file}. Save.\n\
+                 If another machine has that site: use the second part of that file there.",
+                on(*preserve_path)
+            ),
+        }
+    }
+}
+
+fn npm_steps(a: &Answers, steps: &mut Vec<String>) {
     if a.proxy.kind == Kind::Host {
         steps.push(
             "127.0.0.1 only works when Nginx Proxy Manager runs with network_mode: host. \
@@ -686,39 +839,15 @@ fn npm_steps(a: &Answers, harmony: &str, pocket_id: &str, steps: &mut Vec<String
         );
     }
     steps.push("Open its web page and choose Hosts, Proxy Hosts, Add Proxy Host.".into());
-    let mut host = |name: &str, to: &str, file: &str| {
-        // An address may have colons of its own.
-        let (to, port) = to.rsplit_once(':').unwrap_or((to, "80"));
-        steps.push(format!(
-            "For {name}:\n\
-             Details: Domain Names {name}; Scheme http; Forward Hostname / IP {to}; Forward Port \
-             {port}. Switch Websockets Support on, and leave Cache Assets and Block Common \
-             Exploits off.\n\
-             SSL: choose a certificate for {name} or request a new one. Switch Force SSL and \
-             HTTP/2 Support on.\n\
-             Advanced (the gear in newer versions): paste the text of {file}.\n\
-             Save."
-        ));
-    };
-    host(a.web_host(), harmony, "proxy/npm-chat.conf");
-    host(&a.auth_host(), pocket_id, "proxy/npm-auth.conf");
-    steps.push(format!(
-        "Do not leave out the Advanced part of {}: before Pocket ID has its administrator, it \
-         keeps closed what lets anybody become it.",
-        a.auth_host()
-    ));
-    if a.has_web_host() {
-        steps.push(format!(
-            "For {domain}, which only shows where the server is:\n\
-             If Hosts, Proxy Hosts or Redirection Hosts has it already: edit it and add the text of \
-             proxy/npm-domain.conf to its Advanced part.\n\
-             If not: Hosts, Redirection Hosts, Add Redirection Host. Details: Domain Names \
-             {domain}; Scheme https; Forward Domain {web}; HTTP Code 302; switch Preserve Path on. \
-             SSL: a certificate for {domain}, Force SSL on. Advanced: paste the text of \
-             proxy/npm-domain.conf. Save.\n\
-             If another machine has that site: use the second part of that file there.",
-            domain = a.domain,
-            web = a.web_host()
-        ));
+    for host in npm_hosts(a) {
+        let proxied = matches!(host.to, NpmTo::Forward { .. });
+        steps.push(host.steps());
+        if proxied && host.name == a.auth_host() {
+            steps.push(format!(
+                "Do not leave out the Advanced part of {}: before Pocket ID has its \
+                 administrator, it keeps closed what lets anybody become it.",
+                host.name
+            ));
+        }
     }
 }

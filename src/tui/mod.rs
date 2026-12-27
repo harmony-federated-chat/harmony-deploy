@@ -17,6 +17,7 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 use rustix::event::{PollFd, PollFlags, Timespec};
 
+use crate::proxy::Software;
 use crate::administrator::Said;
 use crate::ops::start::{Started, by_hand};
 use crate::ops::{Stack, reset};
@@ -85,6 +86,8 @@ enum Action {
     RulesReady,
     StartLater,
     Retry,
+    /// Set up Nginx Proxy Manager, in the terminal after the wizard.
+    SetUpProxy,
     CheckAgain,
     AllSteps,
     Done,
@@ -107,6 +110,7 @@ impl Action {
             Self::RulesReady => "The rules are in place, start the server",
             Self::StartLater => "Do not start it now",
             Self::Retry => "Try again",
+            Self::SetUpProxy => "Set up Nginx Proxy Manager",
             Self::CheckAgain => "Check again",
             Self::AllSteps => "Show everything to do",
             Self::Finish => "Finish",
@@ -122,6 +126,7 @@ impl Action {
 }
 
 pub struct App {
+    proxy: Option<std::path::PathBuf>,
     pub wizard: Wizard,
     worker: Box<dyn Worker>,
     screen: Screen,
@@ -165,6 +170,7 @@ impl App {
             wizard,
             worker,
             screen: Screen::Summary,
+            proxy: None,
             leaving: false,
             over: false,
             colours,
@@ -218,6 +224,17 @@ impl App {
 
     pub fn is_over(&self) -> bool {
         self.over
+    }
+
+    /// The folder whose Nginx Proxy Manager is to be set up once the wizard is closed.
+    pub fn wants_proxy(&self) -> Option<&std::path::Path> {
+        self.proxy.as_deref()
+    }
+
+    fn proxy_to_set_up(&self) -> Option<std::path::PathBuf> {
+        let ready = self.ready.as_ref()?;
+        (ready.answers.proxy.software == Some(Software::NginxProxyManager))
+            .then(|| ready.plan.dir.clone())
     }
 
     /// The server was started and has no administrator: the program ends with an error.
@@ -616,7 +633,13 @@ impl App {
             Screen::Plan => vec![Action::Start, Action::WriteOnly, Action::Summary],
             // Never by pressing Enter too often.
             Screen::Firewall => vec![Action::StartLater, Action::RulesReady],
-            Screen::Done => vec![Action::Finish, Action::CheckAgain, Action::AllSteps],
+            Screen::Done => {
+                let mut all = vec![Action::Finish, Action::CheckAgain, Action::AllSteps];
+                if self.proxy_to_set_up().is_some() {
+                    all.insert(0, Action::SetUpProxy);
+                }
+                all
+            }
             Screen::AllSteps => vec![Action::Done],
             Screen::ResetWarning => vec![
                 Action::Summary,
@@ -795,6 +818,10 @@ impl App {
                 Screen::ResetWarning => self.go(Screen::ResetWarning),
                 _ => self.plan(),
             },
+            Action::SetUpProxy => {
+                self.proxy = self.proxy_to_set_up();
+                self.over = true;
+            }
             Action::CheckAgain => self.check(),
             Action::AllSteps => self.go(Screen::AllSteps),
             Action::Done => self.go(Screen::Done),

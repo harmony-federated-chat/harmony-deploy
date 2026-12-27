@@ -30,11 +30,17 @@ const LIMIT: usize = 256 * 1024;
 pub(super) struct Timed {
     stream: TcpStream,
     until: Instant,
+    /// The longest silence.
+    wait: Duration,
 }
 
 impl Timed {
     pub(super) fn new(stream: TcpStream, until: Instant) -> Self {
-        Self { stream, until }
+        Self {
+            stream,
+            until,
+            wait: WAIT,
+        }
     }
 
     fn left(&self) -> std::io::Result<Option<Duration>> {
@@ -42,7 +48,7 @@ impl Timed {
         if left.is_zero() {
             return Err(late());
         }
-        Ok(Some(left.min(WAIT)))
+        Ok(Some(left.min(self.wait)))
     }
 }
 
@@ -133,9 +139,20 @@ pub struct Client {
     /// Connections that go somewhere else, as `--connect` of curl.
     elsewhere: Vec<(SocketAddr, SocketAddr)>,
     total: Duration,
+    wait: Duration,
+    /// The longest answer that is read.
+    limit: usize,
 }
 
 impl Client {
+    /// For a program on the other side that takes long over one question, or says much.
+    pub fn patient(mut self, total: Duration, limit: usize) -> Self {
+        self.total = total;
+        self.wait = total;
+        self.limit = limit;
+        self
+    }
+
     /// Trusts the public authorities, and those in `ca`, a PEM file.
     pub fn new(
         ca: Option<&std::path::Path>,
@@ -169,6 +186,8 @@ impl Client {
             usual,
             elsewhere,
             total: TOTAL,
+            wait: WAIT,
+            limit: LIMIT,
         })
     }
 
@@ -186,7 +205,11 @@ impl Client {
                 break;
             }
             match TcpStream::connect_timeout(&address, CONNECT.min(left)) {
-                Ok(stream) => return Ok(Timed::new(stream, until)),
+                Ok(stream) => {
+                    let mut stream = Timed::new(stream, until);
+                    stream.wait = self.wait;
+                    return Ok(stream);
+                }
                 Err(e) => last = e.to_string(),
             }
         }
@@ -275,11 +298,11 @@ impl Http for Client {
         text += &r.body;
         if r.https {
             let (mut tls, validity) = self.tls(stream, &r.host)?;
-            let mut response = exchange(&mut tls, &text)?;
+            let mut response = exchange(&mut tls, &text, self.wait, self.limit)?;
             response.validity = validity;
             Ok(response)
         } else {
-            exchange(&mut { stream }, &text)
+            exchange(&mut { stream }, &text, self.wait, self.limit)
         }
     }
 
@@ -289,7 +312,12 @@ impl Http for Client {
     }
 }
 
-fn exchange(stream: &mut (impl Read + Write), request: &str) -> Result<Response, Failure> {
+fn exchange(
+    stream: &mut (impl Read + Write),
+    request: &str,
+    wait: Duration,
+    limit: usize,
+) -> Result<Response, Failure> {
     let failed = |e: std::io::Error| Failure::Other(e.to_string());
     stream.write_all(request.as_bytes()).map_err(failed)?;
     stream.flush().map_err(failed)?;
@@ -301,7 +329,7 @@ fn exchange(stream: &mut (impl Read + Write), request: &str) -> Result<Response,
             return Ok(response);
         }
         match stream.read(&mut part) {
-            Ok(n) if n > 0 && all.len() < LIMIT && started.elapsed() < WAIT => {
+            Ok(n) if n > 0 && all.len() < limit && started.elapsed() < wait => {
                 all.extend_from_slice(&part[..n]);
             }
             // The end, however it came: what is there counts.
@@ -429,7 +457,7 @@ fn utc(tag: u8, time: &[u8]) -> Option<u64> {
 }
 
 /// Seconds since 1970 of a time in UTC (Howard Hinnant's algorithm for the days).
-fn seconds(year: u64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> u64 {
+pub(crate) fn seconds(year: u64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> u64 {
     let year = year - u64::from(month <= 2);
     let yoe = year % 400;
     let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;

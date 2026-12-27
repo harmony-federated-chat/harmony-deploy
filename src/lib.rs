@@ -16,6 +16,7 @@ pub mod local;
 pub mod managed;
 pub mod memory;
 pub mod net;
+pub mod npm;
 pub mod ops;
 pub mod plan;
 pub mod proxy;

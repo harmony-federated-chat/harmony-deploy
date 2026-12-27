@@ -25,9 +25,9 @@ ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 serde_json = "1"
-# Free disk space, stopping the programs we started, a question that Ctrl-C ends, and whether the
-# terminal is still there.
-rustix = { version = "1", features = ["event", "fs", "process"] }
+# Free disk space, stopping the programs we started, a question that Ctrl-C ends, a password that
+# is not shown, and whether the terminal is still there.
+rustix = { version = "1", features = ["event", "fs", "process", "termios"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 similar = "2"

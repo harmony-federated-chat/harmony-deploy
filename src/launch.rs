@@ -104,10 +104,14 @@ pub fn run() -> Result<()> {
     tui::run(&mut app)?;
     // The terminal may be gone.
     let _ = std::io::stdout().write_all(app.last_words().as_bytes());
+    let proxy = app.wants_proxy().map_or(Ok(()), crate::proxy_cmd::after_wizard);
     if app.has_no_administrator() {
+        if let Err(e) = proxy {
+            let _ = writeln!(std::io::stderr(), "{e}");
+        }
         return Err(Error("The server has no administrator.".into()));
     }
-    Ok(())
+    proxy
 }
 
 #[cfg(test)]
