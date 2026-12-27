@@ -274,11 +274,8 @@ fn settle(cx: &Context, dir: &Path) -> Result<Option<Unfinished>> {
     if unfinished.is_here(&engine) && unfinished.is_over(&engine, dir).unwrap_or(false) {
         if let Some(x) = &mut unfinished.exchange {
             x.clean_up(&engine, dir);
-            if x.phase == Phase::Returned {
-                let left = x.left_behind(&engine, dir);
-                if !left.is_empty() {
-                    cx.step(&format!("A restore was taken back.{left}\n"));
-                }
+            if let Some(text) = x.settled(&engine, dir) {
+                cx.step(&text);
             }
         }
         Unfinished::clear(dir)?;

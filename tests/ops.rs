@@ -759,6 +759,79 @@ fn an_upgrade_with_volumes_cut_off_anywhere_loses_nothing() {
     cut_off_everywhere("volumes", "upgrade");
 }
 
+/// People wrote while the new version opened, and `recover --back` is cut off. Whatever notices that
+/// only the start was missing says where their messages are.
+fn cut_off_on_the_way_back(storage: &str) {
+    let e = Env::with(&["--storage", storage]);
+    e.state("fails-open", "yes");
+    e.run("upgrade", &["--yes", "--image", "x/new:2"])
+        .bad(&["recover --back"]);
+    e.state("fails-open", "");
+    fs::write(e.data("postgres/db"), "9 hello +one").unwrap();
+    for part in ["harmony", "fake"] {
+        e.copy(part, &format!("start-{part}"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut settled = BTreeSet::new();
+    for kind in [(|n| Cut::Call(n)) as fn(usize) -> Cut, |n| Cut::Step(n)] {
+        for n in 1.. {
+            for part in ["harmony", "fake"] {
+                e.copy(&format!("start-{part}"), part);
+            }
+            if e.cut("recover", &["--back"], kind(n)).ok {
+                assert!(n > 10, "{n}");
+                break;
+            }
+            if !e.note().exists() || !seen.insert(e.looks()) {
+                continue;
+            }
+            for part in ["harmony", "fake"] {
+                e.copy(part, &format!("cut-{part}"));
+            }
+            for next in ["backup", "init"] {
+                for part in ["harmony", "fake"] {
+                    e.copy(&format!("cut-{part}"), part);
+                }
+                let at = format!("{storage} {:?}, {next}", kind(n));
+                let mut said = if next == "init" {
+                    // That starts it itself.
+                    let engine = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/engine.py");
+                    let args = ["--yes", "--up", "--engine", engine];
+                    let mut init = e.command("init", &e.dir(), &args);
+                    init.env("FAKE", e.fake());
+                    e.shown(init, "init").text
+                } else {
+                    e.started_by_hand(" +two");
+                    e.run(next, &[]).text
+                };
+                if e.note().exists() {
+                    // At first back, and once the backup is on its way, to the end of that.
+                    let offered = e.run("recover", &[]).text;
+                    let is_back = offered.contains("recover --back");
+                    let way = if is_back { "--back" } else { "--finish" };
+                    said += &e.run("recover", &[way]).good().text;
+                } else if e.read(".env").contains("x/new") {
+                    // The new version opened after all, with all they wrote.
+                } else {
+                    settled.insert(next);
+                    assert!(said.contains("HOW-TO-GO-BACK.txt"), "{at}:\n{said}");
+                }
+                assert!(e.runs(), "{at}:\n{said}");
+                kept(&e, &at, &["+one"], &said);
+            }
+        }
+    }
+    assert_eq!(settled.len(), 2, "{settled:?}");
+}
+#[test]
+fn a_way_back_cut_off_late_says_where_the_messages_are() {
+    cut_off_on_the_way_back("bind");
+}
+#[test]
+fn a_way_back_with_volumes_cut_off_late_says_where_the_messages_are() {
+    cut_off_on_the_way_back("volumes");
+}
+
 /// A server that runs but never gets ready is not one that is open.
 #[test]
 fn a_note_stays_until_the_server_is_ready() {

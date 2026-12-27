@@ -277,12 +277,16 @@ pub fn settle_for_init(dir: &Path, engine: Option<&str>) -> Result<()> {
     settle(&cx, dir, true)
 }
 
-/// After `init` has started the server: that was the last step.
+/// After `init` has started the server: that was the last step. It says where the copies are.
 pub fn started(dir: &Path, engine: &str) {
     let cx = Context {
         engine: Some(engine),
         cancel: &CANCEL,
-        progress: &|_| {},
+        progress: &|p| {
+            if let Progress::Step(text) = p {
+                say!("{text}");
+            }
+        },
         patience: Duration::ZERO,
     };
     let _ = unfinished::find(&cx, dir);

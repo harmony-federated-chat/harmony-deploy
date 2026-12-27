@@ -74,6 +74,7 @@ pub(crate) struct Store {
 }
 
 const REFUSES: &str = "# harmony-deploy is exchanging the data of this server.";
+const IN_PLACE: &str = "The backup is in its place.";
 
 fn there(path: &Path) -> bool {
     path.symlink_metadata().is_ok()
@@ -489,6 +490,29 @@ impl Exchange {
     }
 
     pub fn recover(
+    /// For people: where that is, and how to get it back.
+    fn replaced(&self, dir: &Path) -> String {
+        self.how_to(dir).map_or_else(String::new, |how| {
+            format!(
+                "\nWhat was there before, with everything that people wrote until then, is in:\n  \
+                 {}\nHow to go back to it is in {}.",
+                self.aside(dir).join("\n  "),
+                how.display()
+            )
+        })
+    }
+
+    /// For people, when all is in place and the server was started in another way: where the
+    /// rest lies. Afterwards nothing knows that any more.
+    pub fn settled(&self, engine: &Engine, dir: &Path) -> Option<String> {
+        let (is, rest) = match self.phase {
+            Phase::Placed => (IN_PLACE, self.replaced(dir)),
+            Phase::Returned => ("A restore was taken back.", self.left_behind(engine, dir)),
+            _ => return None,
+        };
+        (!rest.is_empty()).then(|| format!("{is}{rest}\n"))
+    }
+
         cx: &Context,
         engine: &Engine,
         dir: &Path,
@@ -524,15 +548,8 @@ impl Exchange {
                 if x.phase != Phase::Placed {
                     x.forward(cx, engine, dir, &mut u).map_err(again)?;
                 }
-                let mut text = "The backup is in its place.".to_owned();
-                if let Some(how) = x.how_to(dir) {
-                    let _ = write!(
-                        text,
-                        "\nWhat was there before is in:\n  {}\nHow to go back to it is in {}.",
-                        x.aside(dir).join("\n  "),
-                        how.display()
-                    );
-                }
+                let mut text = IN_PLACE.to_owned();
+                text += &x.replaced(dir);
                 (x.start, text)
             }
             Way::Back => {
