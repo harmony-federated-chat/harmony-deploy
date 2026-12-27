@@ -832,6 +832,33 @@ fn a_way_back_with_volumes_cut_off_late_says_where_the_messages_are() {
     cut_off_on_the_way_back("volumes");
 }
 
+/// After the backup and before the new version is tried out.
+#[test]
+fn a_server_started_by_hand_during_the_upgrade_is_not_taken_back() {
+    let new = ["--yes", "--image", "x/new:2"];
+    for storage in ["bind", "volumes"] {
+        for by_hand in ["pg_restore", "pg_restore\nstop"] {
+            let at = format!("{storage} {by_hand:?}");
+            let e = Env::with(&["--storage", storage]);
+            let images = fs::read_to_string(e.fake().join("images")).unwrap();
+            e.state("images", &images.replace(" 9\n", " broken\n"));
+            e.state("by-hand", by_hand);
+            let out = e.run("upgrade", &new);
+            let out = out.bad(&["nothing was put back", "recover --back"]);
+            kept(&e, &at, &["+hand"], &out.text);
+            assert!(e.is("7 hello +hand"), "{at}");
+            let out = e.run("recover", &["--back"]).good();
+            kept(&e, &at, &["+hand"], &out.text);
+            assert!(e.is("7 hello") && e.runs(), "{at}");
+            // One that works has it.
+            let e = Env::with(&["--storage", storage]);
+            e.state("by-hand", by_hand);
+            e.run("upgrade", &new).good();
+            assert!(e.is("9 hello +hand") && e.runs(), "{at}");
+        }
+    }
+}
+
 /// A clock that was set back can give a name a second time.
 #[test]
 fn a_copy_is_never_written_over() {
@@ -934,6 +961,33 @@ fn recover_wants_the_same_engine_and_user() {
     e.run("backup", &[]).bad(&["cut off"]);
     assert_eq!(e.log().matches("compose").count(), calls);
     e.state("info", "");
+    e.run("recover", &["--back"]).good();
+    has_server(&e.dir(), "7 hello");
+}
+
+/// Without it, nobody could tell later whether it is the same one.
+#[test]
+fn an_engine_that_does_not_say_which_it_is_changes_nothing() {
+    let e = Env::new();
+    let file = e.backup();
+    let restore = [file.to_str().unwrap(), "--replace", "example.org"];
+    e.state("fails", "info --format");
+    for (what, args) in [
+        ("upgrade", &["--yes", "--image", "x/new:2"][..]),
+        ("restore", &restore),
+    ] {
+        e.run(what, args).bad(&["told to fail"]);
+        assert!(!e.note().exists() && e.is("7 hello") && e.runs(), "{what}");
+        assert!(!e.log().contains("stop c2") && !e.log().contains("compose down"));
+        assert_eq!(left_overs(&e.dir()), Vec::<PathBuf>::new());
+    }
+    e.state("fails", "");
+    e.cut("restore", &restore, Cut::Step(4));
+    e.state("fails", "info --format");
+    e.run("recover", &["--back"])
+        .bad(&["info", "Nothing was changed"]);
+    e.run("backup", &[]).bad(&["cut off"]);
+    e.state("fails", "");
     e.run("recover", &["--back"]).good();
     has_server(&e.dir(), "7 hello");
 }

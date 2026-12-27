@@ -19,6 +19,9 @@ kill        a number: harmony-deploy is killed (-9) at that call from now
 closed      "yes" while the stack runs with the settings of a trial
 room        "<size> <free>" of the disk with the data
 ends        a new version that is ready, and then ends
+started     how often something was started
+by-hand     before a call that contains this text, somebody starts the server and writes " +hand" in
+            it; with a second line, they stop it again
 late-stop   the engine goes on with a `stop` whose client is gone
 says        the last words in every log
 info        which engine it is
@@ -47,6 +50,10 @@ if hangs and hangs in line: time.sleep(60)
 slow = read("slow").strip()
 if slow and slow in line: time.sleep(2)
 stack = read("stack").strip()
+by_hand = read("by-hand").splitlines()
+if by_hand and by_hand[0] in line:
+    write("by-hand", "")
+    subprocess.run([sys.argv[0], "compose", "up", "-d"], cwd=stack, check=True)
 SERVICES = {"c1": "postgres", "c2": "harmony", "c3": "pocket-id", "c4": "caddy"}
 def volume(name): return path("volumes/" + name)
 def data_of(folder, store):
@@ -55,6 +62,10 @@ def data_of(folder, store):
     if f"{store}-data:/" in compose:
         return volume(re.search(r"^name: (.*)$", compose, re.M).group(1).strip('"') + f"_{store}-data")
     return f"{folder}/data/{store}"
+if by_hand and by_hand[0] in line:
+    with open(data_of(stack, "postgres") + "/db", "a") as f: f.write(" +hand")
+    if by_hand[1:]: subprocess.run([sys.argv[0], "stop", "c2", "c3"], check=True)
+def started(): write("started", str(int(read("started") or 0) + 1))
 def images(): return [l.split() for l in read("images").splitlines() if l.strip()]
 def image(name):
     for i in images():
@@ -90,7 +101,7 @@ elif args[0] == "container":
         if ".Config.Env" in line:
             if read("closed"): print({"c2": "HARMONY_LISTEN=127.0.0.1:8080", "c3": "HOST=127.0.0.1"}.get(args[-1], ""))
             print(read("variables-" + args[-1])); sys.exit(0)
-        if "StartedAt" in line: print(time.time() if read("ends") else "then"); sys.exit(0)
+        if "StartedAt" in line: print(time.time() if read("ends") and read("closed") else "then " + read("started")); sys.exit(0)
         i = image(read("runs").strip() or env_image()) if args[-1] == "c2" else None
         if read("runs-gone") and args[-1] == "c2" and "{{.Config.Image}}" in line: print("sha256:gone|sha256:gone")
         elif "{{.Config.Image}}" in line: print(f"{i[0]}|{i[1]}" if i else "other:1|sha256:other")
@@ -175,6 +186,7 @@ elif args[0] == "compose":
             if "/volumes/" in at and not os.path.isdir(at): os.makedirs(at)
             if not os.path.isdir(at): die(f"data/{d} is missing")
         write("closed", "yes" if "trial" in line else "")
+        started()
         at = data_of(cwd, "postgres")
         if not os.path.exists(f"{at}/db"): write("empty-server", "yes"); open(f"{at}/db", "w").write("0 empty")
         why = migrate(at, image(env_image()))
@@ -192,4 +204,4 @@ elif args[0] == "stop":
         time.sleep(1.5)
     elif stopped: write("stopped", "\n".join(stopped))
 elif args[0] == "start":
-    write("stopped", "")
+    write("stopped", ""); started()

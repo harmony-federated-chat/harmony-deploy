@@ -129,8 +129,9 @@ impl Unfinished {
     }
 
     /// Whether this engine is the one that the cut-off run used.
-    fn is_here(&self, engine: &Engine) -> bool {
-        self.place.is_empty() || self.place == engine.place()
+    fn is_here(&self, engine: &Engine) -> Result<bool> {
+        // Only a note from before there was a place has none.
+        Ok(self.place.is_empty() || self.place == engine.place()?)
     }
 
     /// The server was started in the meantime, or was not to be.
@@ -271,7 +272,8 @@ fn settle(cx: &Context, dir: &Path) -> Result<Option<Unfinished>> {
         return Ok(None);
     };
     let engine = Engine::named(cx, &unfinished.engine);
-    if unfinished.is_here(&engine) && unfinished.is_over(&engine, dir).unwrap_or(false) {
+    let is_here = unfinished.is_here(&engine).unwrap_or(false);
+    if is_here && unfinished.is_over(&engine, dir).unwrap_or(false) {
         if let Some(x) = &mut unfinished.exchange {
             x.clean_up(&engine, dir);
             if let Some(text) = x.settled(&engine, dir) {
@@ -313,7 +315,8 @@ pub fn recover(cx: &Context, dir: &Path, way: Way) -> Result<String> {
         ..cx.to_the_end()
     };
     let mut engine = Engine::named(&cx, &name).to_the_end();
-    if !unfinished.is_here(&engine) {
+    let is_here = unfinished.is_here(&engine);
+    if !is_here.map_err(|e| Error(format!("{e}\nNothing was changed.")))? {
         return Err(Error(format!(
             "The run that was cut off used another engine, or ran as another user: this {name} does \
              not have its containers. Nothing was changed.\nRun it as the same user (with sudo only \

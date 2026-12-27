@@ -797,15 +797,18 @@ impl<'a> Job<'a> {
         } else {
             "\nNothing was restored."
         };
-        let place = unfinished.map_or_else(|| engine.place(), |u| u.place);
+        let place = unfinished.map_or_else(|| engine.place(), |u| Ok(u.place));
         let mut u = Unfinished {
             engine: engine.name().to_owned(),
-            place,
+            place: String::new(),
             upgrade: upgrade.clone(),
             exchange: None,
         };
-        let begun = self
-            .exchange_to_make(&engine, start_it, was_running)
+        let begun = place
+            .and_then(|place| {
+                u.place = place;
+                self.exchange_to_make(&engine, start_it, was_running)
+            })
             .and_then(|mut x| {
                 x.begin(dir, &mut u)?;
                 Ok(x)

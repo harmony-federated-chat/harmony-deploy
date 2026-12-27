@@ -91,15 +91,22 @@ impl<'a> Engine<'a> {
             .is_some_and(|name| name == "podman")
     }
 
-    /// What tells it from the engine of another user or another machine. Empty if it does not say.
-    pub fn place(&self) -> String {
+    /// What tells it from the engine of another user or another machine.
+    pub fn place(&self) -> Result<String> {
         let what = if self.is_podman() {
             "{{.Store.GraphRoot}}"
         } else {
             "{{.ID}}"
         };
-        let said = self.ask(&["info", "--format", what]).unwrap_or_default();
-        said.trim().to_owned()
+        let said = self.ask(&["info", "--format", what])?;
+        // Docker's client also answers when it does not reach the engine.
+        if said.trim().is_empty() {
+            return Err(Error(format!(
+                "{} info does not say which engine this is.",
+                self.name()
+            )));
+        }
+        Ok(said.trim().to_owned())
     }
 
     pub fn hide(&mut self, secrets: Vec<String>) {

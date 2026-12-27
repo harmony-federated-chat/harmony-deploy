@@ -308,11 +308,15 @@ pub fn run(cx: &Context, offer: &Offer) -> Result<Upgraded> {
     backup::check_room(cx, stack, &containers, &engine)?;
     cx.check_cancel()?;
 
-    // From here on nobody can write: going back loses nothing.
+    let nothing = |e: Error| Error(format!("{e}\nNothing was changed."));
+    let place = engine_end.place().map_err(nothing)?;
+    let shut = Shut::new(&engine_end, stack).map_err(nothing)?;
+
+    // From here on nobody can write, unless somebody starts it by hand: going back loses nothing.
     cx.step("Closing the server");
     let mut u = Unfinished {
         engine: engine.name().to_owned(),
-        place: engine_end.place(),
+        place,
         upgrade: Some(Upgrade {
             stage: Stage::Closing,
             from: offer.from.image.clone(),
@@ -348,7 +352,7 @@ pub fn run(cx: &Context, offer: &Offer) -> Result<Upgraded> {
         up.backup = Some(made.path.clone());
     }
     u.save(dir).map_err(reopen)?;
-    change(cx, &engine, dir, &offer.plan, &offer.names, u, true)?;
+    change(cx, &engine, dir, &offer.plan, &offer.names, u, Some(&shut))?;
     Ok(Upgraded {
         backup: Some(made.path),
     })
@@ -372,9 +376,55 @@ fn open_again(engine: &Engine, stack: &Stack, containers: &[Container]) -> Resul
     engine.ask(&[&["start"][..], &ids].concat()).map(drop)
 }
 
-/// From the first change to the open server, or back. `closed`: since the backup, in this run.
-/// Otherwise somebody may have started the server by hand and written in it, and nothing goes back
-/// by itself.
+/// The containers as they are when the server is closed. A start by hand gives others, or starts
+/// these again, and what people wrote then may not be in the backup.
+struct Shut {
+    project: String,
+    /// All of them, and when Harmony and Pocket ID were started: a stop does not change that.
+    all: Vec<String>,
+    started: Vec<(String, String)>,
+}
+
+impl Shut {
+    /// Just before they are stopped.
+    fn new(engine: &Engine, stack: &Stack) -> Result<Self> {
+        let containers = engine.containers(&stack.project)?;
+        let mut started = Vec::new();
+        for running in [true, false] {
+            for id in closable(stack, &containers, running) {
+                started.push((id.to_owned(), started_at(engine, id)?));
+            }
+        }
+        Ok(Self {
+            project: stack.project.clone(),
+            all: containers.into_iter().map(|c| c.id).collect(),
+            started,
+        })
+    }
+
+    /// Whether nobody has started anything since.
+    fn holds(&self, engine: &Engine) -> Result<bool> {
+        let now = engine.containers(&self.project)?;
+        if now.len() != self.all.len() || now.iter().any(|c| !self.all.contains(&c.id)) {
+            return Ok(false);
+        }
+        for (id, at) in &self.started {
+            let is_running = now.iter().any(|c| c.id == *id && c.running);
+            if is_running || started_at(engine, id)? != *at {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn started_at(engine: &Engine, id: &str) -> Result<String> {
+    engine.ask(&["container", "inspect", "-f", "{{.State.StartedAt}}", id])
+}
+
+/// From the first change to the open server, or back. `shut`: from just before the backup, in this
+/// run. Without it, or when it does not hold any more, somebody may have started the server by hand
+/// and written in it, and nothing goes back by itself.
 fn change(
     cx: &Context,
     engine: &Engine,
@@ -382,14 +432,16 @@ fn change(
     plan: &Plan,
     names: &Names,
     u: Unfinished,
-    closed: bool,
+    shut: Option<&Shut>,
 ) -> Result<()> {
-    let tried = (|| {
-        apply::write_files(plan)?;
+    let written = apply::write_files(plan);
+    // The last moment: the trial makes other containers of them.
+    let closed = shut.is_some_and(|s| s.holds(&engine.to_the_end()).unwrap_or(false));
+    let tried = written.and_then(|_| {
         cx.step("Starting the new version, closed to everybody");
         let to = u.upgrade.as_ref().map_or("", |up| &up.to);
         try_new(cx, engine, dir, names, to)
-    })();
+    });
     if let Err(e) = tried {
         if closed && !unfinished::may_be_used(&engine.to_the_end(), dir).unwrap_or(true) {
             return Err(go_back(cx, dir, u, &e));
@@ -487,7 +539,7 @@ pub(crate) fn recover(
             return Ok(format!("The new version is running already: {}.", up.to));
         }
         fetch_all(cx, engine, &plan)?;
-        change(cx, engine, dir, &plan, &Names::of(&answers), u, false)?;
+        change(cx, engine, dir, &plan, &Names::of(&answers), u, None)?;
     }
     Ok(format!("The new version is running: {}.", up.to))
 }

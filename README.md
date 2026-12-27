@@ -227,7 +227,7 @@ It fetches the new image, shows from what to what, and asks (`--yes` does not). 
 
 - **It comes up:** the server opens again.
 - **It does not come up:** the old version is put back with the data from before. Nobody could write in between, so
-  nothing is lost.
+  nothing is lost. Only when somebody started the server by hand in the meantime, nothing goes back by itself.
 - **Something goes wrong while it opens:** people may have written, so nothing goes back by itself. The tool stops and
   says what you can run: `harmony-deploy recover --finish` or `--back`.
 - **You want to go back later:** `harmony-deploy restore` with the backup from before the upgrade. The server then has
