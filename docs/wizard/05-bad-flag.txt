@@ -4,6 +4,8 @@
    Domain                       chat.example.org
      from the command line
    Your email address           admin@example.org
+   Username                     admin
+   Display name                 Admin
    Web traffic goes through     Harmony's own web server
    Voice and video              Yes, for everybody
    Public address               203.0.113.10
@@ -14,8 +16,6 @@
    Go on (first fill in what is missing)
 
  Nothing is written yet. You see the files first.
-
-
 
 
 

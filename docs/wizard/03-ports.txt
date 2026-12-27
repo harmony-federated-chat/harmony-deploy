@@ -1,4 +1,4 @@
- What answers on ports 80 and 443 today?                        Question 4 of 4
+ What answers on ports 80 and 443 today?                        Question 6 of 6
 
  Those are the two ports of every website. Only one program can have them.
 

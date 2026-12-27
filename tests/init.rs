@@ -1145,3 +1145,121 @@ fn turn_without_a_certificate_has_no_tls() {
     assert!(compose.contains("turns:") && compose.contains("  turn-certificate:"));
     assert!(!e.read("config/caddy/Caddyfile").contains("TURN_HOST"));
 }
+
+#[test]
+fn the_administrators_chosen_names() {
+    let e = Env::new();
+    let out = e.init(&[
+        "--admin-username",
+        "Kim",
+        "--admin-display-name",
+        "Kim O'Brien #1",
+    ]);
+    assert!(out.ok, "{}", out.text);
+    assert_eq!(e.value("ADMIN_USERNAME"), "kim");
+    assert_eq!(e.value("ADMIN_DISPLAY_NAME"), "\"Kim O'Brien #1\"");
+    let compose = e.read("compose.yaml");
+    assert!(compose.contains("      ADMIN_USERNAME: ${ADMIN_USERNAME:-}\n"));
+    assert!(compose.contains("      ADMIN_DISPLAY_NAME: ${ADMIN_DISPLAY_NAME:-}\n"));
+    assert!(
+        out.text.contains("Your address: kim@example.org"),
+        "{}",
+        out.text
+    );
+    let new_link = "compose exec pocket-id /app/pocket-id one-time-access-token kim";
+    assert!(out.text.contains(new_link), "{}", out.text);
+    assert!(
+        e.read("harmony-deploy.toml")
+            .contains("admin_username = \"kim\"")
+    );
+    let before = snapshot(&e.dir());
+    assert!(e.run(&["--yes"]).ok);
+    assert_eq!(snapshot(&e.dir()), before);
+}
+
+#[test]
+fn without_chosen_names_the_server_takes_the_email() {
+    let e = Env::new();
+    e.answers(&ANSWERS.replace("admin@", "Kim.Larsen+x@"));
+    let out = e.init(&[]);
+    assert!(out.ok, "{}", out.text);
+    assert!(!e.read(".env").contains("ADMIN_USERNAME"));
+    assert!(!e.read(".env").contains("ADMIN_DISPLAY_NAME"));
+    assert!(!e.read("compose.yaml").contains("ADMIN_USERNAME"));
+    let address = "Your address: kim.larsenx@example.org";
+    assert!(out.text.contains(address), "{}", out.text);
+}
+
+#[test]
+fn bad_administrator_names_are_refused() {
+    let e = Env::new();
+    for (flag, value) in [
+        ("--admin-username", "kim@example.org"),
+        ("--admin-username", "kim larsen"),
+        ("--admin-username", "_kim"),
+        ("--admin-username", "abcdefghijklmnopqrstuvwxyzabcdefg"),
+        ("--admin-display-name", "a $HOME"),
+        ("--admin-display-name", "a \"b\""),
+        ("--admin-display-name", "a\nADMIN_EMAIL=x"),
+    ] {
+        let out = e.init(&[flag, value]);
+        let field = flag.trim_start_matches("--").replace('-', "_");
+        assert!(
+            !out.ok && out.text.contains(&field),
+            "{value}: {}",
+            out.text
+        );
+        assert!(!e.dir().exists());
+    }
+}
+
+#[test]
+fn the_administrators_names_are_locked_after_the_start() {
+    let e = Env::new();
+    assert!(e.init(&["--admin-username", "kim"]).ok);
+    assert!(e.init(&["--admin-username", "lee"]).ok, "not started yet");
+    e.started();
+    let before = snapshot(&e.dir());
+    for flag in ["--admin-username", "--admin-display-name"] {
+        let out = e.init(&[flag, "kim"]);
+        assert!(!out.ok, "{}", out.text);
+        assert!(out.text.contains("Pocket ID"), "{}", out.text);
+        assert_eq!(snapshot(&e.dir()), before);
+    }
+    // An answers file that says nothing about them keeps them.
+    let out = e.init(&[]);
+    assert!(out.ok, "{}", out.text);
+    assert_eq!(snapshot(&e.dir()), before);
+    let out = e.init(&["--allow-invite-signups", "false"]);
+    assert!(out.ok, "{}", out.text);
+    assert_eq!(e.value("ADMIN_USERNAME"), "lee");
+    assert!(
+        out.text.contains("Your address: lee@example.org"),
+        "{}",
+        out.text
+    );
+}
+
+#[test]
+fn a_server_without_chosen_names_is_left_alone() {
+    let e = Env::new();
+    assert!(e.init(&[]).ok);
+    e.started();
+    let before = snapshot(&e.dir());
+    assert!(e.init(&[]).ok);
+    assert_eq!(snapshot(&e.dir()), before);
+    let out = e.init(&["--admin-username", "kim"]);
+    assert!(
+        !out.ok && out.text.contains("not chosen here"),
+        "{}",
+        out.text
+    );
+    assert_eq!(snapshot(&e.dir()), before);
+    let out = e.init(&["--allow-invite-signups", "false"]);
+    assert!(out.ok, "{}", out.text);
+    assert!(!e.read(".env").contains("ADMIN_USERNAME"));
+    assert!(out.text.contains("not chosen here"), "{}", out.text);
+    assert!(!out.text.contains("Your address: admin@"), "{}", out.text);
+    let new_link = "one-time-access-token admin@example.org";
+    assert!(out.text.contains(new_link), "{}", out.text);
+}

@@ -44,6 +44,8 @@ pub struct Plan {
     pub proxy_kind: Kind,
     /// The name of Harmony's service in the compose file.
     pub harmony_service: String,
+    pub pocket_id_service: String,
+    pub admin: Admin,
     /// What to do with a proxy outside the stack.
     pub proxy_steps: Option<String>,
     /// Only these may reach the services, and only a firewall can see to it.
@@ -51,6 +53,27 @@ pub struct Plan {
     /// Where voice reaches this machine: a changed one has to be told.
     pub voice_ip: Option<String>,
     pub warnings: Vec<String>,
+}
+
+/// What can be said about the administrator's account.
+pub struct Admin {
+    /// Their address. `None`: the server was started before usernames were chosen here.
+    pub address: Option<String>,
+    /// What Pocket ID knows them by: the username, or else the email address.
+    pub login: String,
+}
+
+impl Admin {
+    fn of(a: &Answers, started: bool) -> Self {
+        let username = a
+            .admin_username
+            .clone()
+            .or_else(|| (!started).then(|| answers::derived_username(&a.admin_email)));
+        Self {
+            address: username.as_ref().map(|u| format!("{u}@{}", a.domain)),
+            login: username.unwrap_or_else(|| a.admin_email.clone()),
+        }
+    }
 }
 
 /// One file. Its text may hold secrets, so it is not for showing; `diff` is.
@@ -172,6 +195,16 @@ pub(crate) fn project_of(compose: &str) -> Option<&str> {
 }
 
 pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
+    // Names that were given at the first start stay, also when the answers leave them out.
+    let installed = Installed::find(dir, allow.no_volumes)?;
+    let mut answers = answers.clone();
+    for field in settings::ACCOUNT {
+        let was = installed.as_ref().and_then(|i| i.value(field));
+        if let Some(was) = was.filter(|_| settings::get(&answers, field).is_empty()) {
+            settings::put(&mut answers, field, was).map_err(Error)?;
+        }
+    }
+    let answers = &answers;
     let mut answers = answers.clone();
     answers.normalize();
     if answers.project.is_empty() {
@@ -297,6 +330,8 @@ pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
             && !old_compose.contains(&format!("\n  {}:\n", answers.harmony_service())),
         proxy_kind: answers.proxy.kind,
         harmony_service: answers.harmony_service(),
+        pocket_id_service: answers.pocket_id_service(),
+        admin: Admin::of(answers, installed.is_some()),
         proxy_steps: (!answers.proxy.is_caddy()).then(|| snippets::steps(answers)),
         firewall: answers
             .proxy

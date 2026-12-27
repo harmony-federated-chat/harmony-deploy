@@ -109,6 +109,12 @@ struct Given {
     /// The email address of the first administrator
     #[arg(long, env = "HARMONY_DEPLOY_ADMIN_EMAIL")]
     admin_email: Option<String>,
+    /// The administrator's username, the part before @ in their address [default: from the email]
+    #[arg(long, env = "HARMONY_DEPLOY_ADMIN_USERNAME")]
+    admin_username: Option<String>,
+    /// The administrator's display name
+    #[arg(long, env = "HARMONY_DEPLOY_ADMIN_DISPLAY_NAME")]
+    admin_display_name: Option<String>,
     /// The name sign-in runs on [default: auth.<domain>]
     #[arg(long, env = "HARMONY_DEPLOY_AUTH_HOST")]
     auth_host: Option<String>,
@@ -314,6 +320,8 @@ impl Given {
         }
         set(&mut a.domain, self.domain);
         set(&mut a.admin_email, self.admin_email);
+        set(&mut a.admin_username, self.admin_username.map(Some));
+        set(&mut a.admin_display_name, self.admin_display_name.map(Some));
         a.auth_host = self.auth_host.or(a.auth_host.take());
         set(&mut a.image, self.image);
         set(&mut a.project, self.project);

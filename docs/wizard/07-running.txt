@@ -1,8 +1,11 @@
  Your server is running                                           Harmony setup
 
+ Your address: admin@chat.example.org
  Open this link to become the administrator (it works once):
  https://auth.chat.example.org/lc/AbCdEf0123456789
  It opens once the website answers. You see it again when you finish.
+ A new one, if it is lost: docker exec harmony-pocket-id-1 /app/pocket-id
+ one-time-access-token admin
 
  Everything to do, ready to copy: /opt/harmony/next-steps.txt
 
@@ -13,10 +16,7 @@
    [?]       The website: open https://chat.example.org in a browser
    [?]       Sign-in: open https://auth.chat.example.org in a browser
    [?]       Voice: try a call from a phone that is not on your own network
-
- If something is not ready yet:
-   - Make the DNS records. Your DNS is at Cloudflare. New ones can take an
- -- 4 more lines below --
+ -- 7 more lines below --
  > Finish
    Check again
    Show everything to do

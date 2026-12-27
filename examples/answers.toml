@@ -7,6 +7,11 @@
 domain = "example.org"
 admin_email = "admin@example.org"
 
+# The administrator's address is <admin_username>@<domain>. Default: the email before @.
+# Both are used once, at the first start.
+# admin_username = "kim"
+# admin_display_name = "Kim Larsen"
+
 # Sign-in (Pocket ID) runs on this name. Default: auth.<domain>. Passkeys are bound to it.
 #auth_host = "auth.example.org"
 # The server image. "main" moves; better a version or a digest: name@sha256:...

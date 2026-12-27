@@ -3,6 +3,8 @@
    Folder                       /opt/harmony
    Domain                       chat.example.org
    Your email address           admin@example.org
+   Username                     admin
+   Display name                 Admin
    Web traffic goes through     Harmony's own web server
    Voice and video              Yes, for everybody
    Public address               203.0.113.10
@@ -11,8 +13,6 @@
  > This is right, go on
 
  Nothing is written yet. You see the files first.
-
-
 
 
 

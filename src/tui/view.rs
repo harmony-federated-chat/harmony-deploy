@@ -11,7 +11,9 @@ use ratatui::widgets::Paragraph;
 
 use super::input::{reflow, wrap};
 use super::{App, Below, Outcome, Screen, link_title};
+use crate::answers;
 use crate::report;
+use crate::settings;
 use crate::wizard::DIR;
 use crate::work::STEPS;
 
@@ -186,6 +188,21 @@ impl App {
         match self.screen {
             Screen::Ask { field, .. } => self.question(&mut b, w, field),
             Screen::Summary => self.show_summary(&mut b, w),
+            Screen::Locked(field) if settings::ACCOUNT.contains(&field) => {
+                let value = self.wizard.value(field);
+                let now = if value.is_empty() {
+                    "It was not chosen here.".to_owned()
+                } else {
+                    format!("It is {value}.")
+                };
+                b.add(w, Look::Bold, &now);
+                b.gap();
+                b.add(
+                    w,
+                    Look::Plain,
+                    self.wizard.locked(field).unwrap_or_default(),
+                );
+            }
             Screen::Locked(field) => {
                 let value = self.wizard.value(field);
                 b.add(
@@ -284,13 +301,26 @@ impl App {
         let help = if field == DIR {
             "Settings and data are kept together in one folder. A new one is made for you."
         } else {
-            crate::settings::setting(field).help
+            settings::setting(field).help
         };
         b.add(w, Look::Plain, help);
         b.gap();
         let choices = self.wizard.choices(field);
         if choices.is_empty() {
             b.field(w, &self.input);
+        }
+        // Said under the field while it is typed.
+        if field == "admin_username" {
+            let name = self.input.text().trim().to_ascii_lowercase();
+            match answers::check_username(&name) {
+                _ if name.is_empty() => {}
+                Ok(()) => {
+                    let domain = &self.wizard.answers.domain;
+                    b.add(w, Look::Good, &format!("{name}@{domain}"));
+                }
+                Err(why) if self.error.is_none() => b.add(w, Look::Bad, &why),
+                Err(_) => {}
+            }
         }
         for (i, c) in choices.iter().enumerate() {
             let chosen = i == self.at;
@@ -379,7 +409,7 @@ impl App {
                 let about = match (line.locked, line.field) {
                     (true, _) => "Cannot be changed any more. Enter tells why.".to_owned(),
                     (_, DIR) => from,
-                    (_, field) if from.is_empty() => crate::settings::setting(field).help.into(),
+                    (_, field) if from.is_empty() => settings::setting(field).help.into(),
                     _ => format!("Filled in: {from}."),
                 };
                 b.add(w, Look::Dim, &format!("    {about}"));
@@ -485,6 +515,9 @@ impl App {
                 }
                 b.gap();
             }
+            b.add(w, Look::Bold, report::address(&ready.plan).trim_end());
+            let engine = self.chosen.as_ref().map_or(&ready.engine, |c| &c.engine);
+            let again = report::new_link(&ready.plan, engine, started.pocket_id.as_deref());
             if let Some(link) = &started.link {
                 b.add(w, Look::Bold, link_title(started.is_old));
                 b.add(w, Look::Good, link);
@@ -492,6 +525,11 @@ impl App {
                     w,
                     Look::Dim,
                     "It opens once the website answers. You see it again when you finish.",
+                );
+                b.add(
+                    w,
+                    Look::Plain,
+                    &format!("A new one, if it is lost: {again}"),
                 );
             } else {
                 b.add(
@@ -502,13 +540,14 @@ impl App {
                 b.add(
                     w,
                     Look::Plain,
-                    "That is right when somebody has used it already. If nobody has, the server \
-                     is still empty: a full reset (select the domain on the summary) makes a new \
-                     one with a new link.",
+                    "That is right when somebody has used it already. If nobody has, get a new one:",
                 );
+                b.add(w, Look::Good, &again);
             }
             b.gap();
         } else {
+            b.add(w, Look::Bold, report::address(&ready.plan).trim_end());
+            b.gap();
             b.add(
                 w,
                 Look::Bold,

@@ -20,6 +20,7 @@ use rustix::event::{PollFd, PollFlags, Timespec};
 use crate::ops::start::{Started, by_hand};
 use crate::ops::{Stack, reset};
 use crate::proxy::Kind;
+use crate::report;
 use crate::wizard::{DIR, From, Wizard};
 use crate::work::{Check, Chosen, News, Ready, Task, Worker};
 use crate::{Error, Result, settings};
@@ -222,13 +223,14 @@ impl App {
         if let Some(file) = &self.written {
             s += &format!("What to do now is in {}\n", file.display());
         }
-        if let Some(Started {
-            link: Some(link),
-            is_old,
-            ..
-        }) = &self.started
-        {
-            s += &format!("{}\n{link}\n", link_title(*is_old));
+        if let (Some(ready), Some(started)) = (&self.ready, &self.started) {
+            s += &report::address(&ready.plan);
+            if let Some(link) = &started.link {
+                s += &format!("{}\n{link}\n", link_title(started.is_old));
+                let engine = self.chosen.as_ref().map_or(&ready.engine, |c| &c.engine);
+                let again = report::new_link(&ready.plan, engine, started.pocket_id.as_deref());
+                s += &format!("A new one, if it is lost: {again}\n");
+            }
         }
         s
     }
@@ -577,6 +579,8 @@ impl App {
             return vec![Action::Leave, Action::Stay];
         }
         match self.screen {
+            // No reset for what is changed in Pocket ID.
+            Screen::Locked(f) if settings::ACCOUNT.contains(&f) => vec![Action::Summary],
             Screen::Locked(_) => vec![Action::Summary, Action::ResetWarning],
             Screen::Failed => vec![Action::Retry, Action::Summary, Action::Leave],
             Screen::Plan

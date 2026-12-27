@@ -68,6 +68,7 @@ impl Worker for Fake {
                 let link = "https://auth.chat.example.org/lc/AbCdEf0123456789";
                 self.news.push(News::Started(Ok(Started {
                     link: Some(link.into()),
+                    pocket_id: Some("harmony-pocket-id-1".into()),
                     is_old: false,
                     left: fs::read_to_string(self.state.with_file_name("left")).ok(),
                 })));
@@ -233,13 +234,17 @@ impl Session {
         }
     }
 
-    /// The first three questions, which every setup has.
+    /// The first five questions, which every setup has.
     fn begin(&mut self) {
         self.sees(&["Question 1 of", "Where should"]);
         self.enter();
         self.paste("chat.example.org\n");
         self.enter();
         self.paste("admin@example.org");
+        self.enter();
+        self.sees(&["Which username", "> admin", "admin@chat.example.org"]);
+        self.enter();
+        self.sees(&["What name", "> Admin"]);
         self.enter();
         self.sees(&["What answers on ports 80 and 443 today?"]);
     }
@@ -270,7 +275,10 @@ impl Session {
     fn same_as_for(&self, domain: &str, answers: &str) {
         let tmp = TempDir::new().unwrap();
         let file = tmp.path().join("answers.toml");
-        let head = format!("domain = \"{domain}\"\nadmin_email = \"admin@example.org\"\n");
+        let head = format!(
+            "domain = \"{domain}\"\nadmin_email = \"admin@example.org\"\n\
+             admin_username = \"admin\"\nadmin_display_name = \"Admin\"\n"
+        );
         fs::write(&file, format!("{head}{answers}")).unwrap();
         let dir = tmp.path().join("harmony");
         let out = Command::new(env!("CARGO_BIN_EXE_harmony-deploy"))
@@ -359,14 +367,14 @@ fn an_empty_vps() {
     s.picture("02-domain");
     s.enter();
     // Nothing typed: it says what is missing, and stays.
-    s.sees(&["Question 2 of 4", "set the name people will use"]);
+    s.sees(&["Question 2 of 6", "set the name people will use"]);
     s.key(KeyCode::Esc);
     s.enters = 0;
     s.begin();
     s.sees(&["> Nothing yet"]);
     s.picture("03-ports");
     s.enter();
-    assert_eq!(s.enters, 4);
+    assert_eq!(s.enters, 6);
     s.sees(&["Harmony's own web server", "203.0.113.10"]);
     s.picture("04-summary");
     s.finish();
@@ -375,10 +383,13 @@ fn an_empty_vps() {
         "https://auth.chat.example.org/lc/AbCdEf0123456789",
         "[ok]      chat.example.org",
         "[not yet] auth.chat.example.org",
-        "Cloudflare",
         "next-steps.txt",
     ]);
     s.picture("07-running");
+    for _ in 0..8 {
+        s.key(KeyCode::Down);
+    }
+    s.sees(&["Cloudflare"]);
     assert_eq!(*s.done.lock().unwrap(), ["write", "start"]);
     s.same_as(VOICE);
     s.choose("Show everything to do");
@@ -413,7 +424,7 @@ fn proxies_in_containers() {
             s.picture("03b-ports-with-a-proxy");
         }
         s.enter();
-        assert_eq!(s.enters, 4, "{software}");
+        assert_eq!(s.enters, 6, "{software}");
         s.finish();
         if software == "nginx-proxy-manager" {
             s.picture("07b-running-behind-a-proxy");
@@ -434,7 +445,7 @@ fn nginx_on_the_machine() {
     s.begin();
     s.sees(&["> nginx, on this machine"]);
     s.enter();
-    assert_eq!(s.enters, 4);
+    assert_eq!(s.enters, 6);
     s.finish();
     s.same_as(&format!(
         "[proxy]\nkind = \"host\"\nsoftware = \"nginx\"\n{VOICE}"
@@ -452,11 +463,11 @@ fn a_proxy_on_another_machine() {
     s.begin();
     s.choose("Another machine");
     s.enter();
-    s.sees(&["Question 5 of 5", "the machine with the proxy"]);
+    s.sees(&["Question 7 of 7", "the machine with the proxy"]);
     s.picture("03c-another-machine");
     s.paste("192.168.1.2");
     s.enter();
-    assert_eq!(s.enters, 5);
+    assert_eq!(s.enters, 7);
     s.sees(&["Nginx Proxy Manager", "192.168.1.5"]);
     s.finish();
     // The rules come before the start, and Enter does not run past them.
@@ -484,7 +495,7 @@ fn a_tunnel() {
     s.begin();
     s.sees(&["> Cloudflare Tunnel, in the container tunnel"]);
     s.enter();
-    assert_eq!(s.enters, 4);
+    assert_eq!(s.enters, 6);
     s.finish();
     let proxy =
         "[proxy]\nkind = \"tunnel\"\nsoftware = \"cloudflared\"\nnetwork = \"tunnel_default\"\n";
@@ -496,7 +507,10 @@ fn back_keeps_the_answers_and_leaving_too() {
     let mut s = Session::new(empty_vps(), &[]);
     s.begin();
     s.key(KeyCode::Esc);
-    s.sees(&["Question 3 of 4", "> admin@example.org"]);
+    s.sees(&["Question 5 of 6", "> Admin"]);
+    s.key(KeyCode::Esc);
+    s.key(KeyCode::Esc);
+    s.sees(&["Question 3 of 6", "> admin@example.org"]);
     s.key(KeyCode::Esc);
     s.sees(&["> chat.example.org"]);
     let c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
@@ -521,6 +535,8 @@ fn more_settings_and_flags() {
     s.sees(&["> chat.example.org", "from the command line"]);
     s.enter();
     s.paste("admin@example.org");
+    s.enter();
+    s.enter();
     s.enter();
     s.enter();
     // The bad one is shown at its line, and the cursor is there.
@@ -590,7 +606,17 @@ fn every_size_can_be_drawn() {
             &[],
         );
         s.screen = Terminal::new(TestBackend::new(w, h)).unwrap();
-        for text in ["", "chat.example.org", "admin@example.org", "", "", "", ""] {
+        for text in [
+            "",
+            "chat.example.org",
+            "admin@example.org",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+        ] {
             if !text.is_empty() {
                 s.paste(text);
             }
@@ -687,6 +713,8 @@ fn a_typo_in_the_domain_leaves_no_names_behind() {
     s.paste("admin@example.org");
     s.enter();
     s.enter();
+    s.enter();
+    s.enter();
     s.finish();
     let mut s = Session::in_folder(s.tmp, empty_vps(), &[]);
     s.choose("Domain");
@@ -709,6 +737,8 @@ fn names_of_another_domain_are_on_the_summary() {
     s.enter();
     s.enter();
     s.paste("admin@example.org");
+    s.enter();
+    s.enter();
     s.enter();
     s.enter();
     s.sees(&["Is this right?", "auth.old.example"]);
@@ -736,6 +766,8 @@ fn an_answer_waits_for_the_look_and_then_stays() {
     s.enter();
     s.enter();
     s.enter();
+    s.enter();
+    s.enter();
     s.choose("Nothing yet");
     s.choose("Another machine");
     s.choose("Nothing yet");
@@ -758,7 +790,7 @@ fn another_kind_of_proxy_forgets_the_answers_for_the_old_one() {
     s.enter();
     s.sees(&["Is this right?", "Nginx Proxy Manager"]);
     let mut s = Session::in_folder(s.tmp, other(), &[]);
-    for _ in 0..3 {
+    for _ in 0..5 {
         s.enter();
     }
     s.choose("A program installed on this machine");
@@ -784,7 +816,7 @@ fn accepted_answers_are_remembered() {
     ];
     let npm = "npm|jc21/nginx-proxy-manager|0.0.0.0:80->80/tcp|edge";
     let mut s = Session::new(at_home(npm), &flags);
-    for _ in 0..4 {
+    for _ in 0..6 {
         s.enter();
     }
     s.sees(&["Is this right?"]);
@@ -794,6 +826,8 @@ fn accepted_answers_are_remembered() {
     s.sees(&["> chat.example.org"]);
     s.enter();
     s.sees(&["> admin@example.org"]);
+    s.enter();
+    s.enter();
     s.enter();
     s.enter();
     s.sees(&[
@@ -906,4 +940,83 @@ fn where_the_old_messages_lie_is_said_after_a_start() {
     s.sees(&["data/postgres.before-1"]);
     let words = s.app.last_words();
     assert!(words.contains(text), "{words}");
+}
+
+#[test]
+fn the_administrators_names() {
+    let mut s = Session::new(empty_vps(), &[]);
+    s.enter();
+    s.paste("chat.example.org\n");
+    s.enter();
+    s.paste("Kim.Larsen@example.org");
+    s.enter();
+    s.sees(&["> kim.larsen", "kim.larsen@chat.example.org"]);
+    s.paste("kim@home");
+    s.sees(&["letters, digits"]);
+    assert!(!s.show().contains("@chat.example.org"));
+    s.paste("Kim");
+    s.sees(&["kim@chat.example.org"]);
+    s.picture("14-username");
+    s.enter();
+    // It follows the username until somebody types one.
+    s.sees(&["What name", "> Kim"]);
+    s.paste("Kim Larsen");
+    s.picture("15-display-name");
+    s.enter();
+    s.enter();
+    s.finish();
+    let env = fs::read_to_string(s.dir().join(".env")).unwrap();
+    assert!(env.contains("\nADMIN_USERNAME=kim\n"), "{env}");
+    assert!(
+        env.contains("\nADMIN_DISPLAY_NAME=\"Kim Larsen\"\n"),
+        "{env}"
+    );
+    s.sees(&[
+        "Your server is running",
+        "kim@chat.example.org",
+        "one-time-access-token",
+    ]);
+    let command = "docker exec harmony-pocket-id-1 /app/pocket-id one-time-access-token kim";
+    let words = s.app.last_words();
+    assert!(words.contains(command), "{words}");
+    assert!(words.contains("kim@chat.example.org"), "{words}");
+}
+
+#[test]
+fn a_suggested_username_follows_the_email() {
+    let mut s = Session::new(empty_vps(), &[]);
+    s.begin();
+    s.key(KeyCode::Esc);
+    s.key(KeyCode::Esc);
+    s.key(KeyCode::Esc);
+    s.paste("lee@example.org");
+    s.enter();
+    s.sees(&["> lee", "lee@chat.example.org"]);
+}
+
+#[test]
+fn a_server_from_before_is_not_asked_for_names() {
+    let tmp = TempDir::new().unwrap();
+    let mut a = harmony_deploy::answers::Answers {
+        domain: "chat.example.org".into(),
+        admin_email: "admin@example.org".into(),
+        ..Default::default()
+    };
+    a.voice.public_ips = vec!["203.0.113.10".into()];
+    a.project = "harmony".into();
+    let dir = tmp.path().join("harmony");
+    let made = plan(&dir, &a, Allow::default()).unwrap();
+    harmony_deploy::apply::apply(&made).unwrap();
+    fs::write(dir.join("data/postgres/PG_VERSION"), "17").unwrap();
+    let env = fs::read_to_string(dir.join(".env")).unwrap();
+    let mut s = Session::in_folder(tmp, empty_vps(), &[]);
+    s.sees(&["Your server", "Username", "not chosen here"]);
+    assert!(!s.app.wizard.questions().contains(&"admin_username"));
+    assert!(!s.app.wizard.has_changes());
+    let planned = plan(&dir, &s.app.wizard.answers, Allow::default()).unwrap();
+    assert!(!planned.has_changes(), "{env}");
+    s.choose("Username");
+    s.key(KeyCode::Enter);
+    s.sees(&["not chosen here", "Pocket ID", "Users"]);
+    assert!(!s.show().contains("full reset"));
 }

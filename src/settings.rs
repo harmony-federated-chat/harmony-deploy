@@ -70,8 +70,13 @@ macro_rules! setting {
     };
 }
 
+/// The settings that only make the administrator's account.
+pub const ACCOUNT: [&str; 2] = ["admin_username", "admin_display_name"];
+const ACCOUNT_IS_MADE: &str = "The account is made once, at the first start. Change it in Pocket \
+                               ID: Administration, Users.";
+
 /// In the order they are applied: what decides about others comes first.
-pub const SETTINGS: [Setting; 30] = [
+pub const SETTINGS: [Setting; 32] = [
     setting!(
         "domain",
         "--domain",
@@ -96,6 +101,24 @@ pub const SETTINGS: [Setting; 30] = [
             "Whoever has the new address becomes another administrator. The old one stays \
              administrator too."
         )
+    ),
+    setting!(
+        "admin_username",
+        "--admin-username",
+        "Username",
+        "Which username do you want?",
+        "The first part of your address.",
+        Shape::Text,
+        Change::Locked(ACCOUNT_IS_MADE)
+    ),
+    setting!(
+        "admin_display_name",
+        "--admin-display-name",
+        "Display name",
+        "What name should others see?",
+        "Optional.",
+        Shape::Text,
+        Change::Locked(ACCOUNT_IS_MADE)
     ),
     setting!(
         "proxy.kind",
@@ -470,6 +493,8 @@ pub fn get(a: &Answers, field: &str) -> String {
     match field {
         "domain" => a.domain.clone(),
         "admin_email" => a.admin_email.clone(),
+        "admin_username" => a.admin_username.clone().unwrap_or_default(),
+        "admin_display_name" => a.admin_display_name.clone().unwrap_or_default(),
         "web_host" => a.web_host().to_owned(),
         "auth_host" if a.auth_host.is_none() && a.domain.is_empty() => String::new(),
         "auth_host" => a.auth_host(),
@@ -523,6 +548,8 @@ pub const DERIVED: [&str; 4] = [
 /// is another one, so nobody has chosen it.
 pub fn chosen(a: &Answers, field: &str) -> Option<String> {
     let is_chosen = match field {
+        "admin_username" => a.admin_username.is_some(),
+        "admin_display_name" => a.admin_display_name.is_some(),
         "web_host" => a.web_host.is_some(),
         "auth_host" => a.auth_host.is_some(),
         "voice.turn_host" => a.voice.turn_host.is_some(),
@@ -548,6 +575,8 @@ pub fn put(a: &mut Answers, field: &str, value: &str) -> std::result::Result<(),
     match field {
         "domain" => a.domain = value.to_owned(),
         "admin_email" => a.admin_email = value.to_owned(),
+        "admin_username" => a.admin_username = some(),
+        "admin_display_name" => a.admin_display_name = some(),
         "web_host" => a.web_host = some().filter(|v| *v != a.domain),
         "auth_host" => a.auth_host = some().filter(|v| *v != format!("auth.{}", a.domain)),
         "image" => a.image = value.to_owned(),
@@ -706,6 +735,13 @@ impl Installed {
         ] {
             values.extend(was.filter(|w| !w.is_empty()).map(|w| (field, w)));
         }
+        // Locked also when they are not there: the account has been made without them.
+        for (field, key) in ACCOUNT
+            .into_iter()
+            .zip(["ADMIN_USERNAME", "ADMIN_DISPLAY_NAME"])
+        {
+            values.push((field, env.remove(key).unwrap_or_default()));
+        }
         Ok(Some(Self { values }))
     }
 
@@ -734,6 +770,23 @@ pub fn refusal(field: &str, was: &str, now: &str) -> String {
         return String::new();
     };
     let (what, instead) = match field {
+        "admin_username" | "admin_display_name" => {
+            let title = setting(field).title.to_lowercase();
+            if was.is_empty() {
+                (
+                    format!(
+                        "The {title} of the administrator was not chosen here, and the answers \
+                         now say {now}."
+                    ),
+                    "Leave it out.".to_owned(),
+                )
+            } else {
+                (
+                    format!("The administrator's {title} is {was}, and the answers now say {now}."),
+                    format!("Set {field} back to {was}."),
+                )
+            }
+        }
         "domain" => (
             format!("This server is {was}, and the answers now say {now}."),
             format!(
@@ -794,6 +847,8 @@ mod tests {
             dir: None,
             domain: "chat.example.org".into(),
             admin_email: "admin@example.org".into(),
+            admin_username: Some("kim".into()),
+            admin_display_name: Some("Kim Larsen".into()),
             web_host: Some("www.example.org".into()),
             auth_host: Some("id.example.org".into()),
             image: "example.org/harmony:1".into(),
@@ -877,7 +932,17 @@ mod tests {
             .filter(|s| matches!(s.change, Change::Locked(_)))
             .map(|s| s.field)
             .collect();
-        assert_eq!(locked, ["domain", "auth_host", "storage", "project"]);
+        assert_eq!(
+            locked,
+            [
+                "domain",
+                "admin_username",
+                "admin_display_name",
+                "auth_host",
+                "storage",
+                "project"
+            ]
+        );
         for s in &SETTINGS {
             assert!(!s.question.is_empty() && s.title.len() <= 28, "{}", s.field);
             assert!(s.help.len() <= 110, "{}: {}", s.field, s.help.len());

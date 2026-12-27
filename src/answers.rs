@@ -25,6 +25,12 @@ pub struct Answers {
     pub dir: Option<PathBuf>,
     pub domain: String,
     pub admin_email: String,
+    /// The administrator's username, the part of their address before `@`. Without it the server
+    /// takes [`derived_username`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admin_username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub admin_display_name: Option<String>,
     /// Where the web client and the API run, when that is not the domain itself. Default: the
     /// domain, see [`Answers::web_host`].
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -125,6 +131,8 @@ impl Default for Answers {
             dir: None,
             domain: String::new(),
             admin_email: String::new(),
+            admin_username: None,
+            admin_display_name: None,
             web_host: None,
             auth_host: None,
             image: "ghcr.io/harmony-federated-chat/harmony-server:main".to_owned(),
@@ -322,6 +330,16 @@ impl Answers {
             *s = s.trim().to_owned();
         }
         self.voice.public_ips.iter_mut().for_each(name);
+        for s in [&mut self.admin_username, &mut self.admin_display_name] {
+            // Not all control characters: a line break must be seen, not trimmed away.
+            *s = s
+                .take()
+                .map(|v| v.trim_matches(' ').to_owned())
+                .filter(|v| !v.is_empty());
+        }
+        self.admin_username
+            .iter_mut()
+            .for_each(|v| v.make_ascii_lowercase());
         self.proxy.normalize();
         // The default with that proxy. The first version always wrote it, so with another proxy
         // it does not tell what somebody wants.
@@ -367,6 +385,12 @@ impl Answers {
                 "admin_email",
                 format!("{:?} is not an email address", self.admin_email),
             );
+        }
+        if let Some(Err(m)) = self.admin_username.as_deref().map(check_username) {
+            add("admin_username", m);
+        }
+        if let Some(Err(m)) = self.admin_display_name.as_deref().map(check_display_name) {
+            add("admin_display_name", m);
         }
         let image_char = |c: char| c.is_ascii_alphanumeric() || "._-/:@".contains(c);
         let digest = self.image.split_once('@').map(|(_, digest)| digest);
@@ -525,7 +549,74 @@ fn is_plain_path(path: &Path) -> bool {
         && path.to_str().is_some_and(|p| p.chars().all(plain))
 }
 
-fn is_email(s: &str) -> bool {
+/// The server's rule for the username of a new user.
+pub fn check_username(name: &str) -> std::result::Result<(), String> {
+    let end = |c: char| c.is_ascii_alphanumeric();
+    let ok = name.len() <= MAX_USERNAME
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))
+        && name.starts_with(end)
+        && name.ends_with(end);
+    ok.then_some(()).ok_or_else(|| {
+        format!(
+            "{name:?} will not do: 1 to {MAX_USERNAME} letters, digits, . - _, with a letter or \
+             digit first and last"
+        )
+    })
+}
+
+const MAX_USERNAME: usize = 32;
+
+/// The server takes 64 characters; `.env` also has no way to hold these three as they are.
+fn check_display_name(name: &str) -> std::result::Result<(), String> {
+    let ok =
+        name.chars().count() <= 64 && !name.chars().any(|c| c.is_control() || "\"\\$".contains(c));
+    ok.then_some(())
+        .ok_or_else(|| format!("{name:?} will not do: at most 64 characters, without \" \\ $"))
+}
+
+/// The username the server makes from the email address when none is chosen.
+pub fn derived_username(email: &str) -> String {
+    let local = email.split('@').next().unwrap_or_default();
+    let name: String = local
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || ".-_".contains(*c))
+        .take(40)
+        .collect();
+    if name.is_empty() {
+        "admin".to_owned()
+    } else {
+        name.to_ascii_lowercase()
+    }
+}
+
+/// [`derived_username`], made to pass [`check_username`].
+pub fn suggested_username(email: &str) -> String {
+    let edge = |c: char| !c.is_ascii_alphanumeric();
+    let name: String = derived_username(email)
+        .trim_start_matches(edge)
+        .chars()
+        .take(MAX_USERNAME)
+        .collect();
+    match name.trim_end_matches(edge) {
+        "" => "admin".to_owned(),
+        name => name.to_owned(),
+    }
+}
+
+/// `kim.larsen` gives `Kim Larsen`.
+pub fn suggested_display_name(username: &str) -> String {
+    let words = username.split(['.', '-', '_']).filter(|w| !w.is_empty());
+    let capital = |w: &str| {
+        let mut all = w.chars();
+        all.next()
+            .map(|c| c.to_ascii_uppercase().to_string() + all.as_str())
+    };
+    words.filter_map(capital).collect::<Vec<_>>().join(" ")
+}
+
+pub(crate) fn is_email(s: &str) -> bool {
     let local = |c: char| c.is_ascii_alphanumeric() || "._+-".contains(c);
     s.split_once('@')
         .is_some_and(|(l, d)| !l.is_empty() && l.chars().all(local) && check_host(d).is_ok())
@@ -557,6 +648,25 @@ mod tests {
         assert!(fields(|_| ()).is_empty());
         assert!(fields(|a| a.domain = " Example.ORG. ".into()).is_empty());
         assert!(fields(|a| a.voice.turn_host = Some("example.org".into())).is_empty());
+    }
+
+    #[test]
+    fn a_username_is_made_from_the_email() {
+        // As the server makes it, without a chosen one.
+        assert_eq!(derived_username("Kim.Larsen+x@example.org"), "kim.larsenx");
+        assert_eq!(derived_username("+@example.org"), "admin");
+        assert_eq!(
+            derived_username(&format!("{}@a.org", "x".repeat(50))).len(),
+            40
+        );
+        // What the wizard suggests also passes the rules.
+        assert_eq!(suggested_username("Kim.Larsen@example.org"), "kim.larsen");
+        assert_eq!(suggested_username("_kim_@example.org"), "kim");
+        assert_eq!(suggested_username("+@example.org"), "admin");
+        let long = format!("{}.b@a.org", "x".repeat(31));
+        assert_eq!(suggested_username(&long), "x".repeat(31));
+        assert_eq!(suggested_display_name("kim.larsen-berg"), "Kim Larsen Berg");
+        assert_eq!(suggested_display_name("admin"), "Admin");
     }
 
     #[test]

@@ -301,6 +301,7 @@ impl Wizard {
                 .insert(field, if is_default { From::Default } else { from });
         }
         a.normalize();
+        self.suggest_account(&mut a);
         // Typed, but the same as what follows from the rest: it goes on following.
         for field in settings::DERIVED {
             if !self.bad.contains_key(field)
@@ -329,6 +330,37 @@ impl Wizard {
             }
         }
         self.answers = a;
+    }
+
+    /// On a new server: the administrator's names, until somebody types one. They follow the
+    /// email address, and the display name follows the username.
+    fn suggest_account(&mut self, a: &mut Answers) {
+        if self.saved.is_some() || self.installed.is_some() {
+            return;
+        }
+        for field in settings::ACCOUNT {
+            let username = a.admin_username.as_deref();
+            let suggestion = match field {
+                "admin_username" => answers::is_email(&a.admin_email)
+                    .then(|| answers::suggested_username(&a.admin_email)),
+                _ => username.map(answers::suggested_display_name),
+            };
+            let Some(suggestion) = suggestion else {
+                continue;
+            };
+            let typed = self.typed.get(field).map(|(value, _)| value);
+            // Emptied by hand stays empty; the username cannot be.
+            let emptied = typed.or_else(|| self.draft.get(field));
+            let emptied = field == "admin_display_name" && emptied.is_some_and(String::is_empty);
+            let now = settings::get(a, field);
+            if now.is_empty() && !emptied {
+                let _ = put(a, field, &suggestion);
+            } else if now == suggestion {
+                // The same as suggested: it goes on following.
+                self.typed.remove(field);
+                self.draft.remove(field);
+            }
+        }
     }
 
     pub fn problem(&self, field: &str) -> Option<String> {
@@ -380,7 +412,14 @@ impl Wizard {
 
     /// The short way: what has to be asked with what is known now.
     pub fn questions(&self) -> Vec<&'static str> {
-        let mut all = vec![DIR, "domain", "admin_email", "proxy.kind"];
+        let mut all = vec![DIR, "domain", "admin_email"];
+        // A server that is there has its account.
+        all.extend(
+            settings::ACCOUNT
+                .into_iter()
+                .filter(|f| self.locked(f).is_none()),
+        );
+        all.push("proxy.kind");
         all.extend(
             [
                 "proxy.software",
@@ -682,6 +721,8 @@ impl Wizard {
         let first = [
             "domain",
             "admin_email",
+            "admin_username",
+            "admin_display_name",
             "proxy.kind",
             "proxy.software",
             "proxy.network",
@@ -729,7 +770,16 @@ impl Wizard {
 
     /// The value in words.
     fn label(&self, field: &str) -> String {
-        words(field, self.value(field))
+        let value = self.value(field);
+        if value.is_empty() && settings::ACCOUNT.contains(&field) {
+            return match field {
+                _ if self.locked(field).is_some() => "not chosen here",
+                "admin_username" => "from the email",
+                _ => "not set",
+            }
+            .into();
+        }
+        words(field, value)
     }
 
     /// For somebody without a terminal: what `init` still needs.

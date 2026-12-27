@@ -189,6 +189,27 @@ pub struct Start<'a> {
     pub unclear: Option<&'a str>,
 }
 
+/// The administrator's address, in one line.
+pub fn address(plan: &Plan) -> String {
+    match &plan.admin.address {
+        Some(address) => format!("Your address: {address}\n"),
+        None => "Your address: not chosen here, see Pocket ID: Administration, Users.\n".into(),
+    }
+}
+
+/// The command for another sign-in link of the administrator. `container`: Pocket ID's, when it
+/// runs; without it compose finds it, from the stack's folder.
+pub fn new_link(plan: &Plan, engine: &str, container: Option<&str>) -> String {
+    let exec = match container {
+        Some(name) => format!("{engine} exec {name}"),
+        None => format!("{engine} compose exec {}", plan.pocket_id_service),
+    };
+    format!(
+        "{exec} /app/pocket-id one-time-access-token {}",
+        plan.admin.login
+    )
+}
+
 /// How to start, and how to sign in the first time.
 pub fn next_steps(plan: &Plan, start: &Start) -> String {
     let engine = start.engine;
@@ -248,12 +269,15 @@ pub fn next_steps(plan: &Plan, start: &Start) -> String {
             crate::snippets::STEPS
         );
     }
+    s += &address(plan);
     if start.unclear.is_none() {
         let _ = writeln!(
             s,
             "The first time, get the link that makes you the administrator:\n  \
-             {engine} compose logs {} | grep \"ADMIN SETUP\"",
-            plan.harmony_service
+             {engine} compose logs {} | grep \"ADMIN SETUP\"\n\
+             It is shown once. A new one: {}",
+            plan.harmony_service,
+            new_link(plan, engine, None)
         );
     }
     s += "Keep a backup of .env: it holds the secrets, and they are made only once.\n";

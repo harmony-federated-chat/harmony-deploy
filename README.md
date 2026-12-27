@@ -37,6 +37,18 @@ administrator:
 docker compose logs harmony | grep "ADMIN SETUP"
 ```
 
+The link is shown once. A new one, from the stack's folder (the name can also be the email address):
+
+```sh
+docker compose exec pocket-id /app/pocket-id one-time-access-token <username>
+```
+
+**The administrator's name.** `--admin-username` is the first part of their address (`kim` gives `kim@example.org`; 1 to
+32 letters, digits, `.`, `_`, `-`), `--admin-display-name` what others see (without `"`, `\` or `$`). Without them the
+server takes the part of the email before `@`. Both are used once, when the account is made at the first start; change
+them later in Pocket ID: Administration, Users. They need a server image that knows `ADMIN_USERNAME`; an older one
+ignores them.
+
 `--public-ips` is where the internet reaches your machine (`curl -4 https://icanhazip.com`).
 
 **If that address changes**, as it does on most home connections, give a name that follows it (dynamic DNS):
@@ -54,7 +66,7 @@ docker compose logs harmony | grep "ADMIN SETUP"
 
 ## The wizard
 
-It asks for the folder, the domain, your email address and what has ports 80 and 443 today. It looks at the machine
+It asks for the folder, the domain, your email address, a username, a display name and what has ports 80 and 443 today. It looks at the machine
 first (docker or podman, known proxies, the address, who runs your domain's DNS), so the likely answer is chosen already.
 When the public address is needed for voice and this machine does not have it itself (it is behind a router), it asks a
 DNS server of OpenDNS for it, without telling your domain. Then one page shows everything, and every line can be
@@ -73,7 +85,8 @@ changed; "More settings" has the rest. You see the files before they are written
 - It needs a terminal of at least 40 x 12, also over SSH. `NO_COLOR=1` turns colours off. In scripts, use `init`.
 
 **What can change later.** Most settings can, some with a consequence that the wizard says first. Once the server has
-been started, the domain, the name for sign-in, the storage and the name of the stack are fixed. Before the first start
+been started, the domain, the administrator's username and display name, the name for sign-in, the storage and the name of the stack
+are fixed. Before the first start
 everything can change.
 
 ### Full reset

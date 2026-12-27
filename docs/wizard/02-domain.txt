@@ -1,4 +1,4 @@
- Which domain is your server for?                               Question 2 of 4
+ Which domain is your server for?                               Question 2 of 6
 
  A name you own, such as chat.example.org. People get addresses like
  anna@chat.example.org.

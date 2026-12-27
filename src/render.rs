@@ -5,6 +5,7 @@
 //! answer rarely changes a file that somebody may have edited, and Dockge and Portainer show
 //! the settings as variables.
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::answers::{Answers, Certificate, Storage};
@@ -24,11 +25,13 @@ pub const COMPOSE: &str = "compose.yaml";
 
 /// The settings in `.env` that this tool writes. Everybody may see them; the secrets are in
 /// [`crate::secrets::ALL`].
-pub const SETTINGS: [&str; 16] = [
+pub const SETTINGS: [&str; 18] = [
     "HARMONY_DOMAIN",
     "WEB_HOST",
     "AUTH_HOST",
     "ADMIN_EMAIL",
+    "ADMIN_USERNAME",
+    "ADMIN_DISPLAY_NAME",
     "HARMONY_IMAGE",
     "ALLOW_INVITE_SIGNUPS",
     "HTTP_PORT",
@@ -189,6 +192,17 @@ ALLOW_INVITE_SIGNUPS={}
         a.image,
         a.allow_invite_signups,
     );
+    if a.admin_username.is_some() || a.admin_display_name.is_some() {
+        s += "# The administrator's account is made with these at the first start, and not \
+              changed after.\n";
+    }
+    if let Some(name) = &a.admin_username {
+        let _ = writeln!(s, "ADMIN_USERNAME={name}");
+    }
+    if let Some(name) = &a.admin_display_name {
+        // Quoted: spaces, # and ' stay what they are.
+        let _ = writeln!(s, "ADMIN_DISPLAY_NAME=\"{name}\"");
+    }
     if a.has_web_host() || a.proxy.is_traefik() {
         s += &format!(
             "# The web client and the API run on this name.\nWEB_HOST={}\n",
@@ -711,8 +725,17 @@ fn harmony_service(a: &Answers) -> String {
         },
         a.postgres_name(),
     );
-    s += "      ADMIN_EMAIL: ${ADMIN_EMAIL:?}
-      HARMONY_ALLOW_INVITE_SIGNUPS: \"${ALLOW_INVITE_SIGNUPS:?}\"
+    s += "      ADMIN_EMAIL: ${ADMIN_EMAIL:?}\n";
+    // Only when they are chosen: a stack from before stays as it is.
+    for (key, value) in [
+        ("ADMIN_USERNAME", &a.admin_username),
+        ("ADMIN_DISPLAY_NAME", &a.admin_display_name),
+    ] {
+        if value.is_some() {
+            let _ = writeln!(s, "      {key}: ${{{key}:-}}");
+        }
+    }
+    s += "      HARMONY_ALLOW_INVITE_SIGNUPS: \"${ALLOW_INVITE_SIGNUPS:?}\"
       HARMONY_OIDC_DISCOVERY_URL: https://${AUTH_HOST:?}/.well-known/openid-configuration
       HARMONY_POCKET_ID_PUBLIC_URL: https://${AUTH_HOST:?}
       HARMONY_POCKET_ID_API_KEY: ${POCKET_ID_API_KEY:?}
@@ -946,6 +969,8 @@ mod tests {
         };
         let mut all = env(&web, &secrets);
         web.proxy = Proxy::new(Kind::Host);
+        web.admin_username = Some("kim".into());
+        web.admin_display_name = Some("Kim".into());
         all += &env(&web, &secrets);
         web.proxy = Proxy::new(Kind::Container);
         web.proxy.network = Some("proxy".into());

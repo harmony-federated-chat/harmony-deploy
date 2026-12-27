@@ -20,6 +20,8 @@ pub struct Started {
     pub is_old: bool,
     /// Where the copies of a run that was cut off lie. Nothing else says it after this.
     pub left: Option<String>,
+    /// The name of Pocket ID's container, for the command that makes a new link.
+    pub pocket_id: Option<String>,
 }
 
 /// Whether the firewall rules must be in place before [`up`].
@@ -199,6 +201,7 @@ fn start_and_wait(cx: &Context, plan: &Plan) -> Result<Started> {
             return Ok(Started {
                 is_old: is_same || link.is_none(),
                 left,
+                pocket_id: pocket_id_name(&engine, &stack).ok().flatten(),
                 link: link.or(old_link),
             });
         }
@@ -228,6 +231,16 @@ fn log(engine: &Engine, stack: &Stack) -> Result<String> {
     let call = engine.call(&["logs", &harmony.id]);
     let said = call.run(&mut io::empty(), &mut out)?;
     Ok(String::from_utf8_lossy(&out).into_owned() + &said)
+}
+
+fn pocket_id_name(engine: &Engine, stack: &Stack) -> Result<Option<String>> {
+    let containers = engine.containers(&stack.project)?;
+    let Some(pocket_id) = stack.container(&containers, Service::PocketId) else {
+        return Ok(None);
+    };
+    let name = engine.ask(&["container", "inspect", "-f", "{{.Name}}", &pocket_id.id])?;
+    let name = name.trim().trim_start_matches('/');
+    Ok((!name.is_empty()).then(|| name.to_owned()))
 }
 
 /// The newest link in the log.

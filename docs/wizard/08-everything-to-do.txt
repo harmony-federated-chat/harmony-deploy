@@ -18,7 +18,7 @@
    443/udp                            the same over HTTP/3 (optional)
    7882/udp                           voice and video
    7882/tcp                           voice and video without UDP
- -- 8 more lines below --
+ -- 11 more lines below --
  > Back
 
  Up/Down read   Tab next choice   Enter do it   Esc back   Ctrl-C leave
