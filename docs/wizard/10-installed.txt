@@ -6,8 +6,8 @@
    Folder                       /opt/harmony
    Domain                       chat.example.org  [locked]
    Your email address           admin@example.org
-   Username                     admin  [locked]
-   Display name                 Admin  [locked]
+   Username                     admin
+   Display name                 Admin
    Web traffic goes through     Harmony's own web server
    Voice and video              Yes, for everybody
    Public address               203.0.113.10

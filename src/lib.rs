@@ -6,6 +6,7 @@
 //! asks, so a command line and a terminal UI can both drive it. [`report`] has the texts.
 //! [`ops`] has what is done with a server that is there: backup, restore, upgrade.
 
+pub mod administrator;
 pub mod answers;
 pub mod apply;
 pub mod detect;

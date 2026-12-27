@@ -5,6 +5,7 @@
 
 use std::fmt::Write as _;
 
+use crate::administrator::{Admin, Said};
 use crate::apply::is_root;
 use crate::managed::Action;
 use crate::plan::{Firewall, Plan};
@@ -187,27 +188,40 @@ pub struct Start<'a> {
     /// Why it cannot be told which engine runs the server. Then no command names one: it could
     /// start a second server on the same data.
     pub unclear: Option<&'a str>,
+    /// What the server said after it was started.
+    pub said: Option<&'a Said>,
 }
 
-/// The administrator's address, in one line.
-pub fn address(plan: &Plan) -> String {
-    match &plan.admin.address {
-        Some(address) => format!("Your address: {address}\n"),
-        None => "Your address: not chosen here, see Pocket ID: Administration, Users.\n".into(),
+/// The administrator's address, when it can be said.
+pub fn address(admin: &Admin) -> String {
+    match (admin.address(), &admin.wanted) {
+        (Some(address), Some(wanted)) if admin.other => format!(
+            "You chose the username {wanted}, but the server made another one.\n\
+             Your address: {address}\n"
+        ),
+        (Some(address), _) => format!("Your address: {address}\n"),
+        (None, _) => "Your username is seen in Pocket ID: Administration, Users.\n".into(),
     }
+}
+
+/// The server has no administrator: why, and how to set another name.
+pub fn failure(why: &str, admin: &Admin) -> String {
+    let mut s = format!("The administrator is not set up: {why}");
+    if !admin.marked && admin.wanted.is_some() {
+        s += "\nFor another username: harmony-deploy init --up --admin-username <name>, or change \
+              Username in the wizard.";
+    }
+    s
 }
 
 /// The command for another sign-in link of the administrator. `container`: Pocket ID's, when it
 /// runs; without it compose finds it, from the stack's folder.
-pub fn new_link(plan: &Plan, engine: &str, container: Option<&str>) -> String {
+pub fn new_link(plan: &Plan, engine: &str, container: Option<&str>, login: &str) -> String {
     let exec = match container {
         Some(name) => format!("{engine} exec {name}"),
         None => format!("{engine} compose exec {}", plan.pocket_id_service),
     };
-    format!(
-        "{exec} /app/pocket-id one-time-access-token {}",
-        plan.admin.login
-    )
+    format!("{exec} /app/pocket-id one-time-access-token {login}")
 }
 
 /// How to start, and how to sign in the first time.
@@ -269,15 +283,27 @@ pub fn next_steps(plan: &Plan, start: &Start) -> String {
             crate::snippets::STEPS
         );
     }
-    s += &address(plan);
-    if start.unclear.is_none() {
+    let admin = start
+        .said
+        .map_or_else(|| plan.admin.clone(), |said| plan.admin.after(said));
+    let failed = match start.said {
+        Some(Said::Failed(why)) => Some(why),
+        _ => None,
+    };
+    match failed {
+        Some(why) => {
+            let _ = writeln!(s, "{}", failure(why, &plan.admin));
+        }
+        None => s += &address(&admin),
+    }
+    if start.unclear.is_none() && failed.is_none() {
         let _ = writeln!(
             s,
             "The first time, get the link that makes you the administrator:\n  \
              {engine} compose logs {} | grep \"ADMIN SETUP\"\n\
              It is shown once. A new one: {}",
             plan.harmony_service,
-            new_link(plan, engine, None)
+            new_link(plan, engine, None, admin.login())
         );
     }
     s += "Keep a backup of .env: it holds the secrets, and they are made only once.\n";

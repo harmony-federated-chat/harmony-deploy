@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
+use crate::administrator::Said;
 use crate::answers::Answers;
 use crate::detect::{self, Look, Machine, Record, Suggestion};
 use crate::ops::engine::Engine;
@@ -118,10 +119,10 @@ impl Ready {
             podman: self.podman,
             unclear: self.unclear.clone(),
         };
-        self.steps_with(&chosen, started)
+        self.steps_with(&chosen, started, None)
     }
 
-    fn steps_with(&self, chosen: &Chosen, started: bool) -> String {
+    fn steps_with(&self, chosen: &Chosen, started: bool, said: Option<&Said>) -> String {
         format!(
             "{}\n{}",
             report::network(&self.plan),
@@ -133,6 +134,7 @@ impl Ready {
                     done: started,
                     in_container: false,
                     unclear: chosen.unclear.as_deref(),
+                    said,
                 }
             )
         )
@@ -230,7 +232,8 @@ fn work(
             // It said how to start it, with the engine of then. That it stays so is no reason
             // to fail.
             let now = ready.chosen(&cx);
-            let text = ready.steps_with(&now, started.is_ok());
+            let said = started.as_ref().ok().map(|s| &s.said);
+            let text = ready.steps_with(&now, started.is_ok(), said);
             let _ = apply::write_note(&ready.plan.dir, STEPS, &text);
             tell(News::Chosen(now));
             News::Started(started)

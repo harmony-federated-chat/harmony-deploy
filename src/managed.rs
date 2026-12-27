@@ -38,7 +38,7 @@ pub fn wrap(body: &str) -> String {
 }
 
 /// The hash in the header and the body after it.
-pub(crate) fn split(text: &str) -> Option<(&str, &str)> {
+pub fn split(text: &str) -> Option<(&str, &str)> {
     let start = if text.starts_with(MARK) {
         0
     } else {

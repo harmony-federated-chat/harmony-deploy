@@ -317,6 +317,19 @@ impl Runtime for Containers<'_> {
         String::from_utf8_lossy(&out).into_owned() + &said
     }
 
+    fn whole_log(&self, container: &str) -> String {
+        let (Ok(engine), Ok(limit)) = (self.engine(), self.limit()) else {
+            return String::new();
+        };
+        let mut out = Vec::new();
+        let call = engine.call(&["logs", container]);
+        let said = call
+            .limit(limit)
+            .run(&mut std::io::empty(), &mut out)
+            .unwrap_or_default();
+        String::from_utf8_lossy(&out).into_owned() + &said
+    }
+
     fn storage(&self) -> Option<PathBuf> {
         let what = match self.engine().ok()?.is_podman() {
             true => "{{.Store.GraphRoot}}",

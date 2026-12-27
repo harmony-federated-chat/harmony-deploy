@@ -3,6 +3,8 @@
 
 //! The engine with its containers, and the machine under them.
 
+use crate::administrator::{self, Said};
+use crate::doctor::sources::Runtime;
 use std::fs;
 use std::net::SocketAddr;
 
@@ -78,6 +80,36 @@ fn said(look: &Look<'_>, container: &Container) -> String {
     } else {
         format!(" Its log says:\n  {}", last.join("\n  "))
     }
+}
+
+/// What the server said about its administrator, or else what the folder knows of it.
+fn account(look: &Look<'_>, engine: &dyn Runtime, containers: &[Container]) -> Option<Check> {
+    const ID: &str = "services.administrator";
+    let harmony = containers
+        .iter()
+        .find(|c| c.service == look.a.harmony_service());
+    let said = harmony.map_or(Said::Nothing, |c| {
+        administrator::said(&text::plain(&engine.whole_log(&c.id)))
+    });
+    let name = match said {
+        Said::Failed(why) => {
+            return Some(Check::problem(
+                ID,
+                format!(
+                    "The administrator is not set up: {}",
+                    look.hidden.hide_line(&why)
+                ),
+                "For another username: harmony-deploy init --up --admin-username <name>.",
+            ));
+        }
+        Said::Made(name) => name,
+        Said::Nothing => administrator::mark(look.dir)?.0,
+    };
+    let domain = &look.a.domain;
+    Some(Check::ok(
+        ID,
+        format!("The administrator is {name}@{domain}."),
+    ))
 }
 
 pub(super) fn checks(look: &mut Look<'_>) -> Vec<Check> {
@@ -231,6 +263,7 @@ pub(super) fn checks(look: &mut Look<'_>) -> Vec<Check> {
         );
         harmony.fix = Some("Solve that first.".to_owned());
     }
+    all.extend(account(look, engine, &containers));
     look.containers = Some(containers);
     all
 }

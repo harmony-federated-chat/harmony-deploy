@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use harmony_deploy::administrator::Said;
 use harmony_deploy::answers::{Answers, Certificate, Storage, VoiceMode};
 use harmony_deploy::plan::{Allow, plan, saved_answers};
 use harmony_deploy::proxy::{Kind, Proxy, Software};
@@ -546,6 +547,7 @@ fn run(mut init: Init) -> Result<()> {
         say!("Written.");
     }
     show(&report::conflicts(&plan));
+    let mut said = None;
     if init.up {
         if plan.conflicts().next().is_some() {
             return Err(Error(
@@ -572,8 +574,10 @@ fn run(mut init: Init) -> Result<()> {
             }
         }
         maintain::listen()?;
+        let fresh = !engine.has_containers(&plan)?;
         engine.up(&plan)?;
         maintain::started(&dir, engine.name());
+        said = Some(maintain::administrator(&plan, engine.name(), fresh)?);
     }
     if changed || init.up {
         show(&format!(
@@ -587,8 +591,14 @@ fn run(mut init: Init) -> Result<()> {
                     done: init.up,
                     in_container,
                     unclear: unclear.as_ref().map(|u| u.reason.as_str()),
+                    said: said.as_ref(),
                 }
             )
+        ));
+    }
+    if matches!(said, Some(Said::Failed(_))) {
+        return Err(Error(
+            "The server runs, but it has no administrator: see above.".into(),
         ));
     }
     Ok(())

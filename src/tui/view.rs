@@ -515,9 +515,11 @@ impl App {
                 }
                 b.gap();
             }
-            b.add(w, Look::Bold, report::address(&ready.plan).trim_end());
+            let admin = ready.plan.admin.after(&started.said);
+            b.add(w, Look::Bold, report::address(&admin).trim_end());
             let engine = self.chosen.as_ref().map_or(&ready.engine, |c| &c.engine);
-            let again = report::new_link(&ready.plan, engine, started.pocket_id.as_deref());
+            let pocket_id = started.pocket_id.as_deref();
+            let again = report::new_link(&ready.plan, engine, pocket_id, admin.login());
             if let Some(link) = &started.link {
                 b.add(w, Look::Bold, link_title(started.is_old));
                 b.add(w, Look::Good, link);
@@ -546,7 +548,7 @@ impl App {
             }
             b.gap();
         } else {
-            b.add(w, Look::Bold, report::address(&ready.plan).trim_end());
+            b.add(w, Look::Bold, report::address(&ready.plan.admin).trim_end());
             b.gap();
             b.add(
                 w,

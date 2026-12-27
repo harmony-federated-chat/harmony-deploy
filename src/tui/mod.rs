@@ -17,6 +17,7 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 use rustix::event::{PollFd, PollFlags, Timespec};
 
+use crate::administrator::Said;
 use crate::ops::start::{Started, by_hand};
 use crate::ops::{Stack, reset};
 use crate::proxy::Kind;
@@ -62,6 +63,8 @@ enum Outcome {
     ResetFailed(String),
     Written,
     StartFailed(String),
+    /// It runs, but it has no administrator.
+    NoAdministrator(String),
     Started,
 }
 
@@ -217,6 +220,11 @@ impl App {
         self.over
     }
 
+    /// The server was started and has no administrator: the program ends with an error.
+    pub fn has_no_administrator(&self) -> bool {
+        matches!(self.outcome, Outcome::NoAdministrator(_))
+    }
+
     /// What stays in the terminal afterwards, where it can be copied.
     pub fn last_words(&self) -> String {
         let mut s = self.state() + "\n";
@@ -224,11 +232,13 @@ impl App {
             s += &format!("What to do now is in {}\n", file.display());
         }
         if let (Some(ready), Some(started)) = (&self.ready, &self.started) {
-            s += &report::address(&ready.plan);
+            let admin = ready.plan.admin.after(&started.said);
+            s += &report::address(&admin);
             if let Some(link) = &started.link {
                 s += &format!("{}\n{link}\n", link_title(started.is_old));
                 let engine = self.chosen.as_ref().map_or(&ready.engine, |c| &c.engine);
-                let again = report::new_link(&ready.plan, engine, started.pocket_id.as_deref());
+                let pocket_id = started.pocket_id.as_deref();
+                let again = report::new_link(&ready.plan, engine, pocket_id, admin.login());
                 s += &format!("A new one, if it is lost: {again}\n");
             }
         }
@@ -253,6 +263,7 @@ impl App {
                     .into()
             }
             Outcome::Written => "The files are written. The server has not been started.".into(),
+            Outcome::NoAdministrator(why) => format!("The server is running.\n{why}"),
             Outcome::StartFailed(why) => {
                 let engine = match &self.chosen {
                     Some(chosen) => chosen.unclear.is_none().then_some(&*chosen.engine),
@@ -426,6 +437,17 @@ impl App {
                 }
             }
             News::Chosen(chosen) => self.chosen = Some(chosen),
+            News::Started(Ok(Started {
+                said: Said::Failed(why),
+                ..
+            })) => {
+                let admin = self.ready.as_ref().map(|r| r.plan.admin.clone());
+                let why = report::failure(&why, &admin.unwrap_or_default());
+                self.started = None;
+                self.outcome = Outcome::NoAdministrator(why.clone());
+                self.after_start();
+                self.fail(Error(why), Screen::Firewall);
+            }
             News::Started(Ok(started)) => {
                 self.started = Some(started);
                 self.outcome = Outcome::Started;

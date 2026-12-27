@@ -131,6 +131,8 @@ pub trait Runtime: Sync {
     fn containers(&self, project: &str) -> Result<Vec<Container>, String>;
     /// The last lines a container wrote. May hold secrets.
     fn log(&self, container: &str) -> String;
+    /// Everything a container wrote. May hold secrets.
+    fn whole_log(&self, container: &str) -> String;
     /// The folder where it keeps images, volumes and logs.
     fn storage(&self) -> Option<PathBuf>;
     /// The names of the volumes it has.

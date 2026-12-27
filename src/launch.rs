@@ -104,6 +104,9 @@ pub fn run() -> Result<()> {
     tui::run(&mut app)?;
     // The terminal may be gone.
     let _ = std::io::stdout().write_all(app.last_words().as_bytes());
+    if app.has_no_administrator() {
+        return Err(Error("The server has no administrator.".into()));
+    }
     Ok(())
 }
 

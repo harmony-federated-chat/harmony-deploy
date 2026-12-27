@@ -10,6 +10,7 @@ use std::{fs, io};
 use super::engine::{Container, Engine, is_from};
 use super::restore::{down, fetch, start, wait_until_ready};
 use super::{Context, Service, Stack, unfinished};
+use crate::administrator::{self, Said};
 use crate::plan::Plan;
 use crate::{Error, Result, apply, render};
 
@@ -22,6 +23,8 @@ pub struct Started {
     pub left: Option<String>,
     /// The name of Pocket ID's container, for the command that makes a new link.
     pub pocket_id: Option<String>,
+    /// What the server said about its administrator.
+    pub said: Said,
 }
 
 /// Whether the firewall rules must be in place before [`up`].
@@ -188,25 +191,70 @@ fn start_and_wait(cx: &Context, plan: &Plan) -> Result<Started> {
     wait_until_ready(cx, &engine, dir)?;
     // It was the last step of what was cut off, if something was. The server runs either way.
     let left = unfinished::settle_quietly(cx, dir).map_or(None, |s| s.1);
-    // It sets up the sign-in service first, which takes a moment. A server that has an
-    // administrator never writes the link again.
-    let patience = Duration::from_secs(if containers.is_empty() { 60 } else { 5 });
-    cx.step("Getting the link for the administrator");
+    // A server that has an administrator never writes the link again.
+    cx.step("Waiting for the administrator");
     let is_same =
         !stopped && old_id.is_some() && old_id == old(&engine.containers(&stack.project)?);
+    let fresh = containers.is_empty();
+    let (link, said) = watch(cx, &engine, &stack, plan, fresh, is_same)?;
+    Ok(Started {
+        is_old: is_same || link.is_none(),
+        left,
+        pocket_id: pocket_id_name(&engine, &stack).ok().flatten(),
+        link: link.or(old_link),
+        said,
+    })
+}
+
+/// What a start by `init` is told about the administrator.
+pub fn administrator_after(cx: &Context, plan: &Plan, fresh: bool) -> Result<Said> {
+    let stack = Stack::open(&plan.dir)?;
+    let (engine, _) = stack.engine(cx)?;
+    cx.step("Waiting for the administrator");
+    Ok(watch(cx, &engine, &stack, plan, fresh, false)?.1)
+}
+
+/// Reads the log until the server has said how it went with the administrator, and marks the
+/// folder when there is one.
+fn watch(
+    cx: &Context,
+    engine: &Engine,
+    stack: &Stack,
+    plan: &Plan,
+    fresh: bool,
+    is_same: bool,
+) -> Result<(Option<String>, Said)> {
+    let admin = &plan.admin;
+    // It sets up the sign-in service first, which takes a moment on a new server.
+    let is_new = fresh || !(is_same || admin.marked || admin.wanted.is_none());
+    let patience = Duration::from_secs(match (cfg!(debug_assertions), is_new) {
+        (true, _) => 1,
+        (false, true) => 60,
+        (false, false) => 5,
+    });
+    // An older server writes the link and nothing about the name.
+    let after_link = Duration::from_millis(if cfg!(debug_assertions) { 100 } else { 5000 });
+    let pause = Duration::from_millis(if cfg!(debug_assertions) { 50 } else { 1000 });
     let begin = Instant::now();
+    let mut linked = None;
     loop {
-        let link = setup_link(&log(&engine, &stack)?);
-        if link.is_some() || begin.elapsed() > patience {
-            return Ok(Started {
-                is_old: is_same || link.is_none(),
-                left,
-                pocket_id: pocket_id_name(&engine, &stack).ok().flatten(),
-                link: link.or(old_link),
-            });
+        // A container that is being made anew has no log for a moment.
+        let log = log(engine, stack).unwrap_or_default();
+        let (link, said) = (setup_link(&log), administrator::said(&log));
+        if link.is_some() {
+            linked.get_or_insert_with(Instant::now);
+        }
+        let is_late =
+            begin.elapsed() > patience || linked.is_some_and(|at| at.elapsed() > after_link);
+        if said != Said::Nothing || is_late {
+            // Never in a folder from before the names: it stays as it is.
+            if let (Said::Made(name), Some(_)) = (&said, &admin.wanted) {
+                administrator::write_mark(&plan.dir, name, &admin.email)?;
+            }
+            return Ok((link, said));
         }
         cx.check_cancel()?;
-        std::thread::sleep(Duration::from_secs(1));
+        std::thread::sleep(pause);
     }
 }
 

@@ -570,8 +570,9 @@ const MAX_USERNAME: usize = 32;
 
 /// The server takes 64 characters; `.env` also has no way to hold these three as they are.
 fn check_display_name(name: &str) -> std::result::Result<(), String> {
-    let ok =
-        name.chars().count() <= 64 && !name.chars().any(|c| c.is_control() || "\"\\$".contains(c));
+    let ok = !name.trim().is_empty()
+        && name.chars().count() <= 64
+        && !name.chars().any(|c| c.is_control() || "\"\\$".contains(c));
     ok.then_some(())
         .ok_or_else(|| format!("{name:?} will not do: at most 64 characters, without \" \\ $"))
 }

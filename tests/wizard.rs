@@ -10,6 +10,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use harmony_deploy::administrator::Said;
 use harmony_deploy::detect::{Pretend, Record, dns_provider, look, software_at};
 use harmony_deploy::memory::Memory;
 use harmony_deploy::ops::start::Started;
@@ -32,6 +33,9 @@ struct Fake {
     state: PathBuf,
     runs: bool,
     taken: Vec<(&'static str, String)>,
+    /// What the server says after a start; unset: it made the administrator as asked.
+    said: Option<Said>,
+    dir: PathBuf,
 }
 
 impl Worker for Fake {
@@ -69,6 +73,10 @@ impl Worker for Fake {
                 self.news.push(News::Started(Ok(Started {
                     link: Some(link.into()),
                     pocket_id: Some("harmony-pocket-id-1".into()),
+                    said: self.said.clone().unwrap_or_else(|| {
+                        let made = saved_answers(&self.dir).unwrap().unwrap().admin_username;
+                        Said::Made(made.unwrap())
+                    }),
                     is_old: false,
                     left: fs::read_to_string(self.state.with_file_name("left")).ok(),
                 })));
@@ -154,6 +162,10 @@ impl Session {
             state: tmp.path().join("state/wizard.toml"),
             runs: false,
             taken: Vec::new(),
+            said: std::fs::read_to_string(tmp.path().join("says"))
+                .ok()
+                .map(|log| harmony_deploy::administrator::said(&log)),
+            dir: tmp.path().join("harmony"),
         };
         let mut s = Self {
             tmp,
@@ -951,6 +963,7 @@ fn the_administrators_names() {
     s.paste("Kim.Larsen@example.org");
     s.enter();
     s.sees(&["> kim.larsen", "kim.larsen@chat.example.org"]);
+    s.sees(&["It cannot be changed later."]);
     s.paste("kim@home");
     s.sees(&["letters, digits"]);
     assert!(!s.show().contains("@chat.example.org"));
@@ -995,6 +1008,56 @@ fn a_suggested_username_follows_the_email() {
 }
 
 #[test]
+fn a_server_without_an_administrator_says_so_and_the_name_can_be_changed() {
+    let tmp = TempDir::new().unwrap();
+    let why = "the username \"admin\" is taken or reserved";
+    fs::write(
+        tmp.path().join("says"),
+        format!("WARN ADMIN FAILED: {why}\n"),
+    )
+    .unwrap();
+    let mut s = Session::in_folder(tmp, empty_vps(), &[]);
+    s.begin();
+    s.enter();
+    s.finish();
+    s.sees(&["taken or reserved", "For another username"]);
+    assert!(!s.show().contains("one-time-access-token"));
+    s.picture("16-no-administrator");
+    assert!(s.app.has_no_administrator());
+    let words = s.app.last_words();
+    assert!(
+        words.contains(why) && !words.contains("Your address"),
+        "{words}"
+    );
+    fs::write(s.dir().join("data/postgres/PG_VERSION"), "17").unwrap();
+    s.app.wizard.read_again();
+    assert!(s.app.wizard.locked("admin_username").is_none());
+    s.app.wizard.answer("admin_username", "kim").unwrap();
+    assert_eq!(s.app.wizard.value("admin_username"), "kim");
+}
+
+#[test]
+fn the_wizard_shows_the_name_the_server_made_or_none() {
+    for (log, sees, not) in [
+        (
+            "WARN ADMIN READY: username=you.x\n",
+            "you.x@chat.example.org",
+            "admin@chat.example.org",
+        ),
+        ("", "username is seen in Pocket ID", "Your address"),
+    ] {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("says"), log).unwrap();
+        let mut s = Session::in_folder(tmp, empty_vps(), &[]);
+        s.begin();
+        s.enter();
+        s.finish();
+        s.sees(&["Your server is running", sees]);
+        assert!(!s.show().contains(not), "{}", s.show());
+    }
+}
+
+#[test]
 fn a_server_from_before_is_not_asked_for_names() {
     let tmp = TempDir::new().unwrap();
     let mut a = harmony_deploy::answers::Answers {
@@ -1008,6 +1071,30 @@ fn a_server_from_before_is_not_asked_for_names() {
     let made = plan(&dir, &a, Allow::default()).unwrap();
     harmony_deploy::apply::apply(&made).unwrap();
     fs::write(dir.join("data/postgres/PG_VERSION"), "17").unwrap();
+    for name in [".env", "compose.yaml", "harmony-deploy.toml"] {
+        let text = fs::read_to_string(dir.join(name)).unwrap();
+        let keep = |l: &&str| {
+            ![
+                "ADMIN_USERNAME",
+                "admin_username",
+                "# The administrator's account",
+            ]
+            .iter()
+            .any(|w| l.contains(w))
+        };
+        let managed = harmony_deploy::managed::split(&text);
+        let body = managed.map_or(text.as_str(), |(_, body)| body);
+        let body: String = body
+            .lines()
+            .filter(keep)
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let new = match managed {
+            Some(_) => harmony_deploy::managed::wrap(&body),
+            None => body,
+        };
+        fs::write(dir.join(name), new).unwrap();
+    }
     let env = fs::read_to_string(dir.join(".env")).unwrap();
     let mut s = Session::in_folder(tmp, empty_vps(), &[]);
     s.sees(&["Your server", "Username", "not chosen here"]);
@@ -1017,6 +1104,6 @@ fn a_server_from_before_is_not_asked_for_names() {
     assert!(!planned.has_changes(), "{env}");
     s.choose("Username");
     s.key(KeyCode::Enter);
-    s.sees(&["not chosen here", "Pocket ID", "Users"]);
+    s.sees(&["not chosen here", "Your address cannot be changed."]);
     assert!(!s.show().contains("full reset"));
 }

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use similar::TextDiff;
 
+use crate::administrator::Admin;
 use crate::answers::{self, Answers, Storage};
 use crate::env_file::Parts;
 use crate::managed::{self, Action};
@@ -53,27 +54,6 @@ pub struct Plan {
     /// Where voice reaches this machine: a changed one has to be told.
     pub voice_ip: Option<String>,
     pub warnings: Vec<String>,
-}
-
-/// What can be said about the administrator's account.
-pub struct Admin {
-    /// Their address. `None`: the server was started before usernames were chosen here.
-    pub address: Option<String>,
-    /// What Pocket ID knows them by: the username, or else the email address.
-    pub login: String,
-}
-
-impl Admin {
-    fn of(a: &Answers, started: bool) -> Self {
-        let username = a
-            .admin_username
-            .clone()
-            .or_else(|| (!started).then(|| answers::derived_username(&a.admin_email)));
-        Self {
-            address: username.as_ref().map(|u| format!("{u}@{}", a.domain)),
-            login: username.unwrap_or_else(|| a.admin_email.clone()),
-        }
-    }
 }
 
 /// One file. Its text may hold secrets, so it is not for showing; `diff` is.
@@ -195,14 +175,24 @@ pub(crate) fn project_of(compose: &str) -> Option<&str> {
 }
 
 pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
-    // Names that were given at the first start stay, also when the answers leave them out.
+    // Names that are in the files stay, also when the answers leave them out.
     let installed = Installed::find(dir, allow.no_volumes)?;
     let mut answers = answers.clone();
-    for field in settings::ACCOUNT {
-        let was = installed.as_ref().and_then(|i| i.value(field));
-        if let Some(was) = was.filter(|_| settings::get(&answers, field).is_empty()) {
-            settings::put(&mut answers, field, was).map_err(Error)?;
+    match &installed {
+        Some(there) => {
+            for (field, was) in settings::ACCOUNT.into_iter().zip(&there.account) {
+                if let Some(was) = was.as_ref().filter(|w| !w.is_empty())
+                    && settings::get(&answers, field).is_empty()
+                {
+                    settings::put(&mut answers, field, was).map_err(Error)?;
+                }
+            }
         }
+        // A new server is always told a username, one that follows its rule.
+        None if answers.admin_username.is_none() && answers::is_email(&answers.admin_email) => {
+            answers.admin_username = Some(answers::suggested_username(&answers.admin_email));
+        }
+        None => {}
     }
     let answers = &answers;
     let mut answers = answers.clone();
@@ -331,7 +321,13 @@ pub fn plan(dir: &Path, answers: &Answers, allow: Allow) -> Result<Plan> {
         proxy_kind: answers.proxy.kind,
         harmony_service: answers.harmony_service(),
         pocket_id_service: answers.pocket_id_service(),
-        admin: Admin::of(answers, installed.is_some()),
+        admin: Admin::of(
+            dir,
+            &answers.domain,
+            &answers.admin_email,
+            answers.admin_username.as_deref(),
+            installed.is_some(),
+        ),
         proxy_steps: (!answers.proxy.is_caddy()).then(|| snippets::steps(answers)),
         firewall: answers
             .proxy

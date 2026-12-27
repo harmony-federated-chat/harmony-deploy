@@ -384,6 +384,9 @@ impl Runtime for World {
     fn log(&self, _: &str) -> String {
         self.log.clone()
     }
+    fn whole_log(&self, _: &str) -> String {
+        self.log.clone()
+    }
     fn storage(&self) -> Option<PathBuf> {
         Some(PathBuf::from("/var/lib/docker"))
     }
@@ -1740,4 +1743,36 @@ fn work_that_was_cut_off() {
     fs::write(s.dir.join("harmony-deploy.toml"), "domain = [").unwrap();
     let r = s.look(&World::healthy());
     is(&r, "folder.unfinished", Status::Problem, "recover");
+}
+
+#[test]
+fn the_administrator() {
+    let s = Stack::new();
+    let mut world = World::healthy();
+    world.log = "WARN identity provider setup starting\n\
+                 WARN ADMIN FAILED: Pocket ID answered 400 for /api/users\n"
+        .to_owned();
+    let r = s.look(&world);
+    is(
+        &r,
+        "services.administrator",
+        Status::Problem,
+        "answered 400",
+    );
+    world.log = "WARN ADMIN READY: username=kim\n".to_owned();
+    let r = s.look(&world);
+    is(&r, "services.administrator", Status::Ok, "kim@");
+    // The log no longer says it, the folder does.
+    world.log = String::new();
+    std::fs::write(
+        s.dir.join("administrator.txt"),
+        "username=lee\nemail=admin@example.org\n",
+    )
+    .unwrap();
+    is(
+        &s.look(&world),
+        "services.administrator",
+        Status::Ok,
+        "lee@",
+    );
 }

@@ -37,17 +37,20 @@ administrator:
 docker compose logs harmony | grep "ADMIN SETUP"
 ```
 
-The link is shown once. A new one, from the stack's folder (the name can also be the email address):
+The link is shown once. A new one, from the stack's folder:
 
 ```sh
-docker compose exec pocket-id /app/pocket-id one-time-access-token <username>
+docker compose exec pocket-id /app/pocket-id one-time-access-token <username or email>
 ```
 
 **The administrator's name.** `--admin-username` is the first part of their address (`kim` gives `kim@example.org`; 1 to
-32 letters, digits, `.`, `_`, `-`), `--admin-display-name` what others see (without `"`, `\` or `$`). Without them the
-server takes the part of the email before `@`. Both are used once, when the account is made at the first start; change
-them later in Pocket ID: Administration, Users. They need a server image that knows `ADMIN_USERNAME`; an older one
-ignores them.
+32 letters, digits, `.`, `_`, `-`, with a letter or digit first and last). Without it, it is made from the email.
+**The address cannot be changed** after the first sign-in: Pocket ID only changes the name you sign in with.
+`--admin-display-name` is what others see (without `"`, `\` or `$`); change it later in Pocket ID: Administration, Users.
+
+`init --up` and the wizard wait for the server to say which name it made. If it made none (the name is taken, say), they
+say why, end with an error, and another name can be given. A server image from before this does not say it: the username
+is then seen in Pocket ID, and the email address stands for it in the command above. `doctor` checks it too.
 
 `--public-ips` is where the internet reaches your machine (`curl -4 https://icanhazip.com`).
 
@@ -85,9 +88,8 @@ changed; "More settings" has the rest. You see the files before they are written
 - It needs a terminal of at least 40 x 12, also over SSH. `NO_COLOR=1` turns colours off. In scripts, use `init`.
 
 **What can change later.** Most settings can, some with a consequence that the wizard says first. Once the server has
-been started, the domain, the administrator's username and display name, the name for sign-in, the storage and the name of the stack
-are fixed. Before the first start
-everything can change.
+been started, the domain, the name for sign-in, the administrator's names (once the account is there), the storage and
+the name of the stack are fixed. Before the first start everything can change.
 
 ### Full reset
 

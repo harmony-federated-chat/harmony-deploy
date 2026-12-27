@@ -1,0 +1,24 @@
+ That did not work                                                Harmony setup
+
+ The administrator is not set up: the username "admin" is taken or reserved
+ For another username: harmony-deploy init --up --admin-username <name>, or
+ change Username in the wizard.
+
+ The files are written.
+
+
+
+
+
+
+
+
+
+
+
+
+ > Try again
+   Back
+   Leave
+
+ Up/Down choose   Enter go on   Esc back   Ctrl-C leave

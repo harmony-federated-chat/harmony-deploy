@@ -1,6 +1,6 @@
  Which username do you want?                                    Question 4 of 6
 
- The first part of your address.
+ Your address. It cannot be changed later.
 
  > Kim
  ----------------------------------------------------------------------

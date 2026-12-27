@@ -13,7 +13,7 @@ use std::str::FromStr;
 use crate::answers::{Answers, Certificate, Problem, Storage};
 use crate::plan::{project_of, read};
 use crate::proxy::{Kind, Proxy, Software};
-use crate::{Result, env_file, managed, render};
+use crate::{Result, administrator, env_file, managed, render};
 
 /// What happens to a server that is there when the setting changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,9 +72,6 @@ macro_rules! setting {
 
 /// The settings that only make the administrator's account.
 pub const ACCOUNT: [&str; 2] = ["admin_username", "admin_display_name"];
-const ACCOUNT_IS_MADE: &str = "The account is made once, at the first start. Change it in Pocket \
-                               ID: Administration, Users.";
-
 /// In the order they are applied: what decides about others comes first.
 pub const SETTINGS: [Setting; 32] = [
     setting!(
@@ -107,9 +104,9 @@ pub const SETTINGS: [Setting; 32] = [
         "--admin-username",
         "Username",
         "Which username do you want?",
-        "The first part of your address.",
+        "Your address. It cannot be changed later.",
         Shape::Text,
-        Change::Locked(ACCOUNT_IS_MADE)
+        Change::Locked("Your address cannot be changed.")
     ),
     setting!(
         "admin_display_name",
@@ -118,7 +115,10 @@ pub const SETTINGS: [Setting; 32] = [
         "What name should others see?",
         "Optional.",
         Shape::Text,
-        Change::Locked(ACCOUNT_IS_MADE)
+        Change::Locked(
+            "The account is made once, at the first start. Change it in Pocket ID: Administration, \
+             Users."
+        )
     ),
     setting!(
         "proxy.kind",
@@ -703,6 +703,8 @@ fn number<T: FromStr>(value: &str, range: &str) -> std::result::Result<Option<T>
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Installed {
     pub values: Vec<(&'static str, String)>,
+    /// The administrator's username and display name in `.env`, locked or not.
+    pub account: [Option<String>; 2],
 }
 
 impl Installed {
@@ -735,14 +737,18 @@ impl Installed {
         ] {
             values.extend(was.filter(|w| !w.is_empty()).map(|w| (field, w)));
         }
-        // Locked also when they are not there: the account has been made without them.
-        for (field, key) in ACCOUNT
-            .into_iter()
-            .zip(["ADMIN_USERNAME", "ADMIN_DISPLAY_NAME"])
-        {
-            values.push((field, env.remove(key).unwrap_or_default()));
+        let account = [
+            env.remove("ADMIN_USERNAME").map(|v| v.to_ascii_lowercase()),
+            env.remove("ADMIN_DISPLAY_NAME"),
+        ];
+        // Fixed once the server has said that the account is there. A folder from before the
+        // names were chosen here has its account too: it is never asked.
+        if account[0].is_none() || administrator::mark(dir).is_some() {
+            for (field, value) in ACCOUNT.into_iter().zip(&account) {
+                values.push((field, value.clone().unwrap_or_default()));
+            }
         }
-        Ok(Some(Self { values }))
+        Ok(Some(Self { values, account }))
     }
 
     pub fn value(&self, field: &str) -> Option<&str> {
@@ -948,6 +954,7 @@ mod tests {
             assert!(s.help.len() <= 110, "{}: {}", s.field, s.help.len());
         }
         let installed = Installed {
+            account: [None, None],
             values: vec![("domain", "a.example.org".into()), ("project", "x".into())],
         };
         let mut a = full();

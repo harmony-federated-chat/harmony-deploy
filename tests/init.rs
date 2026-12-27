@@ -929,6 +929,10 @@ impl Engine {
             &path,
             "#!/bin/sh\n\
              echo \"$*\" >> \"$0.log\"\n\
+             case \"$*\" in\n\
+             'ps -a '*compose.service*) cat \"$0.services\" 2>/dev/null; exit 0;;\n\
+             'logs '*) cat \"$0.logs\" 2>/dev/null; exit 0;;\n\
+             esac\n\
              case \"$1 $2\" in\n\
              'ps -a') cat \"$0.ps\" 2>/dev/null; exit 0;;\n\
              'volume ls') cat \"$0.volumes\" 2>/dev/null; exit 0;;\n\
@@ -1166,7 +1170,8 @@ fn the_administrators_chosen_names() {
         "{}",
         out.text
     );
-    let new_link = "compose exec pocket-id /app/pocket-id one-time-access-token kim";
+    // Before the server has said the name, the email is the sure one.
+    let new_link = "compose exec pocket-id /app/pocket-id one-time-access-token admin@example.org";
     assert!(out.text.contains(new_link), "{}", out.text);
     assert!(
         e.read("harmony-deploy.toml")
@@ -1178,14 +1183,14 @@ fn the_administrators_chosen_names() {
 }
 
 #[test]
-fn without_chosen_names_the_server_takes_the_email() {
+fn without_a_chosen_name_the_email_gives_one() {
     let e = Env::new();
     e.answers(&ANSWERS.replace("admin@", "Kim.Larsen+x@"));
     let out = e.init(&[]);
     assert!(out.ok, "{}", out.text);
-    assert!(!e.read(".env").contains("ADMIN_USERNAME"));
+    // A new server is always told one.
+    assert_eq!(e.value("ADMIN_USERNAME"), "kim.larsenx");
     assert!(!e.read(".env").contains("ADMIN_DISPLAY_NAME"));
-    assert!(!e.read("compose.yaml").contains("ADMIN_USERNAME"));
     let address = "Your address: kim.larsenx@example.org";
     assert!(out.text.contains(address), "{}", out.text);
 }
@@ -1201,6 +1206,8 @@ fn bad_administrator_names_are_refused() {
         ("--admin-display-name", "a $HOME"),
         ("--admin-display-name", "a \"b\""),
         ("--admin-display-name", "a\nADMIN_EMAIL=x"),
+        // A no-break space only.
+        ("--admin-display-name", "\u{a0}"),
     ] {
         let out = e.init(&[flag, value]);
         let field = flag.trim_start_matches("--").replace('-', "_");
@@ -1213,40 +1220,80 @@ fn bad_administrator_names_are_refused() {
     }
 }
 
+/// As if the server had said that its administrator is there.
+fn made(e: &Env, username: &str, email: &str) {
+    let text = format!("username={username}\nemail={email}\n");
+    fs::write(e.dir().join("administrator.txt"), text).unwrap();
+}
+
+/// The files as a version from before the names wrote them.
+fn as_before_the_names(e: &Env) {
+    let ours = |l: &&str| {
+        ![
+            "ADMIN_USERNAME",
+            "ADMIN_DISPLAY_NAME",
+            "# The administrator's account",
+        ]
+        .iter()
+        .any(|w| l.contains(w))
+    };
+    for name in [".env", "compose.yaml"] {
+        let text = e.read(name);
+        let (_, body) = harmony_deploy::managed::split(&text).unwrap();
+        let body: String = body
+            .lines()
+            .filter(ours)
+            .map(|l| format!("{l}\n"))
+            .collect();
+        fs::write(e.dir().join(name), harmony_deploy::managed::wrap(&body)).unwrap();
+    }
+    let toml = e.read("harmony-deploy.toml");
+    let toml: String = toml
+        .lines()
+        .filter(|l| !l.starts_with("admin_username"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(e.dir().join("harmony-deploy.toml"), toml).unwrap();
+}
+
 #[test]
-fn the_administrators_names_are_locked_after_the_start() {
+fn the_names_are_locked_once_the_administrator_is_there() {
     let e = Env::new();
     assert!(e.init(&["--admin-username", "kim"]).ok);
     assert!(e.init(&["--admin-username", "lee"]).ok, "not started yet");
     e.started();
+    // Started, and the server has not said that the account is there.
+    let out = e.init(&["--admin-username", "mo"]);
+    assert!(out.ok, "{}", out.text);
+    assert_eq!(e.value("ADMIN_USERNAME"), "mo");
+    made(&e, "mo", "admin@example.org");
     let before = snapshot(&e.dir());
-    for flag in ["--admin-username", "--admin-display-name"] {
-        let out = e.init(&[flag, "kim"]);
-        assert!(!out.ok, "{}", out.text);
-        assert!(out.text.contains("Pocket ID"), "{}", out.text);
-        assert_eq!(snapshot(&e.dir()), before);
-    }
-    // An answers file that says nothing about them keeps them.
-    let out = e.init(&[]);
-    assert!(out.ok, "{}", out.text);
-    assert_eq!(snapshot(&e.dir()), before);
-    let out = e.init(&["--allow-invite-signups", "false"]);
-    assert!(out.ok, "{}", out.text);
-    assert_eq!(e.value("ADMIN_USERNAME"), "lee");
+    let out = e.init(&["--admin-username", "kim"]);
+    assert!(!out.ok, "{}", out.text);
     assert!(
-        out.text.contains("Your address: lee@example.org"),
+        out.text.contains("Your address cannot be changed"),
         "{}",
         out.text
     );
+    assert!(!out.text.contains("Pocket ID"), "{}", out.text);
+    let out = e.init(&["--admin-display-name", "Kim"]);
+    assert!(!out.ok && out.text.contains("Pocket ID"), "{}", out.text);
+    assert_eq!(snapshot(&e.dir()), before);
+    // Written by hand in capitals, it is still the same.
+    e.edit(".env", "ADMIN_USERNAME=mo", "ADMIN_USERNAME=Mo");
+    let out = e.init(&["--admin-username", "mo"]);
+    assert!(out.ok, "{}", out.text);
 }
 
 #[test]
-fn a_server_without_chosen_names_is_left_alone() {
+fn a_server_from_before_the_names_is_left_alone() {
     let e = Env::new();
     assert!(e.init(&[]).ok);
     e.started();
+    as_before_the_names(&e);
     let before = snapshot(&e.dir());
-    assert!(e.init(&[]).ok);
+    let out = e.init(&[]);
+    assert!(out.ok, "{}", out.text);
     assert_eq!(snapshot(&e.dir()), before);
     let out = e.init(&["--admin-username", "kim"]);
     assert!(
@@ -1258,8 +1305,106 @@ fn a_server_without_chosen_names_is_left_alone() {
     let out = e.init(&["--allow-invite-signups", "false"]);
     assert!(out.ok, "{}", out.text);
     assert!(!e.read(".env").contains("ADMIN_USERNAME"));
-    assert!(out.text.contains("not chosen here"), "{}", out.text);
-    assert!(!out.text.contains("Your address: admin@"), "{}", out.text);
+    assert!(
+        out.text.contains("username is seen in Pocket ID"),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains("Your address:"), "{}", out.text);
     let new_link = "one-time-access-token admin@example.org";
     assert!(out.text.contains(new_link), "{}", out.text);
+}
+
+const LOG_START: &str = "WARN identity provider setup starting\n";
+
+/// An engine whose Harmony has written `log`.
+fn server(e: &Env, log: &str) -> Engine {
+    let engine = Engine::new(e, "docker");
+    let harmony = format!("c1|running|harmony|{}\n", e.dir().display());
+    engine.answer("services", &harmony);
+    engine.answer("logs", log);
+    engine
+}
+
+#[test]
+fn a_start_without_an_administrator_ends_badly_and_another_name_works() {
+    let e = Env::new();
+    let why = "cannot create the administrator: the username \"kim\" is taken or reserved";
+    let engine = server(&e, &format!("{LOG_START}WARN ADMIN FAILED: {why}\n"));
+    let out = engine.up(&e, &["--admin-username", "kim"]);
+    assert!(!out.ok, "{}", out.text);
+    assert!(out.text.contains(why), "{}", out.text);
+    assert!(out.text.contains("--admin-username <name>"), "{}", out.text);
+    assert!(!out.text.contains("one-time-access-token"), "{}", out.text);
+    assert!(!out.text.contains("Your address"), "{}", out.text);
+    assert!(!e.dir().join("administrator.txt").exists());
+    e.started();
+    engine.answer(
+        "logs",
+        &format!("{LOG_START}WARN ADMIN READY: username=kim2\n"),
+    );
+    let out = engine.up(&e, &["--admin-username", "kim2"]);
+    assert!(out.ok, "{}", out.text);
+    assert!(
+        out.text.contains("Your address: kim2@example.org"),
+        "{}",
+        out.text
+    );
+    assert!(e.read("administrator.txt").contains("username=kim2\n"));
+    let out = engine.up(&e, &["--admin-username", "kim3"]);
+    assert!(
+        !out.ok && out.text.contains("cannot be changed"),
+        "{}",
+        out.text
+    );
+}
+
+#[test]
+fn the_name_the_server_made_is_the_one_shown() {
+    let e = Env::new();
+    let engine = server(
+        &e,
+        &format!("{LOG_START}WARN ADMIN READY: username=you.x\n"),
+    );
+    let out = engine.up(&e, &["--admin-username", "kim"]);
+    assert!(out.ok, "{}", out.text);
+    for said in [
+        "You chose the username kim",
+        "Your address: you.x@example.org",
+        "one-time-access-token you.x",
+    ] {
+        assert!(out.text.contains(said), "no {said:?} in:\n{}", out.text);
+    }
+    // Later runs use what the server said.
+    e.started();
+    let out = e.init(&["--allow-invite-signups", "false"]);
+    assert!(
+        out.text.contains("Your address: you.x@example.org"),
+        "{}",
+        out.text
+    );
+    // Another email: that account is not this one.
+    let out = e.init(&["--admin-email", "boss@example.org"]);
+    assert!(out.ok, "{}", out.text);
+    assert!(!out.text.contains("Your address:"), "{}", out.text);
+    let new_link = "one-time-access-token boss@example.org";
+    assert!(out.text.contains(new_link), "{}", out.text);
+}
+
+#[test]
+fn a_server_that_says_nothing_gets_no_guessed_address() {
+    let e = Env::new();
+    // What an earlier start said does not count.
+    let engine = server(&e, &format!("WARN ADMIN READY: username=old\n{LOG_START}"));
+    let out = engine.up(&e, &["--admin-username", "kim"]);
+    assert!(out.ok, "{}", out.text);
+    assert!(
+        out.text.contains("username is seen in Pocket ID"),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains("Your address"), "{}", out.text);
+    let new_link = "one-time-access-token admin@example.org";
+    assert!(out.text.contains(new_link), "{}", out.text);
+    assert!(!e.dir().join("administrator.txt").exists());
 }

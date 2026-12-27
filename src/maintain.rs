@@ -10,11 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::Args;
+use harmony_deploy::administrator::Said;
+use harmony_deploy::ops::start;
 use harmony_deploy::ops::unfinished::{self, Unfinished, Way};
 use harmony_deploy::ops::{
     Context, Progress, Stack, Unclear, backup, is_podman, reset, restore, size, upgrade,
 };
-use harmony_deploy::plan::Firewall;
+use harmony_deploy::plan::{Firewall, Plan};
 use harmony_deploy::{Error, Result, report};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
@@ -322,6 +324,21 @@ pub fn started(dir: &Path, engine: &str) {
         patience: Duration::ZERO,
     };
     let _ = unfinished::find(&cx, dir);
+}
+
+/// Waits for the server to say how it went with the administrator.
+pub fn administrator(plan: &Plan, engine: &str, fresh: bool) -> Result<Said> {
+    let cx = Context {
+        engine: Some(engine),
+        cancel: &CANCEL,
+        progress: &|p| {
+            if let Progress::Step(text) = p {
+                say!("{text}");
+            }
+        },
+        patience: Duration::ZERO,
+    };
+    start::administrator_after(&cx, plan, fresh)
 }
 
 pub fn backup(args: Backup) -> Result<()> {
