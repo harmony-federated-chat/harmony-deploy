@@ -740,12 +740,7 @@ pub fn npm_hosts(a: &Answers) -> Vec<NpmHost> {
         }
     };
     let mut all = vec![
-        forward(
-            a.web_host(),
-            &harmony,
-            "proxy/npm-chat.conf",
-            npm(a, false),
-        ),
+        forward(a.web_host(), &harmony, "proxy/npm-chat.conf", npm(a, false)),
         forward(
             &a.auth_host(),
             &pocket_id,

@@ -17,11 +17,11 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 use rustix::event::{PollFd, PollFlags, Timespec};
 
-use crate::proxy::Software;
 use crate::administrator::Said;
 use crate::ops::start::{Started, by_hand};
 use crate::ops::{Stack, reset};
 use crate::proxy::Kind;
+use crate::proxy::Software;
 use crate::report;
 use crate::wizard::{DIR, From, Wizard};
 use crate::work::{Check, Chosen, News, Ready, Task, Worker};

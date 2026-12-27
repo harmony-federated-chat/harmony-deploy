@@ -98,9 +98,9 @@ impl State {
             }
         }
         let rest = path.strip_prefix("/api/nginx/")?;
-        let (kind, id) = rest.split_once('/').map_or((rest, None), |(k, i)| {
-            (k, Some(i.parse::<u64>().unwrap()))
-        });
+        let (kind, id) = rest
+            .split_once('/')
+            .map_or((rest, None), |(k, i)| (k, Some(i.parse::<u64>().unwrap())));
         self.next += 1;
         let new = 100 + self.next;
         if kind == "certificates" {
@@ -144,7 +144,10 @@ impl State {
         };
         match (method, id) {
             ("GET", None) => Some((200, Value::Array(list.clone()))),
-            ("GET", Some(id)) => list.iter().find(|h| h["id"] == id).map(|h| (200, h.clone())),
+            ("GET", Some(id)) => list
+                .iter()
+                .find(|h| h["id"] == id)
+                .map(|h| (200, h.clone())),
             ("POST", None) => {
                 let mut made = body;
                 made["id"] = json!(new);
@@ -204,7 +207,9 @@ impl Npm {
                 reader.read_exact(&mut body).unwrap();
                 let body = String::from_utf8(body).unwrap();
                 let mut state = shared.lock().unwrap();
-                state.seen.push((method.clone(), path.clone(), body.clone()));
+                state
+                    .seen
+                    .push((method.clone(), path.clone(), body.clone()));
                 let answer = if !path.starts_with("/api/tokens") && !authorized {
                     Some((401, Value::Null))
                 } else {
@@ -374,7 +379,10 @@ fn everything_is_new() {
         assert_eq!(domain["forward_http_code"], 302);
         assert_eq!(domain["preserve_path"], true);
         assert_eq!(domain["ssl_forced"], true);
-        assert_eq!(domain["advanced_config"], e.advanced("proxy/npm-domain.conf"));
+        assert_eq!(
+            domain["advanced_config"],
+            e.advanced("proxy/npm-domain.conf")
+        );
     });
     e.nothing_to_change();
 }
@@ -498,7 +506,10 @@ fn a_wrong_password_changes_nothing() {
     );
     assert!(!ok);
     has(&text, &["Invalid email or password"]);
-    assert!(!text.contains("wrong-but-secret") && !text.contains(EMAIL), "{text}");
+    assert!(
+        !text.contains("wrong-but-secret") && !text.contains(EMAIL),
+        "{text}"
+    );
     assert_eq!(e.npm.with(|s| s.seen.len()), 1);
 }
 

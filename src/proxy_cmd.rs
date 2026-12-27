@@ -19,10 +19,11 @@ use crate::maintain::{self, CANCEL};
 
 const PASSWORD: &str = "HARMONY_DEPLOY_NPM_PASSWORD";
 
-/// Sets up Nginx Proxy Manager for this server through its API: the hosts, their certificates
-/// and Advanced texts. Shows what it would do first, leaves hosts of others alone and deletes
-/// nothing. The sign-in is not saved. The password: asked for, or in the variable
-/// HARMONY_DEPLOY_NPM_PASSWORD, or in a file.
+/// Sets up Nginx Proxy Manager for this server through its API.
+///
+/// It makes the hosts, their certificates and Advanced texts. It shows what it would do first,
+/// leaves hosts of others alone and deletes nothing. The sign-in is not saved. The password is
+/// asked for, or in the variable HARMONY_DEPLOY_NPM_PASSWORD, or in a file.
 #[derive(Args)]
 pub struct Proxy {
     /// The folder of the server. Default: /opt/stacks/harmony or /opt/harmony
@@ -71,11 +72,7 @@ pub fn after_wizard(dir: &Path) -> Result<()> {
         #[command(flatten)]
         proxy: Proxy,
     }
-    let args = [
-        "proxy".into(),
-        "--dir".into(),
-        dir.as_os_str().to_owned(),
-    ];
+    let args = ["proxy".into(), "--dir".into(), dir.as_os_str().to_owned()];
     proxy(Command::parse_from(args).proxy)
 }
 
@@ -109,11 +106,9 @@ pub fn proxy(args: Proxy) -> Result<()> {
     {
         let to = match args.forward_to {
             Some(to) => to,
-            None if terminal => {
-                ask("Address of this machine that Nginx Proxy Manager reaches: ")?
-                    .parse()
-                    .map_err(|_| Error("That is no IP address.".into()))?
-            }
+            None if terminal => ask("Address of this machine that Nginx Proxy Manager reaches: ")?
+                .parse()
+                .map_err(|_| Error("That is no IP address.".into()))?,
             None => {
                 return Err(Error(
                     "Give the address of this machine that Nginx Proxy Manager reaches with \
@@ -132,7 +127,11 @@ pub fn proxy(args: Proxy) -> Result<()> {
     let url = match args.npm_url {
         Some(url) => url,
         None if terminal => ask("Address of Nginx Proxy Manager (such as 192.168.1.2:81): ")?,
-        None => return Err(missing("its address with --npm-url or HARMONY_DEPLOY_NPM_URL")),
+        None => {
+            return Err(missing(
+                "its address with --npm-url or HARMONY_DEPLOY_NPM_URL",
+            ));
+        }
     };
     let address = Address::parse(&url)?;
     if address.is_plain_over_internet() && !args.allow_plain_http {
@@ -149,7 +148,11 @@ pub fn proxy(args: Proxy) -> Result<()> {
     let email = match args.npm_email {
         Some(email) => email,
         None if terminal => ask("Email: ")?,
-        None => return Err(missing("the email with --npm-email or HARMONY_DEPLOY_NPM_EMAIL")),
+        None => {
+            return Err(missing(
+                "the email with --npm-email or HARMONY_DEPLOY_NPM_EMAIL",
+            ));
+        }
     };
     let password = if let Some(file) = &args.npm_password_file {
         let text = std::fs::read_to_string(file)
@@ -188,12 +191,9 @@ pub fn proxy(args: Proxy) -> Result<()> {
             return Err(Error("Nothing was written.".into()));
         }
     }
-    let outcome = npm::apply(
-        &api,
-        &found,
-        &|| CANCEL.load(Ordering::Relaxed),
-        &|text| say(text),
-    );
+    let outcome = npm::apply(&api, &found, &|| CANCEL.load(Ordering::Relaxed), &|text| {
+        say(text)
+    });
     if !outcome.done.is_empty() {
         say(outcome.done.trim_end());
     }

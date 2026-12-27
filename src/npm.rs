@@ -172,7 +172,8 @@ struct No {
 
 impl Api {
     pub fn new(address: Address) -> Result<Self> {
-        let client = |patience| Ok::<_, Error>(Client::new(None, Vec::new())?.patient(patience, LIMIT));
+        let client =
+            |patience| Ok::<_, Error>(Client::new(None, Vec::new())?.patient(patience, LIMIT));
         Ok(Self {
             address,
             http: client(PATIENCE)?,
@@ -378,7 +379,11 @@ impl Sort {
 /// The fields that we have a say in, as the API takes them.
 fn fields(host: &NpmHost) -> Map<String, Value> {
     let mut all = match &host.to {
-        NpmTo::Forward { scheme, host: to, port } => json!({
+        NpmTo::Forward {
+            scheme,
+            host: to,
+            port,
+        } => json!({
             "forward_scheme": scheme,
             "forward_host": to,
             "forward_port": port,
@@ -506,14 +511,19 @@ fn expires(text: &str) -> Option<u64> {
         next().unwrap_or(0),
         next().unwrap_or(0),
     );
-    (year >= 1970 && (1..=12).contains(&month)).then(|| seconds(year, month, day, hour, minute, second))
+    (year >= 1970 && (1..=12).contains(&month))
+        .then(|| seconds(year, month, day, hour, minute, second))
 }
 
 #[derive(Debug)]
 enum Do {
     Make,
     /// The one with this number, for these reasons.
-    Change { id: u64, what: String, meta: Value },
+    Change {
+        id: u64,
+        what: String,
+        meta: Value,
+    },
     Keep(String),
     NotOurs(String),
 }
@@ -578,8 +588,8 @@ pub fn plan(api: &Api, hosts: &[NpmHost]) -> Result<Plan> {
                         && h["domain_names"].as_array().is_some_and(|n| n.len() == 1)
                         && number(&h["access_list_id"]) == 0
                         && h["locations"].as_array().is_none_or(Vec::is_empty);
-                    let has_certificate = number(&h["certificate_id"]) != 0
-                        && exists(number(&h["certificate_id"]));
+                    let has_certificate =
+                        number(&h["certificate_id"]) != 0 && exists(number(&h["certificate_id"]));
                     let offline = h["meta"]["nginx_online"] == false;
                     if matches!(h.get("enabled"), Some(v) if !yes(v)) && (marked || exact) {
                         warning = Some("it is switched off. Switch it on in its web page".into());
@@ -736,10 +746,7 @@ pub fn apply(api: &Api, plan: &Plan, stop: &dyn Fn() -> bool, say: &dyn Fn(&str)
         if lost || stop() {
             break;
         }
-        say(&format!(
-            "Asking for a certificate for {} ...",
-            i.host.name
-        ));
+        say(&format!("Asking for a certificate for {} ...", i.host.name));
         let body = json!({
             "provider": "letsencrypt",
             "domain_names": [i.host.name],
