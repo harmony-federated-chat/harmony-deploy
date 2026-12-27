@@ -1815,7 +1815,10 @@ fn nothing_else_is_done_while_a_reset_is_unfinished() {
 #[test]
 fn a_full_reset_never_deletes_a_backup() {
     let e = Env::new();
-    let old = e.backup();
+    let made = e.backup();
+    // Under another name: the reset makes its own, maybe in the same second.
+    let old = made.with_file_name("kept.tar");
+    fs::rename(made, &old).unwrap();
     let was = fs::read(&old).unwrap();
     e.run("reset", &["--confirm", "example.org"]).good();
     assert_eq!(e.backups().len(), 2);
