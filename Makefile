@@ -8,6 +8,8 @@ TARGET_VOL ?= harmony-deploy-target
 MUSL = $(shell uname -m)-unknown-linux-musl
 RUN = $(PODMAN) run --rm --cpus 3 --cpu-shares 16 --memory 4g --security-opt label=disable \
 	-v "$(CURDIR)":/src -v $(TARGET_VOL):/target $(TOOLCHAIN)
+# The tests write the disk out again and again, which takes long next to other work.
+RUN_TEST = $(subst run --rm,run --rm --tmpfs /ops -e OPS_TEST_DIR=/ops,$(RUN))
 
 .PHONY: check toolchain test lint fmt build config-check smoke smoke-docker smoke-proxy smoke-backup smoke-doctor image
 check: test lint
@@ -16,7 +18,7 @@ toolchain:
 	$(PODMAN) build -q --target toolchain -t $(TOOLCHAIN) .
 
 test: toolchain
-	$(RUN) cargo test --locked $(ARGS)
+	$(RUN_TEST) cargo test --locked $(ARGS)
 
 lint: toolchain
 	$(RUN) cargo fmt --check

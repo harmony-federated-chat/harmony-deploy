@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -18,7 +19,9 @@ use crate::{Error, Result, apply, env_file, managed, render, secrets};
 pub mod archive;
 pub mod backup;
 pub mod engine;
+mod exchange;
 pub mod restore;
+pub mod unfinished;
 pub mod upgrade;
 
 use engine::{Container, Engine};
@@ -48,12 +51,31 @@ impl Context<'_> {
         (self.progress)(Progress::Step(text));
     }
 
+    /// The same, for what has to be done to its end.
+    pub(crate) fn to_the_end(self) -> Self {
+        static NEVER: AtomicBool = AtomicBool::new(false);
+        Context {
+            cancel: &NEVER,
+            ..self
+        }
+    }
+
     pub(crate) fn check_cancel(&self) -> Result<()> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(Error("Stopped.".into()));
         }
         Ok(())
     }
+}
+
+fn secrets_in(env: &BTreeMap<String, String>) -> Vec<String> {
+    let values = secrets::ALL.iter().filter_map(|k| env.get(k.key));
+    values.filter(|v| !v.is_empty()).cloned().collect()
+}
+
+/// Whether podman is used for this stack, and not docker.
+pub fn is_podman(cx: &Context, project: &str) -> bool {
+    Engine::with_project(cx, project).is_ok_and(|e| e.is_podman())
 }
 
 /// A folder with a server of ours.
@@ -121,12 +143,7 @@ impl Stack {
 
     /// The values that must never be shown.
     pub(crate) fn hidden(&self) -> Vec<String> {
-        secrets::ALL
-            .iter()
-            .filter_map(|k| self.env.get(k.key))
-            .filter(|v| !v.is_empty())
-            .cloned()
-            .collect()
+        secrets_in(&self.env)
     }
 
     /// The engine that has this stack, and the stack's containers.
@@ -202,7 +219,8 @@ pub(crate) fn stack_files(dir: &Path) -> Result<Vec<PathBuf>> {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let counts = [".env", ".yaml", ".yml", ".toml"]
             .iter()
-            .any(|e| name.ends_with(e));
+            .any(|e| name.ends_with(e))
+            || (name.starts_with(".env.") && !name.ends_with(".new"));
         if counts && path.is_file() && !skip(&path) && name != upgrade::TRIAL {
             files.push(path);
         }
@@ -220,6 +238,20 @@ pub(crate) fn stack_files(dir: &Path) -> Result<Vec<PathBuf>> {
         .into_iter()
         .filter_map(|p| p.strip_prefix(dir).ok().map(Path::to_owned))
         .collect())
+}
+
+/// The images in the text of a compose file, as far as they can be read without compose.
+pub fn images(compose: &str, env: &BTreeMap<String, String>) -> Vec<String> {
+    compose
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("image:"))
+        .map(|i| i.trim().trim_matches(['"', '\'']))
+        .filter_map(|image| match image {
+            "${HARMONY_IMAGE:?}" => env.get("HARMONY_IMAGE").cloned(),
+            i if i.contains('$') => None,
+            i => Some(i.to_owned()),
+        })
+        .collect()
 }
 
 pub(crate) const STACK_DIRS: [&str; 2] = ["config", "proxy"];
@@ -247,6 +279,23 @@ pub(crate) fn stamp_of(seconds: u64) -> String {
         time / 60 % 60,
         time % 60
     )
+}
+
+/// For compose, a variable of the shell wins over `.env` and over the folder. Only the files count.
+pub fn only_the_files_count(command: &mut Command) {
+    let ours = secrets::ALL.iter().map(|k| k.key);
+    let compose = [
+        "COMPOSE_FILE",
+        "COMPOSE_PROJECT_NAME",
+        "COMPOSE_PROFILES",
+        "COMPOSE_ENV_FILES",
+        "COMPOSE_PATH_SEPARATOR",
+        "COMPOSE_DISABLE_ENV_FILE",
+        render::STACK_DIR,
+    ];
+    for key in render::SETTINGS.into_iter().chain(ours).chain(compose) {
+        command.env_remove(key);
+    }
 }
 
 /// `1.5 GB`

@@ -23,8 +23,8 @@ ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 serde_json = "1"
-# Free disk space, and stopping the programs we started.
-rustix = { version = "1", features = ["fs", "process"] }
+# Free disk space, stopping the programs we started, and a question that Ctrl-C ends.
+rustix = { version = "1", features = ["event", "fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 similar = "2"
@@ -40,7 +40,6 @@ tempfile = "3"
 [profile.release]
 lto = true
 strip = true
-panic = "abort"
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -5,11 +5,12 @@
 //! running meanwhile.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use super::archive::{self, Image, Manifest, Writer};
 use super::engine::{Container, Engine};
-use super::{Context, Service, Stack, size, stack_files, stamp};
+use super::{Context, STACK_DIRS, Service, Stack, exchange, size, stack_files, stamp, unfinished};
 use crate::{Error, Result, apply, io_error};
 
 /// Where backups go in the stack's folder.
@@ -31,6 +32,8 @@ pub struct Backup {
     pub manifest: Manifest,
     /// Older backups that `keep` removed.
     pub removed: Vec<PathBuf>,
+    /// What to know about it, for example what is not in it.
+    pub notes: Vec<String>,
 }
 
 /// A copy of a folder in which somebody may be writing. Pocket ID's database (SQLite) is right
@@ -68,7 +71,20 @@ pub fn make(cx: &Context, dir: &Path, options: &Options) -> Result<Backup> {
         return Err(Error("--keep has to leave at least one backup.".into()));
     }
     let _lock = apply::lock_folder(dir)?;
-    make_held(cx, &stack, options).map_err(|e| match cx.check_cancel() {
+    unfinished::refuse(cx, dir)?;
+    let made = make_held(cx, &stack, options).map(|mut made| {
+        if let Ok((engine, _)) = stack.engine(cx) {
+            let left = exchange::left_overs(&engine, dir, &stack.project);
+            if !left.is_empty() {
+                made.notes.push(format!(
+                    "A restore that was cut off left copies that nobody needs. To remove them:\n  {}",
+                    left.join("\n  ")
+                ));
+            }
+        }
+        made
+    });
+    made.map_err(|e| match cx.check_cancel() {
         Err(_) => Error("Stopped. No backup was made.".into()),
         Ok(()) => e,
     })
@@ -98,6 +114,7 @@ pub(crate) fn make_held(cx: &Context, stack: &Stack, options: &Options) -> Resul
             stack.how_to_start(&engine)
         )));
     }
+    let mut notes = check_places(&engine, stack, harmony, pocket_id)?;
     let image = |c: &Container| image_of(&engine, stack, c);
     let mut manifest = Manifest {
         format: 1,
@@ -127,20 +144,10 @@ pub(crate) fn make_held(cx: &Context, stack: &Stack, options: &Options) -> Resul
         (harmony, HARMONY_DATA, archive::HARMONY, STREAM),
         (pocket_id, POCKET_ID_DATA, archive::POCKET_ID, COPY),
     ];
-    let mut sizes = Vec::new();
-    for (container, path, _, _) in data {
-        let from = ["--volumes-from".to_owned(), format!("{}:ro", container.id)];
-        let size = engine
-            .script(
-                &manifest.postgres.exact,
-                &from,
-                "du -sb \"$1\" | cut -f1",
-                &[path],
-            )
-            .on(&engine)
-            .output()?;
-        sizes.push(size.trim().parse::<u64>().unwrap_or(0));
-    }
+    let sizes = data
+        .iter()
+        .map(|(c, path, ..)| data_size(&engine, &manifest.postgres.exact, c, path))
+        .collect::<Result<Vec<_>>>()?;
     let needed = manifest.database_size + sizes.iter().sum::<u64>();
     let free = rustix::fs::statvfs(&folder)
         .map(|s| s.f_bavail * s.f_frsize)
@@ -165,7 +172,19 @@ pub(crate) fn make_held(cx: &Context, stack: &Stack, options: &Options) -> Resul
                 path.display()
             ))
         })?;
-        writer.file(cx, &format!("{}{}", archive::FILES, file.display()), &text)?;
+        let mode = fs::metadata(&path)
+            .map_err(|e| io_error("look at", &path, &e))?
+            .permissions()
+            .mode();
+        let name = format!("{}{}", archive::FILES, file.display());
+        writer.file(cx, &name, &text, mode & 0o777)?;
+    }
+    let others = other_files(&stack.dir)?;
+    if !others.is_empty() {
+        notes.push(format!(
+            "Not in the backup, because harmony-deploy does not know them: {}.",
+            others.join(", ")
+        ));
     }
     cx.step("Copying the database");
     writer.stream(cx, archive::DATABASE, manifest.database_size, |out| {
@@ -199,7 +218,14 @@ pub(crate) fn make_held(cx: &Context, stack: &Stack, options: &Options) -> Resul
     if schema != manifest.schema {
         manifest.schema = manifest.schema.max(schema);
     }
-    let (path, manifest) = writer.finish(cx, manifest)?;
+    if manifest.schema == 0 {
+        return Err(Error(
+            "The database is empty: Harmony has not made anything in it yet. No backup was made."
+                .into(),
+        ));
+    }
+    let (path, manifest, not_given) = writer.finish(cx, manifest)?;
+    notes.extend(not_given.map(|e| format!("The backup belongs to root: {e}")));
     // The checksums say it is what pg_dump wrote; this, that all of it can be read.
     let readable = archive::read_part(cx, &path, archive::DATABASE, |dump| {
         engine
@@ -215,7 +241,17 @@ pub(crate) fn make_held(cx: &Context, stack: &Stack, options: &Options) -> Resul
         )));
     }
     let removed = match options.keep {
-        Some(keep) => archive::thin_out(&folder, &manifest, keep)?,
+        Some(keep) => {
+            let (removed, later) = archive::thin_out(&path, &manifest, keep)?;
+            notes.extend(later.iter().map(|p| {
+                format!(
+                    "{} has a later date than this backup, so --keep does not count or remove it. \
+                     Was the clock wrong?",
+                    p.display()
+                )
+            }));
+            removed
+        }
         None => Vec::new(),
     };
     Ok(Backup {
@@ -223,7 +259,164 @@ pub(crate) fn make_held(cx: &Context, stack: &Stack, options: &Options) -> Resul
         path,
         manifest,
         removed,
+        notes,
     })
+}
+
+/// Settings of the administrator can put the data somewhere else than where it is copied from.
+/// What a server cannot be without is an error, and the rest comes back as notes.
+fn check_places(
+    engine: &Engine,
+    stack: &Stack,
+    harmony: &Container,
+    pocket_id: &Container,
+) -> Result<Vec<String>> {
+    let missing = |what: &str, setting: &str| {
+        Error(format!(
+            "{what} is not where harmony-deploy looks, because of {setting}. It would not be in the \
+             backup, so none was made.\nTake that setting out of your compose file, or make backups \
+             yourself."
+        ))
+    };
+    let mut notes = Vec::new();
+    // On a network shared with a proxy it has the project in its name.
+    let databases = ["postgres".to_owned(), format!("{}-postgres", stack.project)]
+        .map(|host| format!("@{host}:5432/harmony"));
+    for variable in engine.variables(&harmony.id)? {
+        let Some((key, value)) = variable.split_once('=') else {
+            continue;
+        };
+        match key {
+            "HARMONY_DATA_DIR" if value.trim_end_matches('/') != HARMONY_DATA => {
+                return Err(missing("Harmony's data", key));
+            }
+            "HARMONY_SERVER_KEY_FILE" if value != format!("{HARMONY_DATA}/server-key.pem") => {
+                return Err(missing("The server's key", key));
+            }
+            "HARMONY_DATABASE_URL" if !databases.iter().any(|d| value.contains(d)) => {
+                return Err(missing("The database", key));
+            }
+            "HARMONY_CHAT_STORAGE_DIR" if !Path::new(value).starts_with(HARMONY_DATA) => {
+                notes.push(format!(
+                    "The uploads are NOT in the backup: {key} puts them in {value}. Copy them \
+                     yourself."
+                ));
+            }
+            _ => {}
+        }
+    }
+    for variable in engine.variables(&pocket_id.id)? {
+        let Some((key, value)) = variable.split_once('=') else {
+            continue;
+        };
+        let place = value.trim_start_matches("file:");
+        let place = place.split('?').next().unwrap_or(place);
+        let usual = ["data/pocket-id.db", "/app/data/pocket-id.db"];
+        let elsewhere = match key {
+            "DB_PROVIDER" => value != "sqlite",
+            "DB_CONNECTION_STRING" | "SQLITE_DB_PATH" | "POSTGRES_CONNECTION_STRING" => {
+                !usual.contains(&place)
+            }
+            _ => false,
+        };
+        if elsewhere && !value.is_empty() {
+            return Err(missing("Pocket ID's database", key));
+        }
+    }
+    Ok(notes)
+}
+
+/// Files and folders next to the stack's that a backup leaves out.
+fn other_files(dir: &Path) -> Result<Vec<String>> {
+    let ours = stack_files(dir)?;
+    let known = |name: &str| {
+        ["data", FOLDER, unfinished::FILE].contains(&name)
+            || ours.iter().any(|f| f.starts_with(name))
+            || [".new", ".log", apply::UNFINISHED]
+                .iter()
+                .any(|e| name.ends_with(e))
+            || ["before-restore-", "restored-", ".harmony-"]
+                .iter()
+                .any(|s| name.starts_with(s))
+            || STACK_DIRS.contains(&name)
+    };
+    let mut others: Vec<_> = fs::read_dir(dir)
+        .map_err(|e| io_error("read", dir, &e))?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| !known(name))
+        .collect();
+    others.sort();
+    Ok(others)
+}
+
+fn data_size(engine: &Engine, tools: &str, container: &Container, path: &str) -> Result<u64> {
+    let from = ["--volumes-from".to_owned(), format!("{}:ro", container.id)];
+    let script = "du -sb \"$1\" | cut -f1";
+    let size = engine
+        .script(tools, &from, script, &[path])
+        .on(engine)
+        .output()?;
+    Ok(size.trim().parse().unwrap_or(0))
+}
+
+/// For an upgrade: room for the backup, and then for the way back.
+pub(crate) fn check_room(
+    cx: &Context,
+    stack: &Stack,
+    containers: &[Container],
+    engine: &Engine,
+) -> Result<()> {
+    cx.step("Looking for room for the backup and the way back");
+    let missing = || Error("The server is not running. Nothing was changed.".into());
+    let find = |what| stack.container(containers, what).ok_or_else(missing);
+    let postgres = find(Service::Postgres)?;
+    let tools = image_of(engine, stack, postgres)?.exact;
+    let database = number(engine, postgres, "SELECT pg_database_size('harmony')")?;
+    let uploads = data_size(engine, &tools, find(Service::Harmony)?, HARMONY_DATA)?;
+    let pocket_id = data_size(engine, &tools, find(Service::PocketId)?, POCKET_ID_DATA)?;
+    let from = ["--volumes-from".to_owned(), format!("{}:ro", postgres.id)];
+    let df = "df --output=size,avail -B1 \"$1\" | tail -1";
+    let at = "/var/lib/postgresql/data";
+    let answer = engine
+        .script(&tools, &from, df, &[at])
+        .on(engine)
+        .output()?;
+    let data: Vec<u64> = answer
+        .split_whitespace()
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    let [data_all, data_free] = data[..] else {
+        return Err(Error(format!(
+            "Could not find out how much room there is for the data. Nothing was changed.\n{answer}"
+        )));
+    };
+    let folder = &stack.dir;
+    let disk = rustix::fs::statvfs(folder).map_err(|e| io_error("look at", folder, &e.into()))?;
+    let (all, free) = (disk.f_blocks * disk.f_frsize, disk.f_bavail * disk.f_frsize);
+    let backup = database + uploads + pocket_id + 32_000_000;
+    let back = super::restore::room(stack.storage, database, database + pocket_id);
+    // The same size and nearly the same room: that is one disk.
+    let one = all == data_all && free.abs_diff(data_free) < all / 100;
+    let checks = if one {
+        vec![(backup + back, free.min(data_free), "")]
+    } else {
+        vec![
+            (backup, free, " where the backup goes"),
+            (back, data_free, " where the data is"),
+        ]
+    };
+    for (needed, free, place) in checks {
+        if free < needed {
+            return Err(Error(format!(
+                "An upgrade needs up to {} of space{place}, for the backup and for the way back if the \
+                 new version does not start. There is {}. Nothing was changed.\nMake room first.",
+                size(needed),
+                size(free)
+            )));
+        }
+    }
+    Ok(())
 }
 
 const SCHEMA: &str = "SELECT COALESCE(max(version), 0) FROM _sqlx_migrations";
@@ -306,6 +499,10 @@ pub(crate) fn exact(engine: &Engine, name: &str, id: &str) -> Result<String> {
     } else {
         format!("sha256:{id}")
     };
+    // A running image can be gone from the list, when its tag got another one.
+    if !engine.has_image(&id) {
+        return Ok(id);
+    }
     let digests = engine.ask(&[
         "image",
         "inspect",

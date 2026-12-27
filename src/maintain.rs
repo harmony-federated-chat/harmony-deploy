@@ -5,12 +5,17 @@
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use clap::Args;
-use harmony_deploy::ops::{Context, Progress, backup, restore, size, upgrade};
-use harmony_deploy::{Error, Result};
+use harmony_deploy::ops::unfinished::{self, Unfinished, Way};
+use harmony_deploy::ops::{Context, Progress, backup, is_podman, restore, size, upgrade};
+use harmony_deploy::plan::Firewall;
+use harmony_deploy::{Error, Result, report};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::Errno;
 
 #[derive(Args)]
 pub struct Common {
@@ -50,6 +55,9 @@ pub struct Restore {
     /// Start the server afterwards. One that was running is started again in any case
     #[arg(long)]
     up: bool,
+    /// For a proxy on another machine: the firewall rules are in place, so start without asking
+    #[arg(long)]
+    firewall_ready: bool,
     /// Another image for Harmony than the one in the backup
     #[arg(long)]
     image: Option<String>,
@@ -69,6 +77,25 @@ pub struct Upgrade {
     /// Do not ask
     #[arg(long, short)]
     yes: bool,
+    /// For a proxy on another machine: the new firewall rules are in place, so do not ask
+    #[arg(long)]
+    firewall_ready: bool,
+    #[command(flatten)]
+    patience: Patience,
+}
+
+/// Finishes a restore or an upgrade that was cut off, for example by a power cut, or goes back to
+/// what was there before. Without one of the two it says what each would do, and asks.
+#[derive(Args)]
+pub struct Recover {
+    #[command(flatten)]
+    common: Common,
+    /// Bring it to its end
+    #[arg(long, conflicts_with = "back")]
+    finish: bool,
+    /// Go back to what was there before
+    #[arg(long)]
+    back: bool,
     #[command(flatten)]
     patience: Patience,
 }
@@ -86,9 +113,64 @@ impl Patience {
     }
 }
 
-static CANCEL: AtomicBool = AtomicBool::new(false);
+pub static CANCEL: AtomicBool = AtomicBool::new(false);
 
-/// Runs `work` in the stack's folder. Ctrl-C and a stop from cron or systemd end it cleanly.
+/// From here on Ctrl-C, a stop from cron or systemd and a terminal that goes away only set
+/// [`CANCEL`]: whoever does the work stops where nothing is half done.
+pub fn listen() -> Result<()> {
+    static ONCE: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+    let begun = ONCE.get_or_init(|| {
+        ctrlc::set_handler(|| CANCEL.store(true, Ordering::Relaxed)).map_err(|e| e.to_string())?;
+        std::thread::spawn(|| {
+            while !CANCEL.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if !ASKING.load(Ordering::Relaxed) {
+                let text = "Stopping. Wait until everything is in order again.";
+                let _ = writeln!(std::io::stderr(), "\n{text}");
+            }
+        });
+        Ok(())
+    });
+    begun
+        .clone()
+        .map_err(|e| Error(format!("Could not listen for Ctrl-C: {e}")))
+}
+
+/// While a question is open, nothing has been changed and there is nothing to wait for.
+static ASKING: AtomicBool = AtomicBool::new(false);
+
+/// Asks, and waits for a line or for Ctrl-C.
+pub fn read_answer(question: &str) -> Result<String> {
+    let mut out = std::io::stdout();
+    let _ = out
+        .write_all(question.as_bytes())
+        .and_then(|()| out.flush());
+    let failed = |e: std::io::Error| Error(format!("Could not read your answer: {e}"));
+    ASKING.store(true, Ordering::Relaxed);
+    let stdin = std::io::stdin();
+    let limit = Timespec {
+        tv_sec: 0,
+        tv_nsec: 100_000_000,
+    };
+    loop {
+        if CANCEL.load(Ordering::Relaxed) {
+            return Err(Error("\nStopped. Nothing was changed.".into()));
+        }
+        let ready = poll(&mut [PollFd::new(&stdin, PollFlags::IN)], Some(&limit));
+        match ready {
+            Ok(0) | Err(Errno::INTR) => {}
+            Ok(_) => break,
+            Err(e) => return Err(failed(e.into())),
+        }
+    }
+    let mut line = String::new();
+    stdin.read_line(&mut line).map_err(failed)?;
+    ASKING.store(false, Ordering::Relaxed);
+    Ok(line)
+}
+
+/// Runs `work` in the stack's folder.
 fn with<T>(
     common: &Common,
     patience: Duration,
@@ -106,17 +188,13 @@ fn with<T>(
         .clone()
         .unwrap_or_else(|| crate::default_dir(Path::new("/opt")));
     let dir = std::path::absolute(&dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
-    let handler = ctrlc::set_handler(|| {
-        if !CANCEL.swap(true, Ordering::Relaxed) {
-            eprintln!("\nStopping. Wait until everything is in order again.");
-        }
-    });
-    handler.map_err(|e| Error(format!("Could not listen for Ctrl-C: {e}")))?;
+    listen()?;
     let screen = std::io::stderr().is_terminal();
     let progress = |p: Progress<'_>| match p {
-        Progress::Step(text) => println!("{text}"),
+        Progress::Step(text) => say!("{text}"),
         Progress::Bytes { done, about } if screen => {
-            eprint!("\r  {} of about {}    \r", size(done), size(about));
+            let (done, about) = (size(done), size(about));
+            let _ = write!(std::io::stderr(), "\r  {done} of about {about}    \r");
         }
         Progress::Bytes { .. } => {}
     };
@@ -129,40 +207,132 @@ fn with<T>(
     work(&cx, &dir)
 }
 
+pub fn recover(args: Recover) -> Result<()> {
+    with(&args.common, args.patience.get(), |cx, dir| {
+        let way = match (args.finish, args.back) {
+            (true, _) => Way::Finish,
+            (_, true) => Way::Back,
+            _ => match unfinished::find(cx, dir)? {
+                Some(u) => ask_way(&u, dir)?,
+                None => {
+                    say!("Nothing is cut off in {}.", dir.display());
+                    return Ok(());
+                }
+            },
+        };
+        say!("{}", unfinished::recover(cx, dir, way)?);
+        Ok(())
+    })
+}
+
+fn ask_way(u: &Unfinished, dir: &Path) -> Result<Way> {
+    if !std::io::stdin().is_terminal() {
+        return Err(u.error(dir));
+    }
+    let c = u.choice();
+    say!("In {}, {}.", dir.display(), c.what);
+    let mut words = Vec::new();
+    for (word, does) in [("finish", c.finish), ("back", c.back)] {
+        if let Some(does) = does {
+            say!("  {word}: {does}.");
+            words.push(word);
+        }
+    }
+    let typed = read_answer(&format!("Type {} [nothing]: ", words.join(" or ")))?;
+    match typed.trim() {
+        "finish" if words.contains(&"finish") => Ok(Way::Finish),
+        "back" if words.contains(&"back") => Ok(Way::Back),
+        _ => Err(Error("Nothing was changed.".into())),
+    }
+}
+
+/// Before anything else in a folder where a run was cut off: finish that or go back, and then
+/// run again. `may_start`: only a start is missing, and that is what the caller does.
+fn settle(cx: &Context, dir: &Path, may_start: bool) -> Result<()> {
+    let Some(u) = unfinished::find(cx, dir)? else {
+        return Ok(());
+    };
+    if may_start && u.only_start() {
+        return Ok(());
+    }
+    let way = ask_way(&u, dir)?;
+    say!("{}", unfinished::recover(cx, dir, way)?);
+    Err(Error(
+        "That is settled now. Run your command again if you still want it.".into(),
+    ))
+}
+
+/// For `init`, see [`settle`].
+pub fn settle_for_init(dir: &Path, engine: Option<&str>) -> Result<()> {
+    let cx = Context {
+        engine,
+        cancel: &CANCEL,
+        progress: &|p| {
+            if let Progress::Step(text) = p {
+                say!("{text}");
+            }
+        },
+        patience: Duration::from_secs(900),
+    };
+    settle(&cx, dir, true)
+}
+
+/// After `init` has started the server: that was the last step. It says where the copies are.
+pub fn started(dir: &Path, engine: &str) {
+    let cx = Context {
+        engine: Some(engine),
+        cancel: &CANCEL,
+        progress: &|p| {
+            if let Progress::Step(text) = p {
+                say!("{text}");
+            }
+        },
+        patience: Duration::ZERO,
+    };
+    let _ = unfinished::find(&cx, dir);
+}
+
 pub fn backup(args: Backup) -> Result<()> {
     let options = backup::Options {
         to: args.to,
         keep: args.keep.map(|k| k as usize),
     };
     let made = with(&args.common, Duration::ZERO, |cx, dir| {
+        settle(cx, dir, false)?;
         backup::make(cx, dir, &options)
     })?;
-    println!(
+    say!(
         "Backup made: {} ({})\n\
          It holds all secrets of the server: whoever has the file has the server. Keep a copy on \
          another machine.",
         made.path.display(),
         size(made.size)
     );
+    for note in &made.notes {
+        say!("Note: {note}");
+    }
     for old in &made.removed {
-        println!("Removed the older {}", old.display());
+        say!("Removed the older {}", old.display());
     }
     Ok(())
 }
 
 pub fn restore(args: Restore) -> Result<()> {
-    let options = restore::Options {
+    let mut options = restore::Options {
         up: args.up,
+        firewall_ready: args.firewall_ready,
         image: args.image,
     };
     let done = with(&args.common, args.patience.get(), |cx, dir| {
+        settle(cx, dir, false)?;
         let prepared = restore::prepare(cx, &args.file, dir)?;
-        println!(
+        say!(
             "The backup is complete: {}, made {}.",
-            prepared.manifest.domain, prepared.manifest.made
+            prepared.manifest.domain,
+            prepared.manifest.made
         );
         if let Some(there) = &prepared.present {
-            println!(
+            say!(
                 "\nIn {} is already a server: {}. The backup takes its place. What is there now, \
                  also everything written since the backup, is moved aside and not deleted.{}",
                 dir.display(),
@@ -190,32 +360,48 @@ pub fn restore(args: Restore) -> Result<()> {
                 )));
             }
         }
+        let will_start = options.up || prepared.present.as_ref().is_some_and(|p| p.running);
+        if let Some(f) = &prepared.firewall {
+            let podman = is_podman(cx, &prepared.manifest.project);
+            if !will_start {
+                say!("\n{}", report::firewall(f, podman));
+            } else if !options.firewall_ready {
+                options.firewall_ready = rules_are_there(f, podman)?;
+            }
+        }
+        if let Some(ip) = prepared.listen_missing.filter(|_| !will_start) {
+            say!(
+                "This machine does not have the address {ip} that the server listens on. Before the \
+                 start, give another one:\n  harmony-deploy init --dir {} --listen <address>",
+                dir.display()
+            );
+        }
         restore::run(cx, &prepared, &options).map(|r| (r, dir.to_owned()))
     });
     let (done, dir) = done?;
-    println!("Restored in {}.", dir.display());
+    say!("Restored in {}.", dir.display());
     for note in &done.notes {
-        println!("Note: {note}");
+        say!("Note: {note}");
     }
     if let Some(file) = &done.how_to_go_back {
-        println!("What was there before is in:");
+        say!("What was there before is in:");
         for place in &done.aside {
-            println!("  {place}");
+            say!("  {place}");
         }
-        println!(
+        say!(
             "How to go back to it is in {}. When you do not need it any more, remove it with:",
             file.display()
         );
         for command in &done.remove {
-            println!("  {command}");
+            say!("  {command}");
         }
     }
     if done.started {
-        println!("The server is running.");
+        say!("The server is running.");
     } else {
-        println!("To start it:\n{}", done.start);
+        say!("To start it:\n{}", done.start);
     }
-    println!(
+    say!(
         "On another machine, or with another address: change the DNS records, and tell voice the new \
          address with\n  harmony-deploy init --dir {} --public-ips <address> --up",
         dir.display()
@@ -223,37 +409,50 @@ pub fn restore(args: Restore) -> Result<()> {
     Ok(())
 }
 
+/// Shows the rules for a proxy on another machine, and asks.
+fn rules_are_there(f: &Firewall, podman: bool) -> Result<bool> {
+    say!("\n{}", report::firewall(f, podman));
+    let typed = ask(
+        "Are these rules in place? [y/N] ",
+        "When these rules are in place, run again with --firewall-ready.",
+    )?;
+    if matches!(typed.trim().to_lowercase().as_str(), "y" | "yes") {
+        return Ok(true);
+    }
+    Err(Error(
+        "Nothing was changed. When the rules are in place, run again with --firewall-ready.".into(),
+    ))
+}
+
 fn ask(question: &str, without: &str) -> Result<String> {
     if !std::io::stdin().is_terminal() {
         return Err(Error(format!("Nothing was changed. {without}")));
     }
-    print!("{question}");
-    let _ = std::io::stdout().flush();
-    let mut line = String::new();
-    std::io::stdin()
-        .read_line(&mut line)
-        .map_err(|e| Error(format!("Could not read your answer: {e}")))?;
-    Ok(line)
+    read_answer(question)
 }
 
 pub fn upgrade(args: Upgrade) -> Result<()> {
     with(&args.common, args.patience.get(), |cx, dir| {
-        let offer = upgrade::check(cx, dir, args.image.as_deref())?;
-        println!(
+        settle(cx, dir, false)?;
+        let mut offer = upgrade::check(cx, dir, args.image.as_deref())?;
+        say!(
             "From {} ({})\nto   {} ({})",
-            offer.from.image, offer.from.about, offer.to.image, offer.to.about
+            offer.from.image,
+            offer.from.about,
+            offer.to.image,
+            offer.to.about
         );
         if offer.up_to_date {
             upgrade::run(cx, &offer)?;
-            println!("This is the version that is running. There is nothing to upgrade.");
+            say!("This is the version that is running. There is nothing to upgrade.");
             return Ok(());
         }
         let files = offer.changed_files();
         if !files.is_empty() {
-            println!("Files that change: {}", files.join(", "));
+            say!("Files that change: {}", files.join(", "));
         }
         if !args.yes {
-            println!(
+            say!(
                 "\nThe server is away while it makes a backup and starts the new version: usually a \
                  minute or two, longer with much data."
             );
@@ -265,10 +464,14 @@ pub fn upgrade(args: Upgrade) -> Result<()> {
                 return Err(Error("Nothing was changed.".into()));
             }
         }
+        if let Some(f) = offer.plan.firewall.as_ref().filter(|f| f.changed) {
+            offer.firewall_ready =
+                args.firewall_ready || rules_are_there(f, is_podman(cx, &offer.stack.project))?;
+        }
         let done = upgrade::run(cx, &offer)?;
-        println!("The new version is running.");
+        say!("The new version is running.");
         if let Some(backup) = done.backup {
-            println!(
+            say!(
                 "The backup from before is {}. Going back to it loses everything written since.",
                 backup.display()
             );

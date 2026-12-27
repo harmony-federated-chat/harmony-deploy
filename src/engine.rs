@@ -4,12 +4,18 @@
 //! `--up`: runs docker or podman.
 
 use std::fs;
+use std::io::{IsTerminal, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use harmony_deploy::plan::Plan;
 use harmony_deploy::{Error, Result, env_file, render};
+use rustix::process::{Pid, Signal, kill_process_group};
+
+use crate::maintain::CANCEL;
 
 pub struct Engine {
     program: String,
@@ -87,20 +93,26 @@ impl Engine {
             // Compose cannot change a network that containers with other names are still on.
             if self.has_other_names(plan)? {
                 self.check_new_version(dir).map_err(still_running)?;
-                self.compose(dir, &["down", "--remove-orphans"])?;
+                return self.replace(dir, &["up", "-d", "--remove-orphans"]);
             }
-            return self.compose(dir, &["up", "-d", "--remove-orphans"]);
+            return self.compose(dir, &["up", "-d", "--remove-orphans"], true);
         }
         if self.is_older_than_files(plan)? {
             self.check_new_version(dir).map_err(still_running)?;
-            self.compose(dir, &["down", "--remove-orphans"])?;
+            return self.replace(dir, &["up", "-d"]);
         }
-        self.compose(dir, &["up", "-d"])
+        self.compose(dir, &["up", "-d"], true)
+    }
+
+    /// Between the two the server is away, so nothing stops them.
+    fn replace(&self, dir: &Path, up: &[&str]) -> Result<()> {
+        self.compose(dir, &["down", "--remove-orphans"], false)?;
+        self.compose(dir, up, false)
     }
 
     /// What can be known before the server is stopped.
     fn check_new_version(&self, dir: &Path) -> Result<()> {
-        self.compose(dir, &["config", "-q"])?;
+        self.compose(dir, &["config", "-q"], true)?;
         for image in images(dir) {
             let mut there = if self.is_podman() {
                 self.command(&["image", "exists", &image])
@@ -108,9 +120,10 @@ impl Engine {
                 self.command(&["image", "inspect", &image])
             };
             there.command.stdout(Stdio::null()).stderr(Stdio::null());
-            if !there.status()?.success() {
-                println!("Fetching {image}");
-                if !self.command(&["pull", &image]).status()?.success() {
+            let there = there.command.status().map_err(|e| there.error(&e))?;
+            if !there.success() {
+                say!("Fetching {image}");
+                if !self.command(&["pull", &image]).status(true)?.success() {
                     return Err(Error(format!("Could not fetch {image}.")));
                 }
             }
@@ -177,6 +190,7 @@ impl Engine {
     fn command(&self, args: &[&str]) -> Run {
         let mut command = Command::new(&self.program);
         command.args(args);
+        harmony_deploy::ops::only_the_files_count(&mut command);
         Run {
             command,
             program: self.program.clone(),
@@ -197,11 +211,12 @@ impl Engine {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
-    fn compose(&self, dir: &Path, args: &[&str]) -> Result<()> {
-        println!("Running: {} compose {}", self.program, args.join(" "));
+    /// `can_stop`: whether Ctrl-C ends it.
+    fn compose(&self, dir: &Path, args: &[&str], can_stop: bool) -> Result<()> {
+        say!("Running: {} compose {}", self.program, args.join(" "));
         let mut run = self.command(&["compose"]);
         run.command.args(args).current_dir(dir);
-        if run.status()?.success() {
+        if run.status(can_stop)?.success() {
             Ok(())
         } else {
             Err(Error(format!(
@@ -224,8 +239,33 @@ struct Run {
 }
 
 impl Run {
-    fn status(&mut self) -> Result<std::process::ExitStatus> {
-        self.command.status().map_err(|e| self.error(&e))
+    /// Runs it in a group of its own: a terminal that goes away does not take it along, and an
+    /// output that is closed does not end it. Ctrl-C reaches it through us.
+    fn status(&mut self, can_stop: bool) -> Result<ExitStatus> {
+        self.command.process_group(0).stdin(Stdio::null());
+        let relay = !std::io::stdout().is_terminal() || !std::io::stderr().is_terminal();
+        if relay {
+            self.command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
+        let mut child = self.command.spawn().map_err(|e| self.error(&e))?;
+        let (out, err) = (child.stdout.take(), child.stderr.take());
+        std::thread::scope(|s| {
+            s.spawn(|| pass_on(out, std::io::stdout()));
+            s.spawn(|| pass_on(err, std::io::stderr()));
+            let mut told = false;
+            loop {
+                if let Some(status) = child.try_wait().map_err(|e| self.error(&e))? {
+                    return Ok(status);
+                }
+                if can_stop && !told && CANCEL.load(Ordering::Relaxed) {
+                    told = true;
+                    if let Some(pid) = Pid::from_raw(child.id().cast_signed()) {
+                        let _ = kill_process_group(pid, Signal::TERM);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
     }
 
     fn error(&self, e: &std::io::Error) -> Error {
@@ -236,21 +276,21 @@ impl Run {
     }
 }
 
+/// Reads all of it, also when nobody wants it any more.
+fn pass_on(from: Option<impl Read>, mut to: impl Write) {
+    let mut buffer = [0; 4096];
+    let Some(mut from) = from else { return };
+    while let Ok(n @ 1..) = from.read(&mut buffer) {
+        let _ = to.write_all(&buffer[..n]).and_then(|()| to.flush());
+    }
+}
+
 /// The images in the compose files, as far as they can be read without compose.
 fn images(dir: &Path) -> Vec<String> {
     let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_default();
     let env = env_file::parse(&read(render::ENV));
     let files = read(render::COMPOSE) + &read("compose.override.yaml");
-    files
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("image:"))
-        .map(|i| i.trim().trim_matches(['"', '\'']))
-        .filter_map(|image| match image {
-            "${HARMONY_IMAGE:?}" => env.get("HARMONY_IMAGE").cloned(),
-            i if i.contains('$') => None,
-            i => Some(i.to_owned()),
-        })
-        .collect()
+    harmony_deploy::ops::images(&files, &env)
 }
 
 /// When a file the stack is made from was last changed, in seconds since 1970.

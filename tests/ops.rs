@@ -4,6 +4,7 @@
 //! `backup`, `restore` and `upgrade` as an administrator runs them, with `engine.py` instead of
 //! docker. What a real engine does with them is in `scripts/smoke-backup.sh`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -42,11 +43,25 @@ impl Out {
 
 const MAIN: &str = "ghcr.io/harmony-federated-chat/harmony-server:main";
 
+/// What is in the server, apart from its files.
+const DATA: [(&str, &str); 4] = [
+    ("postgres/db", "7 hello"),
+    ("harmony/server-key.pem", "the key"),
+    ("pocket-id/pocket-id.db", "SQLite passkeys"),
+    ("pocket-id/pocket-id.db-wal", "newest passkey"),
+];
+
 impl Env {
     /// A server that runs, with something in it.
     fn new() -> Self {
+        Self::with(&[])
+    }
+    fn with(more: &[&str]) -> Self {
+        // The commands write the disk out again and again: the Makefile gives a place in memory.
+        let at = std::env::var_os("OPS_TEST_DIR");
+        let at = at.map_or_else(std::env::temp_dir, PathBuf::from);
         let e = Self {
-            tmp: TempDir::new().unwrap(),
+            tmp: TempDir::new_in(at).unwrap(),
         };
         fs::create_dir(e.fake()).unwrap();
         e.state(
@@ -56,23 +71,51 @@ impl Env {
         e.run(
             "init",
             &[
-                "--yes",
-                "--domain",
-                "example.org",
-                "--admin-email",
-                "a@example.org",
-                "--public-ips",
-                "203.0.113.10",
-            ],
+                &[
+                    "--yes",
+                    "--domain",
+                    "example.org",
+                    "--admin-email",
+                    "a@example.org",
+                    "--public-ips",
+                    "203.0.113.10",
+                ],
+                more,
+            ]
+            .concat(),
         )
         .good();
-        e.write("data/postgres/db", "7 hello");
-        e.write("data/harmony/server-key.pem", "the key");
-        e.write("data/pocket-id/pocket-id.db", "SQLite passkeys");
-        e.write("data/pocket-id/pocket-id.db-wal", "newest passkey");
+        if more.contains(&"volumes") {
+            e.state("storage", "volumes");
+        }
+        for (file, text) in DATA {
+            let path = e.data(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
         e.write("compose.override.yaml", "# mine\n");
         e.state("stack", e.dir().to_str().unwrap());
         e
+    }
+    /// A file of the data, in the folder or in the volume.
+    fn data(&self, file: &str) -> PathBuf {
+        let (store, file) = file.split_once('/').unwrap();
+        // The compose.yaml may be on its way.
+        if self.fake().join("storage").exists() {
+            let volume = format!("volumes/harmony_{store}-data");
+            return self.fake().join(volume).join(file);
+        }
+        self.dir().join("data").join(store).join(file)
+    }
+    fn is(&self, db: &str) -> bool {
+        DATA.iter().all(|(file, text)| {
+            let text = if *file == "postgres/db" { db } else { text };
+            fs::read_to_string(self.data(file)).is_ok_and(|t| t == text)
+        })
+    }
+    fn runs(&self) -> bool {
+        let read = |n: &str| fs::read_to_string(self.fake().join(n)).unwrap_or_default();
+        !read("stack").is_empty() && read("stopped").is_empty() && read("closed").is_empty()
     }
     fn fake(&self) -> PathBuf {
         self.tmp.path().join("fake")
@@ -104,7 +147,10 @@ impl Env {
         self.run_in(what, &self.dir(), args)
     }
     fn run_in(&self, what: &str, dir: &Path, args: &[&str]) -> Out {
-        let out = self.command(what, dir, args).output().unwrap();
+        self.shown(self.command(what, dir, args), what)
+    }
+    fn shown(&self, mut command: Command, what: &str) -> Out {
+        let out = command.output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned()
             + &String::from_utf8_lossy(&out.stderr);
         for key in [
@@ -281,7 +327,12 @@ fn keep_removes_only_own_backups() {
 /// Runs until the engine is asked for `at`, and then presses Ctrl-C.
 fn interrupted(e: &Env, at: &str, what: &str, args: &[&str]) -> Out {
     e.state("hangs", at);
-    let mut c = e.command(what, &e.dir(), args);
+    let out = pressed(e, at, e.command(what, &e.dir(), args));
+    e.state("hangs", "");
+    out
+}
+
+fn pressed(e: &Env, at: &str, mut c: Command) -> Out {
     let child = c
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -295,7 +346,6 @@ fn interrupted(e: &Env, at: &str, what: &str, args: &[&str]) -> Out {
         .status();
     assert!(kill.unwrap().success());
     let out = child.wait_with_output().unwrap();
-    e.state("hangs", "");
     Out {
         ok: out.status.success(),
         text: String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -323,6 +373,873 @@ fn ctrl_c_leaves_everything_in_order() {
     interrupted(&e, "pg_restore -U", "restore", &args).bad(&["Stopped", "is as it was"]);
     assert_eq!(e.read("data/postgres/db"), "7 later");
     assert_eq!(left_overs(&e.dir()), Vec::<PathBuf>::new());
+}
+
+/// Runs it in a terminal that goes away while the engine is asked for `at`, as when an SSH
+/// connection drops. The exit code, or the signal as a negative number.
+fn hung_up(e: &Env, at: &str, what: &str, args: &[&str]) -> i32 {
+    let _ = fs::remove_file(e.fake().join("log"));
+    e.state("slow", at);
+    let c = e.command(what, &e.dir(), args);
+    let script = "import os, pty, sys, time\n\
+        pid, terminal = pty.fork()\n\
+        if pid == 0: os.execv(sys.argv[3], sys.argv[3:])\n\
+        def asked():\n    \
+            try: return sys.argv[2] in open(sys.argv[1]).read()\n    \
+            except FileNotFoundError: return False\n\
+        end = time.time() + 60\n\
+        while not asked() and time.time() < end: time.sleep(0.02)\n\
+        os.close(terminal)\n\
+        print(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))\n";
+    let out = Command::new("python3")
+        .args(["-c", script])
+        .arg(e.fake().join("log"))
+        .arg(at)
+        .arg(c.get_program())
+        .args(c.get_args())
+        .env("FAKE", e.fake())
+        .output()
+        .unwrap();
+    e.state("slow", "");
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.trim().parse().unwrap_or_else(|_| panic!("{out:?}"))
+}
+
+#[test]
+fn a_terminal_that_goes_away_stops_nothing_halfway() {
+    let new = ["--yes", "--image", "x/new:2"];
+    for (at, what) in [
+        ("pg_dump", "backup"),
+        ("stop c", "upgrade"),
+        ("pg_dump", "upgrade"),
+        ("trial.yaml up", "upgrade"),
+    ] {
+        let e = Env::new();
+        let args = if what == "upgrade" { &new[..] } else { &[] };
+        assert_eq!(hung_up(&e, at, what, args), 1, "{what} at {at}");
+        has_server(&e.dir(), "7 hello");
+        assert!(!e.read(".env").contains("x/new"), "{what} at {at}");
+        let left = e.backups();
+        assert!(
+            !left
+                .iter()
+                .any(|p| p.to_string_lossy().contains("unfinished")),
+            "{left:?}"
+        );
+        let stopped = fs::read_to_string(e.fake().join("stopped")).unwrap_or_default();
+        assert_eq!(stopped, "", "{what} at {at}");
+        assert!(!e.dir().join(".harmony-deploy-trial.yaml").exists());
+    }
+    // From the exchange on, it goes on to the end.
+    for at in ["compose down", "compose up"] {
+        let e = Env::new();
+        let backup = e.backup();
+        e.write("data/postgres/db", "7 later");
+        let args = [backup.to_str().unwrap(), "--replace", "example.org"];
+        assert_eq!(hung_up(&e, at, "restore", &args), 0, "{at}");
+        has_server(&e.dir(), "7 hello");
+        assert!(e.fake().join("stack").exists(), "{at}: not started");
+    }
+}
+
+/// For compose the shell wins over `.env`: another version than the one shown would start.
+#[test]
+fn variables_of_the_shell_do_not_count() {
+    let e = Env::new();
+    let engine = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/engine.py");
+    for (what, args) in [
+        ("init", &["--yes", "--up", "--engine", engine][..]),
+        ("upgrade", &["--yes", "--image", "x/new:2"]),
+    ] {
+        let mut c = e.command(what, &e.dir(), args);
+        c.env("FAKE", e.fake());
+        c.env("HARMONY_IMAGE", "x/other:9");
+        c.env("COMPOSE_PROJECT_NAME", "other");
+        c.env("COMPOSE_FILE", "other.yaml");
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let got = fs::read_to_string(e.fake().join("shell")).unwrap();
+        assert_eq!(got, "", "{what}");
+    }
+}
+
+/// Where a run ends: killed at the n-th call of the engine, killed at the n-th step in the folder
+/// (a note, a file, a rename), or with a disk that is full from the n-th step on.
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    Call(usize),
+    Step(usize),
+    Full(usize),
+}
+
+impl Env {
+    fn cut(&self, what: &str, args: &[&str], cut: Cut) -> Out {
+        let mut c = self.command(what, &self.dir(), args);
+        match cut {
+            Cut::Call(n) => self.state("kill", &n.to_string()),
+            Cut::Step(n) => drop(c.env("HARMONY_DEPLOY_TEST_KILL", n.to_string())),
+            Cut::Full(n) => drop(c.env("HARMONY_DEPLOY_TEST_FULL", n.to_string())),
+        }
+        let out = self.shown(c, what);
+        self.state("kill", "");
+        out
+    }
+    fn note(&self) -> PathBuf {
+        self.dir().join(".harmony-deploy-unfinished")
+    }
+    /// Somebody runs `compose up -d`, and when a server opens, people write in it.
+    fn started_by_hand(&self, word: &str) -> bool {
+        let engine = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/engine.py");
+        let mut up = Command::new(engine);
+        up.args(["compose", "up", "-d"]).current_dir(self.dir());
+        let up = up.env("FAKE", self.fake()).output().unwrap();
+        assert!(!self.fake().join("empty-server").exists(), "empty: {up:?}");
+        if up.status.success() {
+            let db = fs::read_to_string(self.data("postgres/db")).unwrap();
+            fs::write(self.data("postgres/db"), db + word).unwrap();
+        }
+        up.status.success()
+    }
+    /// Every database there is, with the folder or the volume it is in.
+    fn databases(&self) -> Vec<(PathBuf, String)> {
+        let folders = files(&self.dir().join("data")).into_iter();
+        let all = folders.chain(files(&self.fake().join("volumes")));
+        all.filter_map(|p| Some((p.clone(), fs::read_to_string(p.join("db")).ok()?)))
+            .collect()
+    }
+    /// What is there, without what differs from run to run: most calls of the engine change
+    /// nothing, and being killed before or after one is the same.
+    fn looks(&self) -> String {
+        let mut left = vec![self.dir(), self.fake()];
+        let mut all = Vec::new();
+        while let Some(at) = left.pop() {
+            for path in files(&at) {
+                let name = path.strip_prefix(self.tmp.path()).unwrap();
+                let name = name.to_str().unwrap().to_owned();
+                if path.is_dir() {
+                    all.push(name);
+                    left.push(path);
+                } else if name.contains("/backups/") {
+                    all.push(name);
+                } else if !["fake/container-", "fake/log", "fake/kill", "fake/shell"]
+                    .iter()
+                    .any(|n| name.starts_with(n))
+                {
+                    let text = fs::read(&path).unwrap();
+                    // The version of the database counts.
+                    let text = String::from_utf8_lossy(&text).replace("7 ", "old ");
+                    all.push(name + "=" + &text);
+                }
+            }
+        }
+        all.sort();
+        let mut text = String::new();
+        for c in all.join("\n").chars() {
+            if !c.is_ascii_digit() {
+                text.push(c);
+            } else if !text.ends_with('0') {
+                text.push('0');
+            }
+        }
+        text
+    }
+    fn copy(&self, from: &str, to: &str) {
+        let (from, to) = (self.tmp.path().join(from), self.tmp.path().join(to));
+        let _ = fs::remove_dir_all(&to);
+        let done = Command::new("cp").arg("-a").arg(from).arg(to).status();
+        assert!(done.unwrap().success());
+    }
+}
+
+/// Cuts a run off everywhere, and each time finishes it and goes back. In between the server is
+/// started by hand and people write in it. What they wrote is in the server afterwards, or in a
+/// copy that the output names; and a server that opens has its data.
+fn cut_off_everywhere(storage: &str, what: &str) {
+    let e = Env::with(&["--storage", storage]);
+    let file = e.backup();
+    let (args, old, new): (Vec<&str>, _, _) = if what == "upgrade" {
+        (vec!["--yes", "--image", "x/new:2"], "7 hello", "9 hello")
+    } else {
+        fs::write(e.data("postgres/db"), "7 later").unwrap();
+        let args = vec![file.to_str().unwrap(), "--replace", "example.org"];
+        (args, "7 later", "7 hello")
+    };
+    e.state("log", "");
+    for part in ["harmony", "fake"] {
+        e.copy(part, &format!("start-{part}"));
+    }
+    let start = || {
+        for part in ["harmony", "fake"] {
+            e.copy(&format!("start-{part}"), part);
+        }
+    };
+    let mut seen = BTreeSet::new();
+    // Before the first note nothing is changed: a few calls are enough.
+    assert!(!e.cut(what, &args, Cut::Step(1)).ok);
+    let calm = e.log().lines().count();
+    let few = (1..=calm).step_by(9);
+    let mut points: Vec<_> = few.map(Cut::Call).collect();
+    points.push(Cut::Step(1));
+    points.push(Cut::Full(1));
+    for point in points {
+        start();
+        let out = e.cut(what, &args, point);
+        assert!(!out.ok && !e.note().exists(), "{point:?}\n{}", out.text);
+        assert!(e.is(old) && e.runs(), "{point:?}: not as it was");
+        assert!(!e.log().contains("compose down"), "{point:?}: was stopped");
+    }
+    for kind in [
+        (|n| Cut::Call(n)) as fn(usize) -> Cut,
+        |n| Cut::Step(n),
+        |n| Cut::Full(n),
+    ] {
+        let first = if matches!(kind(1), Cut::Call(_)) {
+            calm + 1
+        } else {
+            2
+        };
+        for n in first.. {
+            start();
+            let out = e.cut(what, &args, kind(n));
+            if out.ok {
+                assert!(n > first + 3, "{:?}", kind(n));
+                break;
+            }
+            if !seen.insert(e.looks()) {
+                continue;
+            }
+            for part in ["harmony", "fake"] {
+                e.copy(part, &format!("cut-{part}"));
+            }
+            for way in ["back", "finish", "broken"] {
+                if way == "broken" && what != "upgrade" {
+                    continue;
+                }
+                for part in ["harmony", "fake"] {
+                    e.copy(&format!("cut-{part}"), part);
+                }
+                let at = format!("{storage} {what} {:?}, {way}", kind(n));
+                settled(&e, &at, n, way, (old, new), out.text.clone(), what);
+            }
+        }
+    }
+}
+
+/// `n` only chooses what else happens.
+fn settled(e: &Env, at: &str, n: usize, way: &str, is: (&str, &str), said: String, what: &str) {
+    let mut said = said;
+    let mut words = Vec::new();
+    let mut by_hand = |word: &'static str| {
+        if e.started_by_hand(word) {
+            words.push(word);
+        }
+        let db = fs::read_to_string(e.data("postgres/db")).unwrap_or_default();
+        let known = |s: &str| db.starts_with(s) || db.is_empty();
+        assert!(!e.runs() || known(is.0) || known(is.1), "{at}: {db}");
+    };
+    by_hand(" +one");
+    if way == "broken" {
+        let images = fs::read_to_string(e.fake().join("images")).unwrap();
+        e.state("images", &images.replace(" 9\n", " broken\n"));
+    }
+    if n.is_multiple_of(3) {
+        // Another command, which may see that nothing is left to do.
+        said += &e.run("backup", &[]).text;
+    }
+    let wanted = if way == "broken" { "finish" } else { way };
+    // When only the other way is left, for example because it was on that already.
+    let offered = || {
+        let text = e.run("recover", &[]).text;
+        let other = if wanted == "back" { "finish" } else { "back" };
+        let is_offered = |to: &str| text.contains(&format!("recover --{to}"));
+        let to = if is_offered(other) && !is_offered(wanted) {
+            other
+        } else {
+            wanted
+        };
+        (format!("--{to}"), text)
+    };
+    let (mut to, text) = offered();
+    said += &text;
+    if e.note().exists() {
+        // That is cut off too, and they start it by hand again.
+        let cut = if n.is_multiple_of(2) {
+            Cut::Call(1 + n % 23)
+        } else {
+            Cut::Step(1 + n % 11)
+        };
+        said += &e.cut("recover", &[&to], cut).text;
+        by_hand(" +two");
+        let (next, text) = offered();
+        to = next;
+        said += &text;
+    }
+    for _ in 0..2 {
+        if !e.note().exists() {
+            said += &e.run("recover", &[&to]).bad(&["Nothing was cut off"]).text;
+            continue;
+        }
+        let out = e.run("recover", &[&to]);
+        said += &out.text;
+        if way == "broken" && !out.ok {
+            out.says(&["recover --back"]);
+            kept(e, at, &words, &said);
+            said += &e.run("recover", &["--back"]).good().text;
+        } else {
+            assert!(out.ok, "{at}:\n{said}");
+        }
+        assert!(!e.note().exists(), "{at}");
+    }
+    kept(e, at, &words, &said);
+    let db = fs::read_to_string(e.data("postgres/db")).unwrap();
+    if what == "restore" && !words.contains(&" +one") {
+        let wanted = if to == "--back" { is.0 } else { is.1 };
+        assert!(db.starts_with(wanted), "{at}: {db}\n{said}");
+    }
+    assert!(
+        e.runs() || !words.is_empty() && way == "broken",
+        "{at}: does not run\n{said}"
+    );
+    // The name of a backup is the second.
+    while e.run("backup", &[]).text.contains("there already") {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+fn kept(e: &Env, at: &str, words: &[&str], said: &str) {
+    let all = e.databases();
+    let server = e.data("postgres/db");
+    for word in words {
+        let found = all.iter().any(|(folder, db)| {
+            let name = folder.file_name().unwrap().to_str().unwrap();
+            db.contains(word) && (server.starts_with(folder) || said.contains(name))
+        });
+        assert!(
+            found,
+            "{at}: {word} is gone, or nobody says where it is\n{all:?}\n{said}"
+        );
+    }
+    // Never called unneeded.
+    for part in said.split("not needed").skip(1) {
+        for (folder, db) in &all {
+            let name = folder.file_name().unwrap().to_str().unwrap();
+            let named = part
+                .split("\n\n")
+                .next()
+                .unwrap()
+                .contains(&format!("{name}\n"));
+            let elsewhere = |w: &&&str| {
+                let mut others = all.iter().filter(|(f, _)| f != folder);
+                others.any(|(_, db)| db.contains(**w))
+            };
+            let only = words
+                .iter()
+                .filter(|w| db.contains(**w))
+                .any(|w| !elsewhere(&w));
+            assert!(!named || !only, "{at}: {name} is called unneeded\n{said}");
+        }
+    }
+}
+
+/// With folders, the unit test of the exchange kills it between the renames too.
+#[test]
+fn a_restore_cut_off_anywhere_loses_nothing() {
+    cut_off_everywhere("bind", "restore");
+}
+#[test]
+fn a_restore_into_volumes_cut_off_anywhere_loses_nothing() {
+    cut_off_everywhere("volumes", "restore");
+}
+#[test]
+fn an_upgrade_cut_off_anywhere_loses_nothing() {
+    cut_off_everywhere("bind", "upgrade");
+}
+#[test]
+fn an_upgrade_with_volumes_cut_off_anywhere_loses_nothing() {
+    cut_off_everywhere("volumes", "upgrade");
+}
+
+/// People wrote while the new version opened, and `recover --back` is cut off. Whatever notices that
+/// only the start was missing says where their messages are.
+fn cut_off_on_the_way_back(storage: &str) {
+    let e = Env::with(&["--storage", storage]);
+    e.state("fails-open", "yes");
+    e.run("upgrade", &["--yes", "--image", "x/new:2"])
+        .bad(&["recover --back"]);
+    e.state("fails-open", "");
+    fs::write(e.data("postgres/db"), "9 hello +one").unwrap();
+    for part in ["harmony", "fake"] {
+        e.copy(part, &format!("start-{part}"));
+    }
+    let mut seen = BTreeSet::new();
+    let mut settled = BTreeSet::new();
+    for kind in [(|n| Cut::Call(n)) as fn(usize) -> Cut, |n| Cut::Step(n)] {
+        for n in 1.. {
+            for part in ["harmony", "fake"] {
+                e.copy(&format!("start-{part}"), part);
+            }
+            if e.cut("recover", &["--back"], kind(n)).ok {
+                assert!(n > 10, "{n}");
+                break;
+            }
+            if !e.note().exists() || !seen.insert(e.looks()) {
+                continue;
+            }
+            for part in ["harmony", "fake"] {
+                e.copy(part, &format!("cut-{part}"));
+            }
+            for next in ["backup", "init"] {
+                for part in ["harmony", "fake"] {
+                    e.copy(&format!("cut-{part}"), part);
+                }
+                let at = format!("{storage} {:?}, {next}", kind(n));
+                let mut said = if next == "init" {
+                    // That starts it itself.
+                    let engine = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/engine.py");
+                    let args = ["--yes", "--up", "--engine", engine];
+                    let mut init = e.command("init", &e.dir(), &args);
+                    init.env("FAKE", e.fake());
+                    e.shown(init, "init").text
+                } else {
+                    e.started_by_hand(" +two");
+                    e.run(next, &[]).text
+                };
+                if e.note().exists() {
+                    // At first back, and once the backup is on its way, to the end of that.
+                    let offered = e.run("recover", &[]).text;
+                    let is_back = offered.contains("recover --back");
+                    let way = if is_back { "--back" } else { "--finish" };
+                    said += &e.run("recover", &[way]).good().text;
+                } else if e.read(".env").contains("x/new") {
+                    // The new version opened after all, with all they wrote.
+                } else {
+                    settled.insert(next);
+                    assert!(said.contains("HOW-TO-GO-BACK.txt"), "{at}:\n{said}");
+                }
+                assert!(e.runs(), "{at}:\n{said}");
+                kept(&e, &at, &["+one"], &said);
+            }
+        }
+    }
+    assert_eq!(settled.len(), 2, "{settled:?}");
+}
+#[test]
+fn a_way_back_cut_off_late_says_where_the_messages_are() {
+    cut_off_on_the_way_back("bind");
+}
+#[test]
+fn a_way_back_with_volumes_cut_off_late_says_where_the_messages_are() {
+    cut_off_on_the_way_back("volumes");
+}
+
+/// After the backup and before the new version is tried out.
+#[test]
+fn a_server_started_by_hand_during_the_upgrade_is_not_taken_back() {
+    let new = ["--yes", "--image", "x/new:2"];
+    for storage in ["bind", "volumes"] {
+        for by_hand in ["pg_restore", "pg_restore\nstop"] {
+            let at = format!("{storage} {by_hand:?}");
+            let e = Env::with(&["--storage", storage]);
+            let images = fs::read_to_string(e.fake().join("images")).unwrap();
+            e.state("images", &images.replace(" 9\n", " broken\n"));
+            e.state("by-hand", by_hand);
+            let out = e.run("upgrade", &new);
+            let out = out.bad(&["nothing was put back", "recover --back"]);
+            kept(&e, &at, &["+hand"], &out.text);
+            assert!(e.is("7 hello +hand"), "{at}");
+            let out = e.run("recover", &["--back"]).good();
+            kept(&e, &at, &["+hand"], &out.text);
+            assert!(e.is("7 hello") && e.runs(), "{at}");
+            // One that works has it.
+            let e = Env::with(&["--storage", storage]);
+            e.state("by-hand", by_hand);
+            e.run("upgrade", &new).good();
+            assert!(e.is("9 hello +hand") && e.runs(), "{at}");
+        }
+    }
+}
+
+/// A clock that was set back can give a name a second time.
+#[test]
+fn a_copy_is_never_written_over() {
+    for storage in ["bind", "volumes"] {
+        let e = Env::with(&["--storage", storage]);
+        let file = e.backup();
+        fs::write(e.data("postgres/db"), "7 later").unwrap();
+        // All the names of the next minutes.
+        let now = std::time::SystemTime::now();
+        let now = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let seconds: String = (now..now + 300).map(|s| format!("@{s}\n")).collect();
+        fs::write(e.tmp.path().join("seconds"), seconds).unwrap();
+        let stamps = Command::new("date")
+            .args(["-u", "+%Y-%m-%dT%H-%M-%SZ", "-f"])
+            .arg(e.tmp.path().join("seconds"))
+            .output()
+            .unwrap();
+        let stamps = String::from_utf8(stamps.stdout).unwrap();
+        assert_eq!(stamps.lines().count(), 300);
+        let real = e.data("postgres/db").parent().unwrap().to_owned();
+        let dash = if storage == "bind" { "." } else { "-" };
+        let old: Vec<_> = stamps
+            .lines()
+            .map(|s| PathBuf::from(format!("{}{dash}before-{s}", real.display())))
+            .collect();
+        for copy in &old {
+            fs::create_dir(copy).unwrap();
+            fs::write(copy.join("db"), "7 older").unwrap();
+        }
+        let args = [file.to_str().unwrap(), "--replace", "example.org"];
+        let out = e.run("restore", &args).good();
+        assert!(e.is("7 hello") && e.runs(), "{storage}");
+        for copy in &old {
+            let db = fs::read_to_string(copy.join("db")).unwrap();
+            assert_eq!(db, "7 older", "{}", copy.display());
+        }
+        fs::write(e.data("postgres/db"), "7 hello").unwrap();
+        let all = e.databases();
+        let later = all.iter().find(|(_, db)| db == "7 later").unwrap();
+        let name = later.0.file_name().unwrap().to_str().unwrap();
+        assert!(name.ends_with("Z-2"), "{name}");
+        out.says(&[name]);
+    }
+}
+
+/// A server that runs but never gets ready is not one that is open.
+#[test]
+fn a_note_stays_until_the_server_is_ready() {
+    let e = Env::new();
+    e.state("fails-open", "yes");
+    e.run("upgrade", &["--yes", "--image", "x/new:2"])
+        .bad(&["recover --back"]);
+    e.run("backup", &[]).bad(&["cut off", "recover --back"]);
+    e.run("recover", &[]).bad(&["recover --back"]);
+    e.state("fails-open", "");
+    e.run("recover", &["--back"]).good();
+    has_server(&e.dir(), "7 hello");
+}
+
+/// The engine goes on with a `stop` when the program that asked is gone.
+#[test]
+fn ctrl_c_while_the_server_closes_leaves_it_open() {
+    let e = Env::new();
+    e.state("late-stop", "yes");
+    let c = e.command("upgrade", &e.dir(), &["--yes", "--image", "x/new:2"]);
+    pressed(&e, "stop c2", c).bad(&["not begun", "runs as before"]);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(e.runs() && !e.note().exists());
+}
+
+#[test]
+fn keep_never_removes_the_new_backup() {
+    let e = Env::new();
+    let first = e.backup();
+    let later = first.with_file_name("harmony-backup-2999-01-01T00-00-00Z.tar");
+    fs::rename(first, &later).unwrap();
+    let old = later.with_file_name("harmony-backup-2020-01-01T00-00-00Z.tar");
+    fs::copy(&later, &old).unwrap();
+    e.run("backup", &["--keep", "1"])
+        .good()
+        .says(&["2999-01-01", "later"]);
+    assert!(later.exists() && !old.exists());
+    assert_eq!(e.backups().len(), 2);
+}
+
+/// With sudo, a rootless engine has other containers: the server would run on while its folders
+/// are moved.
+#[test]
+fn recover_wants_the_same_engine_and_user() {
+    let e = Env::new();
+    let file = e.backup();
+    let args = [file.to_str().unwrap(), "--replace", "example.org"];
+    e.cut("restore", &args, Cut::Step(4));
+    e.state("info", "two");
+    let calls = e.log().matches("compose").count();
+    for way in ["--back", "--finish"] {
+        e.run("recover", &[way])
+            .bad(&["same user", "Nothing was changed"]);
+    }
+    e.run("backup", &[]).bad(&["cut off"]);
+    assert_eq!(e.log().matches("compose").count(), calls);
+    e.state("info", "");
+    e.run("recover", &["--back"]).good();
+    has_server(&e.dir(), "7 hello");
+}
+
+/// Without it, nobody could tell later whether it is the same one.
+#[test]
+fn an_engine_that_does_not_say_which_it_is_changes_nothing() {
+    let e = Env::new();
+    let file = e.backup();
+    let restore = [file.to_str().unwrap(), "--replace", "example.org"];
+    e.state("fails", "info --format");
+    for (what, args) in [
+        ("upgrade", &["--yes", "--image", "x/new:2"][..]),
+        ("restore", &restore),
+    ] {
+        e.run(what, args).bad(&["told to fail"]);
+        assert!(!e.note().exists() && e.is("7 hello") && e.runs(), "{what}");
+        assert!(!e.log().contains("stop c2") && !e.log().contains("compose down"));
+        assert_eq!(left_overs(&e.dir()), Vec::<PathBuf>::new());
+    }
+    e.state("fails", "");
+    e.cut("restore", &restore, Cut::Step(4));
+    e.state("fails", "info --format");
+    e.run("recover", &["--back"])
+        .bad(&["info", "Nothing was changed"]);
+    e.run("backup", &[]).bad(&["cut off"]);
+    e.state("fails", "");
+    e.run("recover", &["--back"]).good();
+    has_server(&e.dir(), "7 hello");
+}
+
+/// What a container says may have a password in it. `run` looks for them.
+#[test]
+fn recover_shows_no_secrets() {
+    let e = Env::new();
+    let env = e.read(".env");
+    let password = env
+        .lines()
+        .find_map(|l| l.strip_prefix("POSTGRES_PASSWORD="));
+    e.state(
+        "says",
+        &format!("cannot log in with {}\n", password.unwrap()),
+    );
+    // The second note is there, and the first new file is not.
+    e.cut("upgrade", &["--yes", "--image", "x/new:2"], Cut::Step(3));
+    assert!(fs::read_to_string(e.note()).unwrap().contains("changing"));
+    e.state("ends", "yes");
+    e.run("recover", &["--finish"])
+        .bad(&["***", "recover --back"]);
+}
+
+/// A half-filled volume must not be taken for a server.
+#[test]
+fn what_cannot_be_removed_is_said() {
+    let e = Env::with(&["--storage", "volumes"]);
+    let file = e.backup();
+    let kept = e.tmp.path().join("kept.tar");
+    fs::copy(&file, &kept).unwrap();
+    fs::remove_dir_all(e.dir()).unwrap();
+    fs::remove_dir_all(e.fake().join("volumes")).unwrap();
+    e.state("stack", "");
+    e.cut("restore", &[kept.to_str().unwrap()], Cut::Step(6));
+    assert!(e.note().exists());
+    fs::create_dir_all(e.fake().join("volumes/harmony_postgres-data")).unwrap();
+    e.state("fails", "volume rm harmony_postgres-data");
+    e.run("recover", &["--back"])
+        .bad(&["harmony_postgres-data", "run the same command again"]);
+    e.state("fails", "");
+    e.run("recover", &["--back"]).good();
+    assert!(!e.fake().join("volumes/harmony_postgres-data").exists());
+}
+
+#[test]
+fn a_backup_without_the_key_or_the_sign_in_is_none() {
+    for (file, says) in [
+        ("harmony/server-key.pem", "the server's key"),
+        ("pocket-id/pocket-id.db", "Pocket ID's database"),
+    ] {
+        let e = Env::new();
+        fs::remove_file(e.data(file)).unwrap();
+        e.run("backup", &[]).bad(&[says]);
+        assert_eq!(e.backups(), Vec::<PathBuf>::new());
+        fs::write(e.data(file), "").unwrap();
+        e.run("backup", &[]).bad(&[says]);
+    }
+    for (container, setting) in [
+        ("c2", "HARMONY_SERVER_KEY_FILE=/keys/a.pem"),
+        ("c2", "HARMONY_DATA_DIR=/other"),
+        ("c2", "HARMONY_DATABASE_URL=postgres://x@elsewhere/harmony"),
+        ("c3", "DB_CONNECTION_STRING=postgres://x"),
+    ] {
+        let e = Env::new();
+        e.state(&format!("variables-{container}"), setting);
+        let key = setting.split('=').next().unwrap();
+        e.run("backup", &[]).bad(&[key, "none was made"]);
+    }
+    for host in ["postgres", "harmony-postgres"] {
+        let e = Env::new();
+        let url = format!("HARMONY_DATABASE_URL=postgres://harmony:x@{host}:5432/harmony");
+        e.state("variables-c2", &url);
+        e.run("backup", &[]).good();
+    }
+    let e = Env::new();
+    e.state("variables-c2", "HARMONY_CHAT_STORAGE_DIR=/mnt/big");
+    e.write("notes.txt", "x");
+    let left = "data/postgres.new-2026-01-01T00-00-00Z";
+    fs::create_dir(e.dir().join(left)).unwrap();
+    let out = e.run("backup", &[]).good();
+    out.says(&["NOT in the backup", "/mnt/big", "notes.txt", "rm -rf", left]);
+}
+
+#[test]
+fn restored_files_keep_their_rights() {
+    let e = Env::new();
+    let mode = |path: PathBuf| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let set = |name: &str, mode| {
+        let path = e.dir().join(name);
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    e.write(".env.smtp", "PASSWORD=x");
+    e.write("run.yaml", "x");
+    set("compose.override.yaml", 0o600);
+    set("run.yaml", 0o777);
+    let backup = e.backup();
+    fs::remove_file(e.fake().join("stack")).unwrap();
+    let new = e.tmp.path().join("new");
+    restore(&e, &new, &backup, &[]).good();
+    assert_eq!(mode(new.join("compose.override.yaml")), 0o600);
+    assert_eq!(mode(new.join(".env")), 0o600);
+    assert_eq!(mode(new.join("run.yaml")), 0o755);
+    assert_eq!(mode(new.join("compose.yaml")), 0o644);
+    assert!(new.join(".env.smtp").exists());
+}
+
+#[test]
+fn an_upgrade_looks_for_everything_before_it_closes_the_server() {
+    let new = ["--yes", "--image", "x/new:2"];
+    let untouched = |e: &Env| {
+        assert!(!e.log().contains("stop c") && e.is("7 hello") && e.runs());
+        assert!(!e.read(".env").contains("x/new") && e.backups().is_empty());
+    };
+    // Room for the way back.
+    let e = Env::new();
+    e.state("room", "1000000000000 90000000");
+    e.run("upgrade", &new).bad(&["way back", "Make room"]);
+    untouched(&e);
+    // Without a name there is no newer one to look for.
+    let e = Env::new();
+    e.run("init", &["--yes", "--image", "sha256:one"]).good();
+    e.run("upgrade", &["--yes"])
+        .bad(&["digest only", "--image"]);
+    // The version that runs is gone, because its tag got another image.
+    let e = Env::new();
+    let two = "x/new:2 sha256:two sha256:22 9\n";
+    e.state("runs-gone", "yes");
+    e.state("images", &format!("{MAIN} sha256:three - 8\n{two}"));
+    e.run("upgrade", &new)
+        .bad(&["no way back", "Make a backup"]);
+    untouched(&e);
+    e.run("backup", &[]).good();
+    // Another service's image.
+    let e = Env::new();
+    e.state("missing", "coturn");
+    e.state("fails", "pull -q docker.io/coturn");
+    e.run("upgrade", &new)
+        .bad(&["coturn", "Nothing was changed"]);
+    untouched(&e);
+    let backup = e.backup();
+    restore(&e, &e.dir(), &backup, &["--replace", "example.org"]).bad(&["coturn", "is as it was"]);
+    assert!(!e.log().contains("compose down"));
+}
+
+#[test]
+fn a_version_that_ends_after_a_while_is_not_opened() {
+    let e = Env::new();
+    e.state("ends", "yes");
+    e.run("upgrade", &["--yes", "--image", "x/new:2"])
+        .bad(&["ended again", "old version is running again"]);
+    has_server(&e.dir(), "7 hello");
+}
+
+/// Harmony is ready before it has set up Pocket ID, and only says in its log that it cannot.
+#[test]
+fn a_version_that_does_not_fit_pocket_id_is_not_opened() {
+    let e = Env::new();
+    for says in [
+        "identity provider setup failed: Pocket ID answered 404 for /api/admin/users",
+        "Pocket ID not ready (it answered 500); retrying in 8s",
+    ] {
+        e.state("says", says);
+        // Nothing says that it is done.
+        e.state("silent", "yes");
+        e.run("upgrade", &["--yes", "--image", "x/new:2"]).bad(&[
+            "Pocket ID",
+            says,
+            "old version is running again",
+        ]);
+        has_server(&e.dir(), "7 hello");
+    }
+    // Another version may use other words.
+    e.state("says", "");
+    e.run("upgrade", &["--yes", "--image", "x/new:2"]).good();
+    // They reach each other, at a port that no proxy knows and that is not published.
+    let trial = fs::read_to_string(e.fake().join("trial")).unwrap();
+    for line in [
+        "HARMONY_LISTEN: \"127.0.0.1:8080\"",
+        "HARMONY_POCKET_ID_URL: \"http://pocket-id:14711\"",
+        "PORT: \"14711\"",
+    ] {
+        assert!(trial.contains(line), "{trial}");
+    }
+}
+
+/// A copy of the data of a Pocket ID that runs, or was killed.
+#[test]
+fn a_restore_waits_for_the_lock_of_pocket_id() {
+    let e = Env::new();
+    let backup = e.backup();
+    e.state("locked", "yes");
+    restore(&e, &e.dir(), &backup, &["--replace", "example.org"])
+        .good()
+        .says(&["Waiting for Pocket ID", "two minutes"]);
+    has_server(&e.dir(), "7 hello");
+}
+
+#[test]
+fn a_proxy_elsewhere_needs_its_firewall_before_a_restored_server_starts() {
+    let remote = |listen: &str| {
+        Env::with(&[
+            "--proxy",
+            "remote",
+            "--proxy-software",
+            "nginx",
+            "--trusted-proxies",
+            "192.0.2.9",
+            "--listen",
+            listen,
+        ])
+    };
+    // An address of this machine.
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    socket.connect("192.0.2.1:9").unwrap();
+    let e = remote(&socket.local_addr().unwrap().ip().to_string());
+    let backup = e.backup();
+    // Here the same rules are in place already.
+    let over = ["--replace", "example.org"];
+    restore(&e, &e.dir(), &backup, &over).good();
+    fs::remove_file(e.fake().join("stack")).unwrap();
+    let new = e.tmp.path().join("new");
+    restore(&e, &new, &backup, &["--up"]).bad(&["iptables", "--firewall-ready"]);
+    assert!(!new.exists());
+    restore(&e, &new, &backup, &["--up", "--firewall-ready"]).good();
+    fs::remove_file(e.fake().join("stack")).unwrap();
+    let other = e.tmp.path().join("other");
+    restore(&e, &other, &backup, &[]).good().says(&["iptables"]);
+
+    let e = remote("203.0.113.77");
+    let backup = e.backup();
+    fs::remove_file(e.fake().join("stack")).unwrap();
+    restore(&e, &new.join("x"), &backup, &["--up", "--firewall-ready"]).bad(&[
+        "203.0.113.77",
+        "--listen",
+        "Nothing was changed",
+    ]);
+}
+
+/// `| head`, or a log program that ended.
+#[test]
+fn a_closed_output_stops_nothing() {
+    let e = Env::new();
+    let mut c = e.command("upgrade", &e.dir(), &["--yes", "--image", "x/new:2"]);
+    let mut child = c
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop((child.stdout.take(), child.stderr.take()));
+    assert!(child.wait().unwrap().success());
+    has_server(&e.dir(), "9 hello");
 }
 
 fn restore(e: &Env, dir: &Path, backup: &Path, args: &[&str]) -> Out {
@@ -604,10 +1521,6 @@ fn an_open_server_is_not_taken_back() {
     let e = Env::new();
     e.state("fails-open", "yes");
     let out = e.run("upgrade", &["--yes", "--image", "x/new:2"]);
-    out.bad(&[
-        "nothing was put back",
-        "harmony-deploy restore",
-        "harmony-backup-",
-    ]);
+    out.bad(&["nothing was put back", "recover --finish", "recover --back"]);
     assert_eq!(e.read("data/postgres/db"), "9 hello");
 }
