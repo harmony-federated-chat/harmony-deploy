@@ -24,9 +24,9 @@ use crate::ops::{Stack, reset};
 use crate::proxy::Kind;
 use crate::proxy::Software;
 use crate::report;
+use crate::stop::{self, STOP};
 use crate::wizard::{DIR, From, Wizard};
 use crate::work::{Check, Chosen, News, Ready, Task, Worker};
-use crate::stop::{self, STOP};
 use crate::{Error, Result, settings};
 
 mod input;

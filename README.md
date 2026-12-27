@@ -151,7 +151,8 @@ that at the end. It asks for its address (such as `192.168.1.2:81`), your email 
 make, change or leave alone, and writes only after a yes. It makes the two proxy hosts, the redirection host of
 the domain (when the web client has another name), their Advanced texts and SSL settings, and uses a certificate
 that is there or asks it for one from Let's Encrypt. Hosts that are not ours are left alone, nothing is deleted,
-and the sign-in is not saved. Run it again after a change: it says when there is nothing to change.
+and the sign-in is not saved. The account has to be an administrator, or see All Items and manage proxy hosts,
+redirection hosts and certificates. Run it again after a change: it says when there is nothing to change.
 Without questions: `HARMONY_DEPLOY_NPM_URL`, `HARMONY_DEPLOY_NPM_EMAIL`, `HARMONY_DEPLOY_NPM_PASSWORD` (or
 `--npm-password-file`) and `--yes`, which accepts the terms of Let's Encrypt for new certificates. An account with
 a second factor needs a terminal. HTTP goes without a warning only to private addresses (`--allow-plain-http`).

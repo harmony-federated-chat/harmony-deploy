@@ -281,10 +281,12 @@ fn handshake_failure(e: &std::io::Error, for_the_name: bool) -> Failure {
 impl Http for Client {
     fn request(&self, r: &Request) -> Result<Response, Failure> {
         let stream = self.connect(&r.to)?;
-        let mut text = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: harmony-deploy\r\nAccept: */*\r\n",
-            r.method, r.path, r.host
-        );
+        let mut text = format!("{} {} HTTP/1.1\r\n", r.method, r.path);
+        // A port that is not the usual one is part of the Host, so the caller can say it.
+        if !r.headers.iter().any(|(name, _)| *name == "Host") {
+            text += &format!("Host: {}\r\n", r.host);
+        }
+        text += "User-Agent: harmony-deploy\r\nAccept: */*\r\n";
         if !r.headers.iter().any(|(name, _)| *name == "Connection") {
             text += "Connection: close\r\n";
         }
@@ -439,6 +441,42 @@ fn validity(certificate: &[u8]) -> Option<(u64, u64)> {
     let (tag, from, rest) = der(validity)?;
     let (end_tag, end, _) = der(rest)?;
     Some((utc(tag, from)?, utc(end_tag, end)?))
+}
+
+/// The names that the first certificate of a PEM text is for: its subject alternative names.
+pub(crate) fn dns_names(pem: &str) -> Option<Vec<String>> {
+    let certificate = CertificateDer::from_pem_slice(pem.as_bytes()).ok()?;
+    let (_, certificate, _) = der(&certificate)?;
+    let (_, mut tbs, _) = der(certificate)?;
+    let mut names = Vec::new();
+    // The extensions are the part with the tag [3].
+    while let Some((tag, part, rest)) = der(tbs) {
+        tbs = rest;
+        if tag != 0xa3 {
+            continue;
+        }
+        let (_, mut extensions, _) = der(part)?;
+        while let Some((_, extension, rest)) = der(extensions) {
+            extensions = rest;
+            let (_, id, mut value) = der(extension)?;
+            if id != [0x55, 0x1d, 0x11] {
+                continue;
+            }
+            // Whether it is critical comes first, when it is said.
+            if value.first() == Some(&0x01) {
+                value = der(value)?.2;
+            }
+            let (_, octets, _) = der(value)?;
+            let (_, mut all, _) = der(octets)?;
+            while let Some((tag, name, rest)) = der(all) {
+                all = rest;
+                if tag == 0x82 {
+                    names.push(String::from_utf8_lossy(name).into_owned());
+                }
+            }
+        }
+    }
+    Some(names)
 }
 
 /// A UTCTime or GeneralizedTime.

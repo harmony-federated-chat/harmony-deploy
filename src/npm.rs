@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
-use crate::doctor::http::{Client, seconds};
+use crate::doctor::http::{Client, dns_names, seconds};
 use crate::doctor::sources::{Failure, Http, Request, Response};
 use crate::net;
 use crate::snippets::{DISCOVERY, NpmHost, NpmTo};
@@ -32,6 +32,9 @@ const PATIENCE: Duration = Duration::from_secs(60);
 const CERTIFICATE_PATIENCE: Duration = Duration::from_secs(300);
 /// The list of certificates has the uploaded ones in full.
 const LIMIT: usize = 8 * 1024 * 1024;
+
+/// An uploaded certificate with less than this left is only used when there is no other.
+const SOON: u64 = 14 * 24 * 3600;
 
 /// Where Nginx Proxy Manager is.
 #[derive(Clone, Debug)]
@@ -137,6 +140,12 @@ impl Address {
         &self.host
     }
 
+    /// Over https `host` is the name alone, for TLS, and this is what `Host` has to say besides.
+    fn host_header(&self) -> Option<String> {
+        (self.https && (self.port != 443 || self.host.contains(':')))
+            .then(|| format!("{}:{}", self.bracketed(), self.port))
+    }
+
     /// HTTP to an address that is not this machine's or a private network's: whoever is on the
     /// way reads the password.
     pub fn is_plain_over_internet(&self) -> bool {
@@ -226,9 +235,30 @@ impl Api {
         Ok(())
     }
 
-    /// The email of the account: Let's Encrypt gets it.
-    pub fn email(&self) -> Result<String> {
-        Ok(text(&self.get("users/me")?["email"]))
+    /// The signed-in account, which has to see all hosts and may make them. Somebody who only
+    /// sees their own would ask for a certificate for a name that is taken, and Nginx Proxy
+    /// Manager switches the other host off while it does that.
+    fn account(&self) -> Result<Value> {
+        let me = self.get("users/me?expand=permissions")?;
+        let admin = me["roles"]
+            .as_array()
+            .is_some_and(|r| r.iter().any(|r| r == "admin"));
+        let may = &me["permissions"];
+        let managed = ["proxy_hosts", "redirection_hosts", "certificates"];
+        if admin
+            || may["visibility"] == "all"
+                && managed.iter().all(|what| may[*what] == "manage")
+                && may["dead_hosts"] != "hidden"
+        {
+            return Ok(me);
+        }
+        Err(Error(
+            "This account of Nginx Proxy Manager does not see all hosts or may not make them, so \
+             a site of somebody else could go down. Nothing was changed. Sign in as an \
+             administrator, or as a user with Item Visibility \"All Items\" who may manage proxy \
+             hosts, redirection hosts and certificates."
+                .into(),
+        ))
     }
 
     fn get(&self, path: &str) -> Result<Value> {
@@ -253,6 +283,9 @@ impl Api {
         let mut headers = vec![("Content-Type", "application/json".to_owned())];
         if let Some(token) = &self.token {
             headers.push(("Authorization", format!("Bearer {token}")));
+        }
+        if let Some(host) = a.host_header() {
+            headers.push(("Host", host));
         }
         let request = Request {
             https: a.https,
@@ -294,8 +327,9 @@ impl Api {
                     response.header("location").unwrap_or("another address")
                 )),
             }),
-            _ => Err(No {
-                said: true,
+            // Something in front of it gave up, so it may still be at work.
+            status => Err(No {
+                said: !(502..=504).contains(&status),
                 why: self.hide(&said(&response, value.ok())),
             }),
         }
@@ -303,15 +337,33 @@ impl Api {
 
     /// Takes the sign-in out of a text that goes to the screen.
     fn hide(&self, text: &str) -> String {
-        let mut text: String = text
-            .chars()
-            .filter(|c| *c == '\n' || !c.is_control())
-            .collect();
+        let mut text = clean(text, usize::MAX);
         for secret in self.secrets.iter().filter(|s| s.len() >= 4) {
             text = text.replace(secret, "***");
         }
-        text
+        clean(&text, 1000)
     }
+}
+
+/// What others wrote, as it may be shown: on one line, without anything that moves the cursor or
+/// turns the text around, and not longer than `most` characters.
+fn clean(text: &str, most: usize) -> String {
+    let mut all = text.chars().filter_map(|c| match c {
+        '\n' | '\t' => Some(' '),
+        '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' => None,
+        '\u{2060}'..='\u{2069}' | '\u{feff}' => None,
+        c if c.is_control() => None,
+        c => Some(c),
+    });
+    let mut shown: String = all.by_ref().take(most).collect();
+    if all.next().is_some() {
+        shown += "...";
+    }
+    shown
+}
+
+fn shown(v: &Value) -> String {
+    clean(&text(v), 80)
 }
 
 /// What Nginx Proxy Manager says is wrong. For a certificate the message is "Internal Error",
@@ -328,7 +380,7 @@ fn said(response: &Response, value: Option<Value>) -> String {
         .map(|l| l.trim_start_matches("CommandError: "))
         .collect();
     if message == "Internal Error" && !trace.is_empty() {
-        trace[..trace.len().min(12)].join("\n")
+        trace[..trace.len().min(12)].join("; ")
     } else if message.is_empty() {
         format!("it answers with status {}", response.status)
     } else {
@@ -434,7 +486,7 @@ fn word(field: &str) -> &'static str {
 }
 
 /// What of `there` is not as `host` needs it.
-fn differences(host: &NpmHost, there: &Value) -> Vec<&'static str> {
+fn differences(host: &NpmHost, there: &Value) -> Vec<(String, Value)> {
     let same = |key: &str, wanted: &Value| {
         let is = &there[key];
         match wanted {
@@ -444,15 +496,41 @@ fn differences(host: &NpmHost, there: &Value) -> Vec<&'static str> {
             _ => is == wanted,
         }
     };
-    let mut all: Vec<_> = fields(host)
-        .iter()
+    fields(host)
+        .into_iter()
         .filter(|(key, wanted)| !same(key, wanted))
-        .map(|(key, _)| word(key))
-        .collect();
-    if host.force_ssl && number(&there["certificate_id"]) == 0 {
-        all.push("certificate");
+        .collect()
+}
+
+/// A difference in the words of the web page, with what is there and what comes instead.
+fn difference(key: &str, wanted: &Value, there: &Value) -> String {
+    let value = |v: &Value| match wanted {
+        Value::Bool(_) if yes(v) => "on".into(),
+        Value::Bool(_) => "off".into(),
+        Value::Number(_) => number(v).to_string(),
+        _ => shown(v),
+    };
+    match key {
+        "advanced_config" => word(key).into(),
+        _ => format!("{} {} -> {}", word(key), value(&there[key]), value(wanted)),
     }
-    all
+}
+
+/// The lines of the Advanced text there that are not in ours.
+fn lines_that_go(host: &NpmHost, there: &Value) -> Vec<String> {
+    let ours: Vec<_> = host.advanced.lines().map(str::trim).collect();
+    let old = text(&there["advanced_config"]);
+    let gone = old.lines().map(str::trim);
+    let gone = gone.filter(|l| !l.is_empty() && !ours.contains(l));
+    gone.map(|l| clean(l, 160)).collect()
+}
+
+/// The text without the comments.
+fn code(text: &str) -> String {
+    let lines = text
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or_default());
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// The text without what nginx does not read. What is pasted from the file has its first lines
@@ -468,34 +546,62 @@ fn describe(sort: Sort, host: &Value) -> String {
     match sort {
         Sort::Proxy => format!(
             "a proxy host to {}://{}:{}",
-            text(&host["forward_scheme"]),
-            text(&host["forward_host"]),
+            shown(&host["forward_scheme"]),
+            shown(&host["forward_host"]),
             number(&host["forward_port"])
         ),
-        Sort::Redirection => format!("a redirection to {}", text(&host["forward_domain_name"])),
+        Sort::Redirection => {
+            format!("a redirection to {}", shown(&host["forward_domain_name"]))
+        }
         Sort::Dead => "a 404 host".into(),
     }
 }
 
-/// Whether a certificate is for `name`, and until when it is good, when it still is.
-fn fits(certificate: &Value, name: &str, now: u64) -> Option<(bool, u64)> {
+/// The names a certificate is for. An uploaded one is only listed by its CN, so the file is
+/// read.
+fn names_of(certificate: &Value) -> Vec<String> {
+    let listed = || {
+        let names = certificate["domain_names"].as_array();
+        let names = names.into_iter().flatten().filter_map(Value::as_str);
+        names.map(str::to_owned).collect()
+    };
+    let file = certificate["meta"]["certificate"].as_str();
+    file.and_then(dns_names).unwrap_or_else(listed)
+}
+
+/// Whether a certificate is for `name`: true when by that very name, false by a wildcard.
+fn covers(certificate: &Value, name: &str) -> Option<bool> {
+    let name = name.to_ascii_lowercase();
+    let wildcard = name.split_once('.').map(|(_, rest)| format!("*.{rest}"));
+    let names = names_of(certificate);
+    let has = |wanted: &str| names.iter().any(|n| n.eq_ignore_ascii_case(wanted));
+    if has(&name) {
+        Some(true)
+    } else {
+        wildcard.filter(|w| has(w)).map(|_| false)
+    }
+}
+
+/// How well a certificate serves `name`, more being better, when it does at all.
+fn fits(certificate: &Value, name: &str, now: u64) -> Option<(bool, bool, u64)> {
     let until = expires(&text(&certificate["expires_on"]))?;
     if until <= now {
         return None;
     }
-    let name = name.to_ascii_lowercase();
-    let wildcard = name.split_once('.').map(|(_, rest)| format!("*.{rest}"));
-    let names = certificate["domain_names"].as_array()?;
-    let has = |wanted: &str| {
-        names
-            .iter()
-            .filter_map(Value::as_str)
-            .any(|n| n.eq_ignore_ascii_case(wanted))
-    };
-    if has(&name) {
-        Some((true, until))
+    let exact = covers(certificate, name)?;
+    // Nginx Proxy Manager renews its own, and not the uploaded ones.
+    let lasts = certificate["provider"] != "other" || until - now >= SOON;
+    Some((lasts, exact, until))
+}
+
+/// What is wrong with the certificate that a host has.
+fn trouble(certificate: &Value, name: &str, now: u64) -> Option<&'static str> {
+    if expires(&text(&certificate["expires_on"])).is_some_and(|until| until <= now) {
+        Some("its certificate has expired")
+    } else if !names_of(certificate).is_empty() && covers(certificate, name).is_none() {
+        Some("its certificate is not for this name")
     } else {
-        wildcard.filter(|w| has(w)).map(|_| (false, until))
+        None
     }
 }
 
@@ -523,6 +629,8 @@ enum Do {
         id: u64,
         what: String,
         meta: Value,
+        /// It has none, and needs one.
+        certificate: bool,
     },
     Keep(String),
     NotOurs(String),
@@ -537,7 +645,9 @@ struct Item {
     certificate: Option<u64>,
     request: bool,
     /// What is wrong that writing does not put right.
-    warning: Option<String>,
+    warnings: Vec<String>,
+    /// What of others is replaced or taken over, a line each.
+    notes: Vec<String>,
 }
 
 /// What would be done.
@@ -547,8 +657,33 @@ pub struct Plan {
     email: String,
 }
 
+fn has_name(host: &Value, fits: impl Fn(&str) -> bool) -> bool {
+    let names = host["domain_names"].as_array();
+    names.is_some_and(|n| n.iter().filter_map(Value::as_str).any(fits))
+}
+
+/// The wildcard host that answers `name` as long as there is none for that very name.
+fn wildcard_over(there: &[(Sort, Value)], name: &str) -> Option<String> {
+    let name = name.to_ascii_lowercase();
+    let over = |wildcard: &str| {
+        let rest = wildcard.strip_prefix('*');
+        rest.is_some_and(|r| name.ends_with(&r.to_ascii_lowercase()))
+    };
+    let (sort, host) = there
+        .iter()
+        .find(|(_, h)| !matches!(h.get("enabled"), Some(v) if !yes(v)) && has_name(h, over))?;
+    let names = host["domain_names"].as_array()?;
+    let wildcard = names.iter().filter_map(Value::as_str).find(|n| over(n))?;
+    Some(format!(
+        "until now answered by {}, {}",
+        clean(wildcard, 80),
+        describe(*sort, host)
+    ))
+}
+
 /// Reads what is there and compares it with `hosts`. Writes nothing.
 pub fn plan(api: &Api, hosts: &[NpmHost]) -> Result<Plan> {
+    let account = api.account()?;
     let certificates = api.list("nginx/certificates")?;
     let mut there = Vec::new();
     for sort in [Sort::Proxy, Sort::Redirection, Sort::Dead] {
@@ -557,7 +692,7 @@ pub fn plan(api: &Api, hosts: &[NpmHost]) -> Result<Plan> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let exists = |id: u64| certificates.iter().any(|c| number(&c["id"]) == id);
+    let listed = |id: u64| certificates.iter().find(|c| number(&c["id"]) == id);
     let usable = |name: &str| {
         certificates
             .iter()
@@ -568,73 +703,101 @@ pub fn plan(api: &Api, hosts: &[NpmHost]) -> Result<Plan> {
     let items = hosts
         .iter()
         .map(|host| {
-            let claims = there.iter().find(|(_, h)| {
-                h["domain_names"].as_array().is_some_and(|names| {
-                    names
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .any(|n| n.eq_ignore_ascii_case(&host.name))
-                })
-            });
+            let claims = there
+                .iter()
+                .find(|(_, h)| has_name(h, |n| n.eq_ignore_ascii_case(&host.name)));
             let sort = Sort::of(host);
-            let mut warning = None;
+            let mut warnings = Vec::new();
+            let mut notes = Vec::new();
             let (action, certificate) = match claims {
-                None => (Do::Make, usable(&host.name)),
+                None => {
+                    notes.extend(wildcard_over(&there, &host.name));
+                    (Do::Make, usable(&host.name))
+                }
                 Some((is, h)) => {
                     let differs = differences(host, h);
                     let marked = h["meta"].get(MARK).is_some();
                     let exact = *is == sort
                         && differs.is_empty()
+                        && (!host.force_ssl || number(&h["certificate_id"]) != 0)
                         && h["domain_names"].as_array().is_some_and(|n| n.len() == 1)
                         && number(&h["access_list_id"]) == 0
                         && h["locations"].as_array().is_none_or(Vec::is_empty);
-                    let has_certificate =
-                        number(&h["certificate_id"]) != 0 && exists(number(&h["certificate_id"]));
+                    let rule = sort == Sort::Redirection
+                        && *is != Sort::Dead
+                        && code(&text(&h["advanced_config"])).contains(DISCOVERY);
+                    let number_there = number(&h["certificate_id"]);
                     let offline = h["meta"]["nginx_online"] == false;
-                    if matches!(h.get("enabled"), Some(v) if !yes(v)) && (marked || exact) {
-                        warning = Some("it is switched off. Switch it on in its web page".into());
+                    // A certificate that is there stays: it is the owner's choice.
+                    let wrong = || match listed(number_there) {
+                        _ if number_there == 0 => None,
+                        Some(c) => trouble(c, &host.name, now),
+                        None => Some("its certificate is not in the list of certificates"),
+                    };
+                    let wrong_certificate = |warnings: &mut Vec<String>| {
+                        let wrong = wrong();
+                        warnings.extend(wrong.map(|w| {
+                            format!(
+                                "{w}. Look at it in the web page of Nginx Proxy Manager \
+                                 (SSL Certificates)"
+                            )
+                        }));
+                        wrong
+                    };
+                    if matches!(h.get("enabled"), Some(v) if !yes(v)) && (marked || exact || rule) {
+                        warnings.push("it is switched off. Switch it on in its web page".into());
                         (Do::Keep("switched off".into()), None)
                     } else if marked && *is == sort {
-                        let mut what = differs.clone();
-                        if !has_certificate && host.force_ssl && !what.contains(&"certificate") {
-                            what.push("certificate");
+                        let mut what: Vec<_> = differs
+                            .iter()
+                            .map(|(key, wanted)| difference(key, wanted, h))
+                            .collect();
+                        let missing = host.force_ssl && number_there == 0;
+                        if missing {
+                            what.push("certificate".into());
                         }
                         if offline {
-                            what.push("NPM says it is offline");
+                            what.push("NPM says it is offline".into());
                         }
+                        let wrong = wrong_certificate(&mut warnings);
                         if what.is_empty() {
-                            (Do::Keep("as it should be".into()), None)
+                            (Do::Keep(wrong.unwrap_or("as it should be").into()), None)
                         } else {
-                            let certificate = if has_certificate {
-                                None
-                            } else {
-                                usable(&host.name)
-                            };
+                            let gone = lines_that_go(host, h);
+                            if !gone.is_empty() {
+                                notes.push("these lines of its Advanced text go:".into());
+                                let more = gone.len().saturating_sub(50);
+                                notes.extend(gone.into_iter().take(50).map(|l| format!("  {l}")));
+                                if more > 0 {
+                                    notes.push(format!("  and {more} more"));
+                                }
+                            }
                             let change = Do::Change {
                                 id: number(&h["id"]),
+                                certificate: missing,
                                 what: what.join(", "),
                                 meta: h["meta"].clone(),
                             };
+                            let certificate = missing.then(|| usable(&host.name)).flatten();
                             (change, certificate)
                         }
                     } else if exact {
                         if offline {
-                            warning = Some(format!(
+                            warnings.push(format!(
                                 "NPM says it is offline: {}",
-                                text(&h["meta"]["nginx_err"])
+                                clean(&text(&h["meta"]["nginx_err"]), 1000)
                             ));
                         }
-                        (Do::Keep("as it should be".into()), None)
-                    } else if sort == Sort::Redirection
-                        && *is != Sort::Dead
-                        && text(&h["advanced_config"]).contains(DISCOVERY)
-                    {
+                        let wrong = wrong_certificate(&mut warnings);
+                        (Do::Keep(wrong.unwrap_or("as it should be").into()), None)
+                    } else if rule {
                         let keep = format!("has a rule for {DISCOVERY} already");
                         (Do::Keep(keep), None)
                     } else {
                         let mut what = describe(*is, h);
-                        if *is == sort && !differs.is_empty() {
-                            let _ = write!(what, "; not as needed: {}", differs.join(", "));
+                        let words: Vec<_> = differs.iter().map(|(key, _)| word(key)).collect();
+                        if *is == sort && !words.is_empty() {
+                            let _ = write!(what, "; not as needed: {}", words.join(", "));
                         }
                         (Do::NotOurs(what), None)
                     }
@@ -642,29 +805,29 @@ pub fn plan(api: &Api, hosts: &[NpmHost]) -> Result<Plan> {
             };
             let needs = host.force_ssl
                 && certificate.is_none()
-                && match &action {
-                    Do::Make => true,
-                    Do::Change { what, .. } => what.contains("certificate"),
-                    Do::Keep(_) | Do::NotOurs(_) => false,
-                };
+                && matches!(
+                    action,
+                    Do::Make
+                        | Do::Change {
+                            certificate: true,
+                            ..
+                        }
+                );
             Item {
                 host: host.clone(),
                 sort,
                 action,
                 certificate,
                 request: needs,
-                warning,
+                warnings,
+                notes,
             }
         })
         .collect();
-    let mut plan = Plan {
+    Ok(Plan {
         items,
-        email: String::new(),
-    };
-    if plan.items.iter().any(|i| i.request) {
-        plan.email = api.email()?;
-    }
-    Ok(plan)
+        email: shown(&account["email"]),
+    })
 }
 
 fn destination(host: &NpmHost) -> String {
@@ -694,6 +857,9 @@ impl Plan {
                 Do::NotOurs(what) => format!("not ours    left alone: {what}"),
             };
             let _ = writeln!(s, "  {:width$}  {what}", i.host.name);
+            for note in &i.notes {
+                let _ = writeln!(s, "      {note}");
+            }
         }
         let requests: Vec<_> = self
             .items
@@ -705,7 +871,8 @@ impl Plan {
             let _ = writeln!(
                 s,
                 "A Let's Encrypt certificate is asked for {}, as {}. A yes accepts its terms: \
-                 {TERMS}",
+                 {TERMS}\nLet's Encrypt limits how often a name may fail, so if this failed \
+                 before, find out why first.",
                 requests.join(", "),
                 self.email
             );
@@ -742,6 +909,8 @@ pub fn apply(api: &Api, plan: &Plan, stop: &dyn Fn() -> bool, say: &dyn Fn(&str)
     // Once an answer is lost it is not known what was done, so nothing more is.
     let mut lost = false;
     let mut certificate_failed = false;
+    // Something that was to be written was not tried.
+    let mut unfinished = false;
     for (n, i) in plan.items.iter().enumerate().filter(|(_, i)| i.request) {
         if lost || stop() {
             break;
@@ -772,10 +941,14 @@ pub fn apply(api: &Api, plan: &Plan, stop: &dyn Fn() -> bool, say: &dyn Fn(&str)
     }
     for (n, i) in plan.items.iter().enumerate() {
         let name = &i.host.name;
-        if let Some(warning) = &i.warning {
+        for warning in &i.warnings {
             let _ = writeln!(out.left, "{name}: {warning}");
         }
-        if failed[n] || lost || stop() || (i.request && certificates[n].is_none()) {
+        if failed[n] || matches!(i.action, Do::Keep(_) | Do::NotOurs(_)) {
+            continue;
+        }
+        if lost || stop() || (i.request && certificates[n].is_none()) {
+            unfinished = true;
             continue;
         }
         let mut body = fields(&i.host);
@@ -800,17 +973,23 @@ pub fn apply(api: &Api, plan: &Plan, stop: &dyn Fn() -> bool, say: &dyn Fn(&str)
                 ("PUT", format!("{}/{id}", i.sort.path()), "changed")
             }
         };
-        let answer = api
-            .call(method, &path, Some(Value::Object(body)))
-            .and_then(|made| {
-                let id = number(&made["id"]);
-                api.call("GET", &format!("{}/{id}", i.sort.path()), None)
-            });
+        let written = api.call(method, &path, Some(Value::Object(body)));
+        let answer = match written {
+            Ok(made) => {
+                let path = format!("{}/{}", i.sort.path(), number(&made["id"]));
+                api.call("GET", &path, None)
+            }
+            Err(no) => {
+                lost |= !no.said;
+                let _ = writeln!(out.left, "{name}: not {done}. {}", no.why);
+                continue;
+            }
+        };
         match answer {
             Ok(host) if host["meta"]["nginx_online"] == false => {
                 let _ = writeln!(
                     out.left,
-                    "{name}: {done}, but nginx does not take it:\n{}",
+                    "{name}: {done}, but nginx does not take it: {}",
                     api.hide(&text(&host["meta"]["nginx_err"]))
                 );
             }
@@ -819,16 +998,23 @@ pub fn apply(api: &Api, plan: &Plan, stop: &dyn Fn() -> bool, say: &dyn Fn(&str)
             }
             Err(no) => {
                 lost |= !no.said;
-                let _ = writeln!(out.left, "{name}: not {done}. {}", no.why);
+                let why = no.why;
+                let _ = writeln!(
+                    out.left,
+                    "{name}: {done}, but it could not be checked. {why}"
+                );
             }
         }
     }
-    if certificate_failed {
+    if certificate_failed && lost {
+        out.left += "Nginx Proxy Manager may still be asking for the certificate, so wait some \
+                     minutes before you run this again.\n";
+    } else if certificate_failed {
         out.left += "For a certificate, the name must point to Nginx Proxy Manager in public DNS, \
                      and port 80 must reach it from the internet. Then run this again. Or add a \
                      certificate for the name in its web page (SSL Certificates) and run this \
                      again: it is used.\n";
-    } else if lost || stop() {
+    } else if unfinished {
         out.left += "Not all was done. What is there is kept: run this again to finish.\n";
     } else if !out.left.is_empty() {
         out.left += "When that is put right, run this again.\n";
@@ -851,11 +1037,24 @@ mod tests {
     #[test]
     fn which_certificate_fits() {
         let c = json!({"domain_names": ["*.example.org"], "expires_on": "2030-01-02 03:04:05"});
-        assert!(fits(&c, "chat.Example.org", 0).is_some_and(|(exact, _)| !exact));
+        assert!(fits(&c, "chat.Example.org", 0).is_some_and(|(_, exact, _)| !exact));
         assert!(fits(&c, "example.org", 0).is_none());
         assert!(fits(&c, "a.b.example.org", 0).is_none());
         assert!(fits(&c, "chat.example.org", u64::MAX).is_none());
         assert_eq!(expires("1970-01-02T00:00:01.000Z"), Some(86_401));
         assert_eq!(expires(""), None);
+    }
+
+    #[test]
+    fn the_host_header_has_the_port_and_brackets() {
+        for (given, header) in [
+            ("https://127.0.0.1", None),
+            ("https://127.0.0.1:8443", Some("127.0.0.1:8443")),
+            ("https://[::1]", Some("[::1]:443")),
+            ("http://127.0.0.1:81", None),
+        ] {
+            let address = Address::parse(given).unwrap();
+            assert_eq!(address.host_header().as_deref(), header, "{given}");
+        }
     }
 }

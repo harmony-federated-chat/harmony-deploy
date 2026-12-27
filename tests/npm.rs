@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-use harmony_deploy::npm::{Address, Api};
+use harmony_deploy::npm::{self, Address, Api};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -33,6 +33,12 @@ struct State {
     writes_left: Option<usize>,
     /// Every answer is a redirect to another place.
     redirects: bool,
+    /// The account, when it is not the administrator's.
+    me: Option<Value>,
+    /// Something in front of it gives up while it asks Let's Encrypt.
+    gateway_gives_up: bool,
+    /// A host cannot be read back after it was written.
+    no_reading_back: bool,
     /// Every request: method, path and body.
     seen: Vec<(String, String, String)>,
     next: u64,
@@ -87,8 +93,12 @@ impl State {
             }
             return Some((200, json!({"token": "the-token"})));
         }
-        if path == "/api/users/me" {
-            return Some((200, json!({"id": 1, "email": EMAIL})));
+        if path.split('?').next() == Some("/api/users/me") {
+            let me = self.me.clone().unwrap_or_else(|| {
+                json!({"id": 1, "email": EMAIL, "roles": ["admin"],
+                       "permissions": {"visibility": "all"}})
+            });
+            return Some((200, me));
         }
         if method != "GET" {
             match &mut self.writes_left {
@@ -106,6 +116,9 @@ impl State {
         if kind == "certificates" {
             if method == "GET" {
                 return Some((200, Value::Array(self.certificates.clone())));
+            }
+            if self.gateway_gives_up {
+                return Some((504, Value::Null));
             }
             if self.certificate_fails && body["domain_names"][0] == AUTH {
                 return Some((
@@ -142,6 +155,9 @@ impl State {
                 Value::Null
             };
         };
+        if self.no_reading_back && method == "GET" && id.is_some() {
+            return None;
+        }
         match (method, id) {
             ("GET", None) => Some((200, Value::Array(list.clone()))),
             ("GET", Some(id)) => list
@@ -426,7 +442,9 @@ fn ours_that_changed_is_changed_back() {
         chat["forward_port"] = json!(9999);
         chat["advanced_config"] = json!("# edited\n");
         chat["access_list_id"] = json!(7);
-        chat["certificate_id"] = json!(s.certificates[1]["id"]);
+        chat["certificate_id"] = json!(50);
+        s.certificates.push(json!({"id": 50, "domain_names": [CHAT],
+            "expires_on": "2099-01-01 00:00:00"}));
     });
     let writes = e.npm.with(|s| s.writes().len());
     let text = e.good();
@@ -438,7 +456,7 @@ fn ours_that_changed_is_changed_back() {
         assert_eq!(chat["advanced_config"], e.advanced("proxy/npm-chat.conf"));
         // What is not ours to say stays.
         assert_eq!(chat["access_list_id"], 7);
-        assert_eq!(chat["certificate_id"], s.certificates[1]["id"]);
+        assert_eq!(chat["certificate_id"], 50);
     });
     e.nothing_to_change();
 }
@@ -667,6 +685,254 @@ fn a_proxy_elsewhere_gets_the_published_ports() {
     e.nothing_to_change();
 }
 
+/// An account that is no administrator.
+fn user(visibility: &str, may: &str) -> Value {
+    json!({"id": 2, "email": EMAIL, "roles": [], "permissions": {
+        "visibility": visibility, "proxy_hosts": may, "redirection_hosts": may,
+        "dead_hosts": may, "certificates": may}})
+}
+
+#[test]
+fn a_user_who_does_not_see_or_may_not_make_all_hosts_changes_nothing() {
+    for me in [user("user", "manage"), user("all", "view")] {
+        let e = Env::new();
+        e.npm.with(|s| s.me = Some(me));
+        let text = e.bad();
+        has(
+            &text,
+            &["administrator", "All Items", "Nothing was changed"],
+        );
+        assert!(!text.contains("made new"), "{text}");
+        assert_eq!(e.npm.with(|s| s.writes()), Vec::<String>::new());
+    }
+    let e = Env::new();
+    e.npm.with(|s| s.me = Some(user("all", "manage")));
+    e.good();
+}
+
+#[test]
+fn a_certificate_that_is_not_in_the_list_is_left() {
+    let e = Env::new();
+    e.good();
+    e.npm.with(|s| s.certificates.clear());
+    let writes = e.npm.with(|s| s.writes());
+    let text = e.bad();
+    has(&text, &["not in the list"]);
+    assert!(!text.contains("Let's Encrypt"), "{text}");
+    assert_eq!(e.npm.with(|s| s.writes()), writes);
+}
+
+#[test]
+fn what_others_wrote_cannot_draw_on_the_terminal() {
+    let e = Env::new();
+    let bad = "x\u{1b}]0;pwned\u{7}\r\n  chat.example.org  made new\u{202e}";
+    e.npm.with(|s| {
+        s.proxy.push(
+            json!({"id": 1, "domain_names": [AUTH], "forward_scheme": bad,
+            "forward_host": bad, "forward_port": 80, "enabled": true, "meta": {}}),
+        );
+        s.me = Some(json!({"email": bad, "roles": ["admin"]}));
+        s.offline = Some(CHAT);
+    });
+    let clean = |text: &str| {
+        for c in ['\u{1b}', '\u{7}', '\r', '\u{202e}'] {
+            assert!(!text.contains(c), "{c:?} in {text:?}");
+        }
+        assert!(!text.contains("\n  chat.example.org  made new\n"), "{text}");
+    };
+    clean(&e.bad());
+    // Also in what it says is wrong.
+    e.npm.with(|s| {
+        s.proxy.clear();
+        s.proxy.push(
+            json!({"id": 1, "domain_names": [CHAT], "forward_scheme": "http",
+            "forward_host": "x", "forward_port": 80, "enabled": true,
+            "meta": {"nginx_online": false, "nginx_err": bad}}),
+        );
+    });
+    clean(&e.bad());
+}
+
+/// As Nginx Proxy Manager lists an uploaded certificate: by its CN only, with the file.
+fn uploaded(id: u64, cn: &str, until: &str) -> Value {
+    json!({"id": id, "provider": "other", "domain_names": [cn], "expires_on": until,
+        "meta": {"certificate": include_str!("tls/names.pem"),
+                 "certificate_key": "the-private-key"}})
+}
+
+#[test]
+fn an_uploaded_certificate_is_known_by_all_its_names() {
+    let e = Env::new();
+    e.npm
+        .with(|s| s.certificates = vec![uploaded(3, "Some", "2099-01-01 00:00:00")]);
+    let text = e.good();
+    assert!(!text.contains("Let's Encrypt"), "{text}");
+    assert!(!text.contains("the-private-key"), "{text}");
+    e.npm.with(|s| {
+        for name in [CHAT, AUTH, DOMAIN] {
+            assert_eq!(s.host(name)["certificate_id"], 3, "{name}");
+        }
+    });
+}
+
+#[test]
+fn an_expired_certificate_is_not_as_it_should_be() {
+    let e = Env::new();
+    e.good();
+    e.npm
+        .with(|s| s.certificates[0]["expires_on"] = json!("2001-01-01 00:00:00"));
+    let text = e.bad();
+    has(
+        &text,
+        &[
+            "chat.example.org: its certificate has expired",
+            "SSL Certificates",
+        ],
+    );
+    assert!(
+        !text.contains("chat.example.org       left alone  as it should be"),
+        "{text}"
+    );
+    e.npm.with(|s| {
+        s.certificates[0]["expires_on"] = json!("2099-01-01 00:00:00");
+        s.certificates[0]["domain_names"] = json!(["elsewhere.example.net"]);
+    });
+    has(&e.bad(), &["its certificate is not for this name"]);
+}
+
+#[test]
+fn the_plan_shows_what_of_the_owners_is_replaced() {
+    let e = Env::new();
+    e.good();
+    e.npm.with(|s| {
+        let chat = &mut s.proxy[0];
+        chat["forward_port"] = json!(9999);
+        let own = format!(
+            "{}add_header X-Mine yes;\n",
+            chat["advanced_config"].as_str().unwrap()
+        );
+        chat["advanced_config"] = json!(own);
+    });
+    let writes = e.npm.with(|s| s.writes().len());
+    let (ok, text) = Env::output(&mut e.command(&[]));
+    assert!(!ok, "{text}");
+    has(
+        &text,
+        &["forward port 9999 -> 8080", "add_header X-Mine yes;", "go"],
+    );
+    assert_eq!(e.npm.with(|s| s.writes().len()), writes);
+}
+
+#[test]
+fn a_name_that_a_wildcard_host_answers_is_said() {
+    let e = Env::new();
+    e.npm.with(|s| {
+        s.proxy
+            .push(json!({"id": 1, "domain_names": ["*.example.org"],
+            "forward_scheme": "http", "forward_host": "blog", "forward_port": 80,
+            "enabled": true, "meta": {}}));
+    });
+    let (_, text) = Env::output(&mut e.command(&[]));
+    has(
+        &text,
+        &["until now answered by *.example.org, a proxy host to http://blog:80"],
+    );
+}
+
+#[test]
+fn a_certificate_that_is_nearly_over_is_not_chosen_over_a_good_one() {
+    let e = Env::new();
+    let soon = std::time::SystemTime::now() + std::time::Duration::from_secs(86_400);
+    let soon = soon
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    e.npm.with(|s| {
+        s.certificates = vec![
+            json!({"id": 3, "provider": "other", "domain_names": [CHAT],
+                   "expires_on": date(soon)}),
+            json!({"id": 4, "provider": "other", "domain_names": ["*.example.org", DOMAIN],
+                   "expires_on": "2099-01-01 00:00:00"}),
+        ];
+    });
+    e.good();
+    e.npm
+        .with(|s| assert_eq!(s.host(CHAT)["certificate_id"], 4));
+}
+
+/// `2026-03-04 05:06:07`, as Nginx Proxy Manager writes it.
+fn date(seconds: u64) -> String {
+    let out = Command::new("date")
+        .args(["-u", "+%F %T", "-d", &format!("@{seconds}")])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+fn after_a_time_out_no_certificate_is_asked_for_again() {
+    for gateway in [false, true] {
+        let e = Env::new();
+        e.npm.with(|s| {
+            s.gateway_gives_up = gateway;
+            s.writes_left = (!gateway).then_some(0);
+        });
+        let text = e.bad();
+        has(&text, &["Let's Encrypt limits", "wait some minutes"]);
+        assert_eq!(
+            e.npm.with(|s| s.writes()),
+            ["POST /api/nginx/certificates"],
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn only_a_real_rule_for_the_discovery_path_is_enough() {
+    let site = |enabled: bool, advanced: String| {
+        json!({"id": 1, "domain_names": [DOMAIN, "www.example.org"],
+            "forward_scheme": "http", "forward_host": "blog", "forward_port": 80,
+            "enabled": enabled, "meta": {}, "advanced_config": advanced})
+    };
+    let e = Env::new();
+    let note = "gzip on; # /.well-known/polyproto-core todo\n# /.well-known/polyproto-core";
+    e.npm.with(|s| s.proxy.push(site(false, note.into())));
+    has(&e.bad(), &["not ours", "For example.org,"]);
+    let e = Env::new();
+    let rule = e.read("proxy/npm-domain.conf");
+    e.npm.with(|s| s.proxy.push(site(false, rule)));
+    has(&e.bad(), &["example.org: it is switched off"]);
+}
+
+#[test]
+fn what_was_written_and_not_read_back_is_not_called_unmade() {
+    let e = Env::new();
+    e.npm.with(|s| s.no_reading_back = true);
+    let text = e.bad();
+    has(
+        &text,
+        &["chat.example.org: made, but it could not be checked"],
+    );
+    assert!(!text.contains("chat.example.org: not made"), "{text}");
+}
+
+#[test]
+fn a_stop_after_the_last_write_leaves_nothing_undone() {
+    let e = Env::new();
+    let answers = harmony_deploy::plan::saved_answers(&e.dir())
+        .unwrap()
+        .unwrap();
+    let hosts = harmony_deploy::snippets::npm_hosts(&answers);
+    let mut api = Api::new(Address::parse(&e.npm.url).unwrap()).unwrap();
+    api.sign_in(EMAIL, PASSWORD, &mut || Ok(String::new()))
+        .unwrap();
+    let plan = npm::plan(&api, &hosts).unwrap();
+    let stop = || e.npm.with(|s| s.writes().len()) >= 6;
+    let outcome = npm::apply(&api, &plan, &stop, &|_| {});
+    assert_eq!(outcome.left, "");
+    assert_eq!(outcome.done.lines().count(), 3);
+}
+
 /// The wizard in a real terminal, to where it offers to set up Nginx Proxy Manager, and on to the
 /// question for its address.
 fn from_the_wizard(e: &Env, then: &[&str]) -> (bool, String) {
@@ -703,8 +969,8 @@ fn from_the_wizard(e: &Env, then: &[&str]) -> (bool, String) {
         .env("XDG_STATE_HOME", e.tmp.path().join("state"))
         .output()
         .unwrap();
-    let said = String::from_utf8_lossy(&out.stdout).into_owned()
-        + &String::from_utf8_lossy(&out.stderr);
+    let said =
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     let _ = std::fs::remove_dir_all(dir);
     (out.status.success(), said)
 }
@@ -726,13 +992,7 @@ fn set_up_from_the_wizard() {
     let email = format!("type {EMAIL}\\r");
     let password = format!("type {PASSWORD}\\r");
     for run in 0..5 {
-        let mut steps = vec![
-            &*url,
-            "read Email:",
-            &email,
-            "read Password:",
-            &password,
-        ];
+        let mut steps = vec![&*url, "read Email:", &email, "read Password:", &password];
         // The first one makes everything, and then there is nothing to say yes to.
         steps.extend(match run {
             0 => ["read Do this?", r"type y\r"],
