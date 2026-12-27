@@ -1636,6 +1636,12 @@ fn volumes_of_another_engine_count() {
         ("both", "true", "true"),
         ("podman-has-it", "true", has),
         ("podman-is-silent", "true", "exit 1"),
+        // Another stack's, whose name begins the same way.
+        (
+            "another-stack",
+            "true",
+            "[ \"$1\" = volume ] && echo harmony_test_postgres-data; true",
+        ),
     ] {
         program(&tmp.path().join(folder), "docker", docker);
         program(&tmp.path().join(folder), "podman", podman);
@@ -1643,6 +1649,9 @@ fn volumes_of_another_engine_count() {
     assert!(init("one.example.org", "both").status.success());
     refused(init("two.example.org", "podman-has-it"));
     refused(init("two.example.org", "podman-is-silent"));
+    let out = init("two.example.org", "another-stack");
+    assert!(out.status.success(), "{out:?}");
+    assert!(init("one.example.org", "both").status.success());
     let out = init("two.example.org", "both");
     assert!(
         out.status.success(),
@@ -2184,4 +2193,37 @@ fn the_start_gives_back_where_the_old_messages_lie() {
     });
     let left = last.expect("never only the start").expect("no word");
     assert!(left.contains(".before-"), "{left}");
+}
+
+/// podman has the stack, and docker, the first of the two, has nothing.
+#[test]
+fn a_failed_upgrade_goes_back_with_the_engine_it_used() {
+    let e = Env::new();
+    let other = stand_in(&e.other());
+    let path = e.engines(&other, &stand_in(&e.fake()));
+    fs::copy(e.fake().join("images"), e.other().join("images")).unwrap();
+    e.state("fails-once", "up -d");
+    e.found(&path, "upgrade", &["--yes", "--image", "x/new:2"])
+        .bad(&["The old version is running again"]);
+    assert!(e.runs() && e.is("7 hello"));
+    assert_eq!(e.done_by_other(), Vec::<String>::new());
+}
+
+#[test]
+fn a_reset_names_its_own_volumes_and_no_other_stacks() {
+    let e = Env::with(&["--storage", "volumes"]);
+    let others = "harmony_test_postgres-data harmony_test_harmony-data";
+    let copy = "harmony_postgres-data-before-1";
+    e.state("more-volumes", &format!("{others} {copy}"));
+    let out = e
+        .run("reset", &["--confirm", "example.org", "--no-backup"])
+        .good();
+    let how = fs::read_to_string(aside(&e).join("HOW-TO-GO-BACK.txt")).unwrap();
+    for text in [&out.text, &how] {
+        assert!(!text.contains("harmony_test"), "{text}");
+        for volume in ["harmony_postgres-data", "harmony_pocket-id-data", copy] {
+            assert!(text.contains(volume), "no {volume} in:\n{text}");
+        }
+    }
+    assert!(!how.contains("begin with"), "{how}");
 }

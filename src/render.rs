@@ -127,6 +127,18 @@ pub(crate) fn volume_names(project: &str) -> [String; 5] {
     ["postgres", "harmony", "pocket-id", "caddy", "coturn"].map(|s| format!("{project}_{s}-data"))
 }
 
+/// Whether `name` is a volume of the stack, or a copy that a restore made of one.
+pub(crate) fn is_volume_of(project: &str, name: &str) -> bool {
+    volume_names(project).iter().any(|volume| {
+        name.strip_prefix(volume.as_str()).is_some_and(|rest| {
+            rest.is_empty()
+                || ["-before-", ".restored-", ".new-"]
+                    .iter()
+                    .any(|copy| rest.starts_with(copy))
+        })
+    })
+}
+
 /// The names compose gives the named volumes.
 pub fn volumes(a: &Answers) -> Vec<String> {
     match a.storage {

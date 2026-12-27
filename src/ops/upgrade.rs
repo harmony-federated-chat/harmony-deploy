@@ -693,6 +693,12 @@ fn compose_files(stack: &Stack) -> Vec<String> {
 
 /// Nobody has reached the new version: the old one comes back with the data from before.
 fn go_back(cx: &Context, dir: &Path, u: Unfinished, why: &Error) -> Error {
+    // The same engine: by now the containers may be gone, and another one would look as good.
+    let used = u.engine.clone();
+    let cx = &Context {
+        engine: cx.engine.or(Some(&used)),
+        ..*cx
+    };
     cx.step("The new version did not come up. Going back to the old one");
     let up = u.upgrade.clone();
     let (from, backup) = up.map_or_else(Default::default, |up| (up.from, up.backup));

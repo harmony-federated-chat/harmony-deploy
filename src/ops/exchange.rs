@@ -726,7 +726,7 @@ pub(crate) fn left_overs(engine: &Engine, dir: &Path, project: &str) -> Vec<Stri
         found.extend(ours.map(|n| at.join(n).display().to_string()));
     }
     let volumes = engine.ask(&["volume", "ls", "-q"]).unwrap_or_default();
-    let ours = |v: &&str| v.starts_with(&format!("{project}_")) && v.contains("-data.new-2");
+    let ours = |v: &&str| render::is_volume_of(project, v) && v.contains("-data.new-2");
     found.extend(volumes.lines().filter(ours).map(str::to_owned));
     found.sort();
     found.iter().map(|f| remove_command(engine, f)).collect()

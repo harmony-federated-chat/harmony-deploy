@@ -78,11 +78,10 @@ pub fn run(cx: &Context, dir: &Path, typed: &str, with_backup: bool) -> Result<R
     }
     let mut answers = plan::saved_answers(dir)?.unwrap_or_default();
     let (engine, containers) = stack.engine(cx)?;
-    let prefix = format!("{}_", stack.project);
     let volumes = engine.ask(&["volume", "ls", "-q"])?;
     let volumes: Vec<_> = volumes
         .lines()
-        .filter(|v| stack.storage == Storage::Volumes && v.starts_with(&prefix))
+        .filter(|v| stack.storage == Storage::Volumes && render::is_volume_of(&stack.project, v))
         .map(str::to_owned)
         .collect();
     let backup = if with_backup {
@@ -145,7 +144,7 @@ pub fn run(cx: &Context, dir: &Path, typed: &str, with_backup: bool) -> Result<R
         )));
     }
     let how_to_go_back = aside.join("HOW-TO-GO-BACK.txt");
-    let text = go_back(&stack, &engine, &aside);
+    let text = go_back(&stack, &engine, &aside, &volumes);
     fs::write(&how_to_go_back, text).map_err(|e| io_error("write", &how_to_go_back, &e))?;
     let owner = fs::metadata(dir).map_err(|e| io_error("open", dir, &e))?;
     if apply::is_root() {
@@ -223,7 +222,7 @@ fn half_moved(stack: &Stack, aside: &Path, how_to_start: &str) -> String {
     )
 }
 
-fn go_back(stack: &Stack, engine: &Engine, aside: &Path) -> String {
+fn go_back(stack: &Stack, engine: &Engine, aside: &Path, volumes: &[String]) -> String {
     let (dir, e) = (stack.dir.display(), engine.name());
     format!(
         "The server {domain} as it was before the full reset. Whoever has these files has its\n\
@@ -243,10 +242,10 @@ fn go_back(stack: &Stack, engine: &Engine, aside: &Path) -> String {
          When you are sure that you do not need it any more, delete this folder{volumes}.\n",
         domain = stack.domain,
         aside = aside.display(),
-        volumes = if stack.storage == Storage::Volumes {
-            format!(" and the volumes that begin with {}_", stack.project)
-        } else {
+        volumes = if volumes.is_empty() {
             String::new()
+        } else {
+            format!(", and these volumes:\n  {}", volumes.join("\n  "))
         }
     )
 }

@@ -51,6 +51,8 @@ if read("kill").strip():
     if left <= 0: os.kill(os.getppid(), signal.SIGKILL); sys.exit(1)
 fails = read("fails").strip()
 if fails and fails in line: die(f"told to fail; the secret is {os.environ.get('POSTGRES_PASSWORD', '')}")
+once = read("fails-once").strip()
+if once and once in line: write("fails-once", ""); die("told to fail once")
 hangs = read("hangs").strip()
 if hangs and hangs in line: time.sleep(60)
 slow = read("slow").strip()
