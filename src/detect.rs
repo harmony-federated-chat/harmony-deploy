@@ -7,10 +7,10 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::net;
+use crate::ops::engine::ask_within;
 use crate::proxy::{Kind, Software};
 
 /// How long one question may take.
@@ -357,32 +357,8 @@ impl Machine for Real {
     }
 
     fn run(&self, program: &str, args: &[&str]) -> Option<String> {
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut out = child.stdout.take()?;
-        let reader = std::thread::spawn(move || {
-            let mut text = Vec::new();
-            let _ = out.read_to_end(&mut text);
-            String::from_utf8_lossy(&text).into_owned()
-        });
         // A slow disk or a sleeping podman needs a while.
-        let end = Instant::now() + 4 * SHORT;
-        loop {
-            match child.try_wait().ok()? {
-                Some(status) => return reader.join().ok().filter(|_| status.success()),
-                None if Instant::now() > end => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                None => std::thread::sleep(Duration::from_millis(30)),
-            }
-        }
+        ask_within(program, args, 4 * SHORT)
     }
 
     fn programs(&self) -> Vec<String> {

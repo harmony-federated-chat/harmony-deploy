@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use crate::answers::Answers;
 use crate::detect::{self, Look, Machine, Record, Suggestion};
+use crate::ops::engine::Engine;
 use crate::ops::{self, Context, Progress, reset, start, upgrade};
 use crate::plan::{Allow, DnsRecord, Plan, plan};
 use crate::{Error, Result, apply, local, report, settings};
@@ -209,8 +210,10 @@ pub fn prepare(cx: &Context, dir: &Path, mut answers: Answers) -> Result<Ready> 
     };
     let mut plan = plan(dir, &answers, allow)?;
     plan.warnings.extend(local::warnings(&answers));
-    let (engine, podman) =
-        start::engine(cx, &plan.project).unwrap_or_else(|_| ("docker".into(), false));
+    let (engine, podman) = Engine::with_project(cx, &plan.project).map_or_else(
+        |_| ("docker".into(), false),
+        |e| (e.name().to_owned(), e.is_podman()),
+    );
     if cannot_start.is_none() {
         cannot_start = start::check(cx, &plan).err().map(|e| e.0);
     }

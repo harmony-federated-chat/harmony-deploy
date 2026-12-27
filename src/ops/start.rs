@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
-use super::engine::{Container, Engine};
+use super::engine::{Container, Engine, is_from};
 use super::restore::{down, fetch, start, wait_until_ready};
 use super::{Context, Service, Stack, unfinished};
 use crate::plan::Plan;
@@ -18,12 +18,6 @@ pub struct Started {
     pub link: Option<String>,
     /// It is from an earlier start, so somebody may have used it.
     pub is_old: bool,
-}
-
-/// The engine that will be used: its name, and whether it is podman.
-pub fn engine(cx: &Context, project: &str) -> Result<(String, bool)> {
-    let engine = Engine::with_project(cx, project)?;
-    Ok((engine.name().to_owned(), engine.is_podman()))
 }
 
 /// Whether the firewall rules must be in place before [`up`].
@@ -39,16 +33,10 @@ pub fn needs_firewall(cx: &Context, plan: &Plan) -> Result<bool> {
 pub fn check(cx: &Context, plan: &Plan) -> Result<()> {
     let engine = Engine::with_project(cx, &plan.project)?;
     let containers = engine.containers(&plan.project)?;
-    let other = containers.iter().find(|c| !c.is_from(&plan.dir));
-    let taken = if let Some(other) = other {
-        format!("the containers from {}", other.folder)
-    } else {
-        let there = engine.ask(&["volume", "ls", "-q"])?;
-        let old = |v: &&str| plan.new_volumes.iter().any(|n| n == v);
-        match there.lines().find(old) {
-            Some(volume) => format!("the volume {volume}"),
-            None => return Ok(()),
-        }
+    let folders = containers.iter().map(|c| c.folder.as_str());
+    let volumes = || engine.ask(&["volume", "ls", "-q"]);
+    let Some(taken) = taken_by(plan, folders, volumes)? else {
+        return Ok(());
     };
     Err(Error(format!(
         "There is already a stack called {0}: {taken}. Starting this one would replace it. For a \
@@ -59,6 +47,30 @@ pub fn check(cx: &Context, plan: &Plan) -> Result<()> {
     )))
 }
 
+/// What has the stack's name already: containers from another folder, or volumes that the plan
+/// would take for new ones. For this and `init --up`.
+pub fn taken_by<'a>(
+    plan: &Plan,
+    folders: impl IntoIterator<Item = &'a str>,
+    volumes: impl FnOnce() -> Result<String>,
+) -> Result<Option<String>> {
+    if let Some(other) = folders.into_iter().find(|f| !is_from(f, &plan.dir)) {
+        return Ok(Some(format!("the containers from {other}")));
+    }
+    if plan.new_volumes.is_empty() {
+        return Ok(None);
+    }
+    let there = volumes()?;
+    let old = |v: &&str| plan.new_volumes.iter().any(|n| n == v);
+    Ok(there.lines().find(old).map(|v| format!("the volume {v}")))
+}
+
+/// Whether `service` is Harmony by a name that it had with the proxy of before.
+pub fn has_other_name(service: &str, plan: &Plan) -> bool {
+    let shared = format!("{}-server", plan.project);
+    (service == "harmony" || service == shared) && service != plan.harmony_service
+}
+
 /// Whether a part of the stack runs.
 pub fn runs(cx: &Context, project: &str) -> bool {
     Engine::with_project(cx, project)
@@ -67,7 +79,7 @@ pub fn runs(cx: &Context, project: &str) -> bool {
 }
 
 /// When a file the stack is made from was last changed, in seconds since 1970.
-pub fn newest_change(dir: &Path) -> u64 {
+fn newest_change(dir: &Path) -> u64 {
     let mut newest = SystemTime::UNIX_EPOCH;
     let mut left: Vec<PathBuf> = [
         render::ENV,
@@ -87,16 +99,20 @@ pub fn newest_change(dir: &Path) -> u64 {
     newest.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Whether a container was made before the files were last changed, now or in an earlier run.
+/// Whether one of the containers, made at `created` (a line each, in seconds since 1970), was
+/// made before the files were last changed, now or in an earlier run.
+pub fn is_made_before(created: &str, dir: &Path) -> bool {
+    let oldest = created.lines().filter_map(|l| l.trim().parse().ok()).min();
+    oldest.unwrap_or(0) <= newest_change(dir)
+}
+
 fn is_older_than_files(engine: &Engine, containers: &[Container], dir: &Path) -> Result<bool> {
     if containers.is_empty() {
         return Ok(false);
     }
     let mut args = vec!["inspect", "-f", "{{.Created.Unix}}"];
     args.extend(containers.iter().map(|c| c.id.as_str()));
-    let created = engine.ask(&args)?;
-    let oldest = created.lines().filter_map(|l| l.trim().parse().ok()).min();
-    Ok(oldest.unwrap_or(0) <= newest_change(dir))
+    Ok(is_made_before(&engine.ask(&args)?, dir))
 }
 
 /// Starts it and waits until it answers.
@@ -123,8 +139,7 @@ pub fn up(cx: &Context, plan: &Plan) -> Result<Started> {
     cx.check_cancel()?;
     // podman-compose cannot replace the containers of a running stack, and compose cannot change
     // a network that containers with other names are still on.
-    let gone =
-        |c: &Container| stack.is(&c.service, Service::Harmony) && c.service != plan.harmony_service;
+    let gone = |c: &Container| has_other_name(&c.service, plan);
     let replace = engine.is_podman() && is_older_than_files(&engine, &containers, dir)?;
     let old = |all: &[Container]| Some(stack.container(all, Service::Harmony)?.id.clone());
     let old_id = old(&containers);

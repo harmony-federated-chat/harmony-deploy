@@ -11,7 +11,8 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use harmony_deploy::ops::{mark_started, start::newest_change};
+use harmony_deploy::ops::mark_started;
+use harmony_deploy::ops::start::{has_other_name, is_made_before, taken_by};
 use harmony_deploy::plan::Plan;
 use harmony_deploy::{Error, Result, env_file, render};
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -56,27 +57,11 @@ impl Engine {
     /// Compose goes by the project name: `up` would replace the containers of another folder
     /// with the same name, and open its volumes.
     pub fn check_project(&self, plan: &Plan) -> Result<()> {
-        let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
-        let dir = real(&plan.dir);
-        let other = self
-            .containers(&plan.project)?
-            .into_iter()
-            .find(|c| !c.folder.is_empty() && real(Path::new(&c.folder)) != dir);
-        let taken = if let Some(other) = other {
-            format!("the containers from {}", other.folder)
-        } else {
-            let there = if plan.new_volumes.is_empty() {
-                String::new()
-            } else {
-                self.ask(&["volume", "ls", "-q"])?
-            };
-            match there
-                .lines()
-                .find(|v| plan.new_volumes.iter().any(|n| n == v))
-            {
-                Some(volume) => format!("the volume {volume}"),
-                None => return Ok(()),
-            }
+        let containers = self.containers(&plan.project)?;
+        let folders = containers.iter().map(|c| c.folder.as_str());
+        let volumes = || self.ask(&["volume", "ls", "-q"]);
+        let Some(taken) = taken_by(plan, folders, volumes)? else {
+            return Ok(());
         };
         Err(Error(format!(
             "There is already a stack called {0}: {taken}. Nothing was changed.\n\
@@ -173,11 +158,8 @@ impl Engine {
             "--format",
             "{{.Label \"com.docker.compose.service\"}}",
         ])?;
-        let shared = format!("{}-server", plan.project);
-        Ok(services
-            .lines()
-            .map(str::trim)
-            .any(|s| (s == "harmony" || s == shared) && s != plan.harmony_service))
+        let mut services = services.lines().map(str::trim);
+        Ok(services.any(|s| has_other_name(s, plan)))
     }
 
     /// Whether a container was made before the files were last changed, in this run or before.
@@ -188,9 +170,7 @@ impl Engine {
         }
         let mut args = vec!["inspect", "-f", "{{.Created.Unix}}"];
         args.extend(containers.iter().map(|c| c.id.as_str()));
-        let created = self.ask(&args)?;
-        let oldest = created.lines().filter_map(|l| l.trim().parse().ok()).min();
-        Ok(oldest.unwrap_or(0) <= newest_change(&plan.dir))
+        Ok(is_made_before(&self.ask(&args)?, &plan.dir))
     }
 
     fn command(&self, args: &[&str]) -> Run {

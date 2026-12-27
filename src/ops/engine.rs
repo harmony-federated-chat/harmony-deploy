@@ -37,9 +37,24 @@ pub(crate) struct Container {
 
 impl Container {
     pub fn is_from(&self, dir: &Path) -> bool {
-        let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
-        self.folder.is_empty() || real(Path::new(&self.folder)) == real(dir)
+        is_from(&self.folder, dir)
     }
+}
+
+/// Whether compose made a container from `dir`, as far as `folder`, its label, tells.
+pub(crate) fn is_from(folder: &str, dir: &Path) -> bool {
+    let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+    folder.is_empty() || real(Path::new(folder)) == real(dir)
+}
+
+/// What a program says, if it ends well and within `limit`: for a look around the machine.
+pub(crate) fn ask_within(program: &str, args: &[&str], limit: Duration) -> Option<String> {
+    let engine = Engine {
+        program: program.to_owned(),
+        cancel: None,
+        hidden: Vec::new(),
+    };
+    engine.call(args).limit(limit).output().ok()
 }
 
 impl<'a> Engine<'a> {
