@@ -21,6 +21,8 @@ use crate::{Error, Result, managed, render};
 
 /// Something that hangs must not hang forever.
 pub(crate) const LIMIT: Duration = Duration::from_secs(600);
+/// For each engine to say what it has, where nothing is done with the answer but to tell.
+pub(crate) const SOON: Duration = Duration::from_secs(8);
 pub(crate) const TOO_LONG: &str = "did not end in time";
 
 pub(crate) struct Engine<'a> {
@@ -29,29 +31,118 @@ pub(crate) struct Engine<'a> {
     hidden: Vec<String>,
 }
 
-/// An engine that did not say what it has, while no other one is known to have the server.
+/// Why no engine was chosen: one did not say what it has, or two have the server.
 pub(crate) struct Refused {
+    /// The one that did not answer, or the first of the two.
     pub program: String,
-    /// In its own words.
+    /// In the engine's own words, or which two have it.
     pub why: Error,
     /// The other ones that are installed.
     others: Vec<String>,
+    /// Two have the server.
+    pub conflict: bool,
+    /// The first that did say what it has.
+    pub answering: Option<String>,
 }
 
 impl Refused {
-    pub fn advice(&self) -> Error {
+    /// Without a word on what was or was not done.
+    pub fn reason(&self) -> String {
+        let program = &self.program;
         let Some(other) = self.others.first() else {
-            return Error(self.why.0.clone());
+            return self.why.0.clone();
         };
-        Error(format!(
+        if self.conflict {
+            return format!(
+                "{}\nSay which one is the server's with --engine: --engine {program} or --engine \
+                 {other}.",
+                self.why
+            );
+        }
+        format!(
             "{}\n{program} and {other} are both installed, and it cannot be told whether {program} \
-             runs this server. Nothing was changed.\nSolve that first, for example run this as the \
-             user who runs the server, or with sudo. If the server is run with {other}, say so with \
-             --engine {other}.",
-            self.why,
-            program = self.program,
-        ))
+             runs this server.\nSolve that first, for example run this as the user who runs the \
+             server, or with sudo. If the server is run with {other}, say so with --engine {other}.",
+            self.why
+        )
     }
+
+    pub fn advice(&self) -> Error {
+        if self.others.is_empty() {
+            return Error(self.why.0.clone());
+        }
+        Error(format!("{}\nNothing was changed.", self.reason()))
+    }
+}
+
+/// What an engine has of a stack.
+#[derive(Clone, Copy, Default)]
+struct Has {
+    /// Containers from this folder that run, or are about to again.
+    running: bool,
+    /// Ones from this folder that do not.
+    stopped: bool,
+    /// Containers of the same name from another folder.
+    elsewhere: bool,
+    volumes: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Pick {
+    Take(usize),
+    /// This one did not answer, and it could be the server's.
+    Failed(usize, String),
+    /// Both have it, in this way.
+    Both(usize, usize, &'static str),
+}
+
+/// A way to have a stack, and what to say when two have it that way.
+type Proof = (fn(&Has) -> bool, &'static str);
+
+/// Which engine a folder's stack belongs to, from what each said. A mistake here moves the data
+/// away under a running server, or starts a second one on it. For a folder with a `server`:
+///
+/// 1. The one that runs containers from the folder.
+/// 2. Else, when one did not answer, none: what the others have is no proof.
+/// 3. Else the one with stopped containers from the folder, then the one with its volumes.
+///
+/// Two that are equal in this are none either. A folder without a server takes what it can get.
+fn pick(said: &[std::result::Result<Has, String>], server: bool) -> Pick {
+    let with = |what: fn(&Has) -> bool| {
+        let mut found = said
+            .iter()
+            .enumerate()
+            .filter(move |(_, s)| s.as_ref().is_ok_and(what))
+            .map(|(i, _)| i);
+        (found.next(), found.next())
+    };
+    let failed = said
+        .iter()
+        .enumerate()
+        .find_map(|(i, s)| Some((i, s.as_ref().err()?.clone())));
+    let steps: [Proof; 3] = [
+        (|h| h.running, "run containers of this folder"),
+        (|h| h.stopped, "have stopped containers of this folder"),
+        (|h| h.volumes, "have volumes of this stack"),
+    ];
+    for (step, (what, both)) in steps.into_iter().enumerate() {
+        if step == 1
+            && server
+            && let Some((i, why)) = &failed
+        {
+            return Pick::Failed(*i, why.clone());
+        }
+        match with(what) {
+            (Some(one), Some(other)) if server || step == 0 => {
+                return Pick::Both(one, other, both);
+            }
+            (Some(one), _) => return Pick::Take(one),
+            _ => {}
+        }
+    }
+    let elsewhere = with(|h| h.elsewhere).0;
+    let answered = said.iter().position(std::result::Result::is_ok);
+    Pick::Take(elsewhere.or(answered).unwrap_or(0))
 }
 
 /// Whether harmony-deploy's files are in `dir`, or what it leaves when it is cut off.
@@ -77,6 +168,8 @@ pub(crate) fn installed() -> Vec<&'static str> {
 pub(crate) struct Container {
     pub id: String,
     pub running: bool,
+    /// Running, or in a state from which it goes on by itself or at once.
+    pub live: bool,
     pub service: String,
     /// The folder compose made it from, if the engine knows.
     pub folder: String,
@@ -126,16 +219,14 @@ impl<'a> Engine<'a> {
         all.map(|name| Self::new(cx, name)).collect()
     }
 
-    /// The engine to use for the stack called `project` in `dir`. When several are installed: the
-    /// one that has the stack's containers, or else the one with its volumes. When none has it and
-    /// one did not say what it has, a server that is there stops here, and a new folder takes the
-    /// first that answers.
+    /// The engine to use for the stack in `dir`. It is called `project` when the folder has none
+    /// yet. See [`pick`] for the rule.
     pub fn with_project(cx: &Context<'a>, dir: &Path, project: &str) -> Result<Self> {
         Self::choose(cx, dir, project, LIMIT).map_err(|refused| refused.advice())
     }
 
-    /// The same, but each engine has only `limit` to say what it has, and the one that did not
-    /// is given by itself.
+    /// The same, but each engine has only `limit` to say what it has, and why none was chosen is
+    /// given in its parts.
     pub fn choose(
         cx: &Context<'a>,
         dir: &Path,
@@ -146,67 +237,71 @@ impl<'a> Engine<'a> {
             return Ok(Self::new(cx, program));
         }
         let mut installed = Self::all(cx);
-        let mut best = 0;
-        if installed.len() > 1 {
-            let lists: Vec<_> = installed.iter().map(|e| e.list(project, limit)).collect();
-            let containers = |here: bool| {
-                lists.iter().position(|l| {
-                    l.as_ref()
-                        .is_ok_and(|l| l.iter().any(|c| !here || c.is_from(dir)))
+        if installed.len() < 2 {
+            return installed.pop().ok_or_else(|| {
+                Box::new(Refused {
+                    program: "docker".into(),
+                    why: Error(
+                        "Neither docker nor podman is installed here. If you have it somewhere \
+                         else, give its path with --engine."
+                            .into(),
+                    ),
+                    others: Vec::new(),
+                    conflict: false,
+                    answering: None,
                 })
-            };
-            best = if let Some(found) = containers(true) {
-                found
-            } else {
-                // Volumes of this name are not those of a server that keeps its data in the folder.
-                let bind = matches!(Stack::find(dir), Ok(Some(s)) if s.storage == Storage::Bind);
-                let volumes: Vec<_> = installed
-                    .iter()
-                    .zip(&lists)
-                    .map(|(e, list)| match list {
-                        Ok(_) if !bind => e.volumes_of(project, limit),
-                        _ => Ok(false),
-                    })
-                    .collect();
-                let with_volumes = volumes.iter().position(|v| matches!(v, Ok(true)));
-                let failed = lists
-                    .iter()
-                    .zip(&volumes)
-                    .enumerate()
-                    .find_map(|(i, both)| {
-                        let why = both.0.as_ref().err().or(both.1.as_ref().err())?;
-                        Some((i, why.0.clone()))
-                    });
-                match failed {
-                    None => containers(false).or(with_volumes).unwrap_or(0),
-                    Some((i, why)) => match with_volumes {
-                        Some(found) => found,
-                        None if has_server(dir) => {
-                            let program = installed.remove(i).program;
-                            return Err(Box::new(Refused {
-                                program,
-                                why: Error(why),
-                                others: installed.into_iter().map(|e| e.program).collect(),
-                            }));
-                        }
-                        None => containers(false)
-                            .or_else(|| lists.iter().position(Result::is_ok))
-                            .unwrap_or(0),
-                    },
-                }
-            };
+            });
         }
-        installed.into_iter().nth(best).ok_or_else(|| {
-            Box::new(Refused {
-                program: "docker".into(),
-                why: Error(
-                    "Neither docker nor podman is installed here. If you have it somewhere else, \
-                     give its path with --engine."
-                        .into(),
-                ),
-                others: Vec::new(),
+        // A backup of another server has another name: the folder's says who runs what is there.
+        let stack = Stack::find(dir).ok().flatten();
+        let project = stack.as_ref().map_or(project, |s| &s.project);
+        // Volumes of this name are not those of a server that keeps its data in the folder.
+        let bind = stack.as_ref().is_some_and(|s| s.storage == Storage::Bind);
+        let lists: Vec<_> = installed.iter().map(|e| e.list(project, limit)).collect();
+        let mut said: Vec<std::result::Result<Has, String>> = lists
+            .into_iter()
+            .map(|list| {
+                let list = list.map_err(|e| e.0)?;
+                let here = |live: bool| list.iter().any(|c| c.is_from(dir) && c.live == live);
+                Ok(Has {
+                    running: here(true),
+                    stopped: here(false),
+                    elsewhere: list.iter().any(|c| !c.is_from(dir)),
+                    volumes: false,
+                })
             })
-        })
+            .collect();
+        // Only asked when nobody runs it: then they count.
+        let runs = said.iter().any(|s| s.as_ref().is_ok_and(|s| s.running));
+        if !runs && !bind {
+            for (engine, said) in installed.iter().zip(&mut said) {
+                if let Ok(has) = said {
+                    match engine.volumes_of(project, limit) {
+                        Ok(volumes) => has.volumes = volumes,
+                        Err(e) => *said = Err(e.0),
+                    }
+                }
+            }
+        }
+        let (program, why, conflict) = match pick(&said, has_server(dir)) {
+            Pick::Take(found) => return Ok(installed.swap_remove(found)),
+            Pick::Failed(failed, why) => (failed, why, false),
+            Pick::Both(one, other, what) => {
+                let names = [&installed[one].program, &installed[other].program];
+                let why = format!("{} and {} both {what}.", names[0], names[1]);
+                (one, why, true)
+            }
+        };
+        let answering = said.iter().position(std::result::Result::is_ok);
+        let answering = answering.map(|i| installed[i].program.clone());
+        let program = installed.remove(program).program;
+        Err(Box::new(Refused {
+            program,
+            why: Error(why),
+            others: installed.into_iter().map(|e| e.program).collect(),
+            conflict,
+            answering,
+        }))
     }
 
     pub fn name(&self) -> &str {
@@ -291,9 +386,12 @@ impl<'a> Engine<'a> {
             .lines()
             .filter_map(|line| {
                 let mut parts = line.splitn(4, '|').map(|p| p.trim().to_owned());
+                let id = parts.next().filter(|id| !id.is_empty())?;
+                let state = parts.next()?;
                 Some(Container {
-                    id: parts.next().filter(|id| !id.is_empty())?,
-                    running: parts.next()? == "running",
+                    id,
+                    running: state == "running",
+                    live: ["running", "restarting", "paused"].contains(&state.as_str()),
                     service: parts.next()?,
                     folder: parts.next()?,
                 })
@@ -739,6 +837,62 @@ mod tests {
             assert_eq!(e.unwrap_err().0, "Stopped.");
         });
         assert!(begin.elapsed() < Duration::from_secs(20));
+    }
+
+    const DENIED: &str = "permission denied";
+
+    fn has(running: bool, stopped: bool, volumes: bool) -> std::result::Result<Has, String> {
+        Ok(Has {
+            running,
+            stopped,
+            volumes,
+            elsewhere: false,
+        })
+    }
+
+    /// Rule 1: what runs the server wins, over whatever the other has or says.
+    #[test]
+    fn a_running_server_decides() {
+        let runs = || has(true, false, false);
+        for other in [has(false, true, true), Err(DENIED.into())] {
+            assert_eq!(pick(&[other.clone(), runs()], true), Pick::Take(1));
+            assert_eq!(pick(&[runs(), other], true), Pick::Take(0));
+        }
+        let both = pick(&[runs(), runs()], true);
+        assert!(matches!(both, Pick::Both(0, 1, _)), "{both:?}");
+    }
+
+    /// Rule 2: while an engine does not answer, nothing but a running server is proof. Rule 3
+    /// counts only when all answered.
+    #[test]
+    fn leftovers_are_no_proof_while_an_engine_does_not_answer() {
+        let failed = || Err(DENIED.to_owned());
+        for left in [
+            has(false, true, false),
+            has(false, false, true),
+            has(false, true, true),
+            has(false, false, false),
+        ] {
+            let said = [left.clone(), failed()];
+            assert_eq!(pick(&said, true), Pick::Failed(1, DENIED.into()));
+            let said = [failed(), left.clone()];
+            assert_eq!(pick(&said, true), Pick::Failed(0, DENIED.into()));
+            // A new folder has nothing to lose.
+            assert_eq!(pick(&[failed(), left], false), Pick::Take(1));
+        }
+        let (stopped, volumes) = (has(false, true, false), has(false, false, true));
+        assert_eq!(
+            pick(&[volumes.clone(), stopped.clone()], true),
+            Pick::Take(1)
+        );
+        assert_eq!(
+            pick(&[has(false, false, false), volumes.clone()], true),
+            Pick::Take(1)
+        );
+        for same in [stopped, volumes] {
+            let both = pick(&[same.clone(), same], true);
+            assert!(matches!(both, Pick::Both(0, 1, _)), "{both:?}");
+        }
     }
 
     #[test]

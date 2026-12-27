@@ -19,6 +19,7 @@ use super::{Context, STACK_DIRS, Service, Stack, backup, images, size, stack_fil
 use crate::answers::{self, Answers, Storage};
 use crate::plan::{Firewall, OVERRIDES, project_of, read, saved_answers};
 use crate::proxy::Kind;
+use crate::render::DataCopy;
 use crate::{Error, Result, apply, env_file, io_error, managed, net, render};
 
 /// The data, with the part of the backup it is in (the database is loaded).
@@ -238,7 +239,7 @@ pub(crate) fn exists(engine: &Engine, place: &str) -> Result<bool> {
 pub fn run(cx: &Context, prepared: &Prepared, options: &Options) -> Result<Restored> {
     let dir = &prepared.dir;
     let flag = prepared.listen_missing.map(|_| {
-        let used = super::engine_for(cx, dir, &prepared.manifest.project).0;
+        let used = super::engine_for(cx, dir, &prepared.manifest.project, false).0;
         super::engine_flag(cx.engine, &used)
     });
     prepared.check_start(options, flag.as_deref().unwrap_or_default())?;
@@ -346,7 +347,8 @@ impl<'a> Job<'a> {
     }
 
     fn stage_of(&self, store: &str) -> String {
-        format!("{}.new-{}", self.real(store), self.stamp)
+        let volume = self.p.manifest.storage == Storage::Volumes;
+        render::copy_name(&self.real(store), volume, DataCopy::New, &self.stamp)
     }
 
     /// Unpacks everything next to what is there, and starts it once without a network.
@@ -772,11 +774,7 @@ impl<'a> Job<'a> {
             stores.push(exchange::Store {
                 name: (*store).to_owned(),
                 stage: self.stage_of(store),
-                aside: format!(
-                    "{real}{}before-{}",
-                    if bind { "." } else { "-" },
-                    self.stamp
-                ),
+                aside: render::copy_name(&real, !bind, DataCopy::Before, &self.stamp),
                 had: exists(engine, &real)?,
                 real,
             });

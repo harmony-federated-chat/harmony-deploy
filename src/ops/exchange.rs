@@ -17,6 +17,7 @@ use super::engine::{Container, Engine, mount};
 use super::restore::{down, exists, start, wait_until_ready};
 use super::unfinished::{Unfinished, Way, step, sync};
 use super::{Context, Stack, stamp};
+use crate::render::DataCopy;
 use crate::{Error, Result, apply, io_error, render};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,11 +295,7 @@ impl Exchange {
                 ..self.clone()
             };
             for s in &mut next.stores {
-                s.stage = if self.volumes {
-                    format!("{}-restored-{}", s.real, self.stamp)
-                } else {
-                    format!("{}.restored-{}", s.real, self.stamp)
-                };
+                s.stage = render::copy_name(&s.real, self.volumes, DataCopy::Restored, &self.stamp);
             }
             let mut before = self.clone();
             self.change_to(next, dir, u)?;
@@ -609,7 +606,12 @@ impl Exchange {
             if !self.volumes {
                 put(format!(
                     "{sudo}mv {real} {}",
-                    q(&format!("{}.restored-{stamp}", s.real))
+                    q(&render::copy_name(
+                        &s.real,
+                        false,
+                        DataCopy::Restored,
+                        stamp
+                    ))
                 ));
                 if s.had {
                     put(format!("{sudo}mv {aside} {real}"));

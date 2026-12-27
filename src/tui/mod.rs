@@ -21,7 +21,7 @@ use crate::ops::start::{Started, by_hand};
 use crate::ops::{Stack, reset};
 use crate::proxy::Kind;
 use crate::wizard::{DIR, From, Wizard};
-use crate::work::{Check, News, Ready, Task, Worker};
+use crate::work::{Check, Chosen, News, Ready, Task, Worker};
 use crate::{Error, Result, settings};
 
 mod input;
@@ -143,6 +143,8 @@ pub struct App {
     outcome: Outcome,
     written: Option<PathBuf>,
     started: Option<Started>,
+    /// The engine that the start took.
+    chosen: Option<Chosen>,
     checks: Option<Vec<Check>>,
     /// What to say in [`Screen::Failed`] and [`Screen::ResetDone`].
     message: String,
@@ -177,6 +179,7 @@ impl App {
             outcome: Outcome::Nothing,
             written: None,
             started: None,
+            chosen: None,
             checks: None,
             message: String::new(),
             retry: Screen::Summary,
@@ -249,12 +252,22 @@ impl App {
             }
             Outcome::Written => "The files are written. The server has not been started.".into(),
             Outcome::StartFailed(why) => {
-                let engine = self.ready.as_ref().map_or("docker", |r| &r.engine);
+                let engine = match &self.chosen {
+                    Some(chosen) => chosen.unclear.is_none().then_some(&*chosen.engine),
+                    None => {
+                        let ready = self.ready.as_ref().filter(|r| r.unclear.is_none());
+                        ready.map(|r| &*r.engine)
+                    }
+                };
+                // Without a sure engine no command: it could start a second server.
+                let command = engine.map_or_else(
+                    || ".".to_owned(),
+                    |engine| format!(", or:\n{}", by_hand(&self.wizard.dir, engine)),
+                );
                 format!(
                     "The files are written, but the start did not come to its end. A part of the \
                      server may be running, or none of it.\n{why}\nTo start it, run \
-                     harmony-deploy again, or:\n{}",
-                    by_hand(&self.wizard.dir, engine)
+                     harmony-deploy again{command}"
                 )
             }
             Outcome::Started => match self.started.as_ref().and_then(|s| s.left.as_ref()) {
@@ -410,6 +423,7 @@ impl App {
                     self.work("Starting the server", Task::Start(ready));
                 }
             }
+            News::Chosen(chosen) => self.chosen = Some(chosen),
             News::Started(Ok(started)) => {
                 self.started = Some(started);
                 self.outcome = Outcome::Started;

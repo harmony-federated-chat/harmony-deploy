@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use crate::answers::Answers;
 use crate::detect::{self, Look, Machine, Record, Suggestion};
-use crate::ops::engine::{Engine, has_server};
+use crate::ops::engine::Engine;
 use crate::ops::unfinished;
 use crate::ops::{self, Context, Progress, reset, start, upgrade};
 use crate::plan::{Allow, DnsRecord, Plan, plan};
@@ -53,9 +53,40 @@ pub enum News {
     Step(String),
     Planned(Result<Arc<Ready>>),
     Written(Result<PathBuf>),
+    /// The engine that the start takes, before it is [`News::Started`].
+    Chosen(Chosen),
     Started(Result<start::Started>),
     Checked(Vec<Check>),
     Reset(Result<String>),
+}
+
+/// The engine for what is done with a plan, see [`ops::engine_for_plan`].
+pub struct Chosen {
+    pub engine: String,
+    pub podman: bool,
+    /// Why it cannot be told which engine runs the server, see [`report::Start::unclear`].
+    pub unclear: Option<String>,
+}
+
+impl Chosen {
+    fn find(cx: &Context, dir: &Path, project: &str) -> Self {
+        let (engine, unclear) = ops::engine_for_plan(cx, dir, project);
+        let podman = unclear.is_none() && Engine::named(cx, &engine).is_podman();
+        Self {
+            engine,
+            podman,
+            unclear: unclear.map(|u| u.reason),
+        }
+    }
+
+    /// With this engine, or as before when it cannot be told: then what is done stops and says so.
+    pub fn context<'a>(&'a self, cx: Context<'a>) -> Context<'a> {
+        let chosen = self.unclear.is_none().then_some(self.engine.as_str());
+        Context {
+            engine: cx.engine.or(chosen),
+            ..cx
+        }
+    }
 }
 
 /// A plan, and whether it can be started.
@@ -64,8 +95,8 @@ pub struct Ready {
     pub answers: Answers,
     pub engine: String,
     pub podman: bool,
-    /// There was no server in the folder yet.
-    pub is_new: bool,
+    /// Why it cannot be told which engine runs the server, see [`report::Start::unclear`].
+    pub unclear: Option<String>,
     pub cannot_start: Option<String>,
     pub needs_firewall: bool,
     /// The server, or a part of it, runs already.
@@ -75,28 +106,33 @@ pub struct Ready {
 }
 
 impl Ready {
-    /// For the start. A folder that was new keeps the engine its plan was made with: now that
-    /// the files are there, another one that does not answer would stop it.
-    pub fn context<'a>(&'a self, cx: Context<'a>) -> Context<'a> {
-        let chosen = self.is_new.then_some(self.engine.as_str());
-        Context {
-            engine: cx.engine.or(chosen),
-            ..cx
-        }
+    /// The engine now: the one of the plan may be old.
+    pub fn chosen(&self, cx: &Context) -> Chosen {
+        Chosen::find(cx, &self.plan.dir, &self.plan.project)
     }
 
     /// Everything to do elsewhere, and how to start by hand if it does not run yet.
     pub fn steps(&self, started: bool) -> String {
+        let chosen = Chosen {
+            engine: self.engine.clone(),
+            podman: self.podman,
+            unclear: self.unclear.clone(),
+        };
+        self.steps_with(&chosen, started)
+    }
+
+    fn steps_with(&self, chosen: &Chosen, started: bool) -> String {
         format!(
             "{}\n{}",
             report::network(&self.plan),
             report::next_steps(
                 &self.plan,
                 &report::Start {
-                    engine: &self.engine,
-                    podman: self.podman,
+                    engine: &chosen.engine,
+                    podman: chosen.podman,
                     done: started,
                     in_container: false,
+                    unclear: chosen.unclear.as_deref(),
                 }
             )
         )
@@ -186,16 +222,17 @@ fn work(
         Task::Plan(dir, answers) => News::Planned(prepare(&cx, &dir, *answers).map(Arc::new)),
         Task::Write(ready) => News::Written(write(&ready)),
         Task::Start(ready) => {
-            let started = start::up(&ready.context(cx), &ready.plan).map_err(|e| {
+            let chosen = ready.chosen(&cx);
+            let started = start::up(&chosen.context(cx), &ready.plan).map_err(|e| {
                 let ports = ports_in(&e.0, &ready.answers);
                 Error(format!("{e}{ports}"))
             });
-            if let Ok(done) = &started {
-                // It said how to start it. That it stays so is no reason to fail.
-                let left = done.left.as_ref().map(|l| format!("\n{l}"));
-                let text = ready.steps(true) + left.as_deref().unwrap_or_default();
-                let _ = apply::write_note(&ready.plan.dir, STEPS, &text);
-            }
+            // It said how to start it, with the engine of then. That it stays so is no reason
+            // to fail.
+            let now = ready.chosen(&cx);
+            let text = ready.steps_with(&now, started.is_ok());
+            let _ = apply::write_note(&ready.plan.dir, STEPS, &text);
+            tell(News::Chosen(now));
             News::Started(started)
         }
         Task::Check(ready) => News::Checked(check(m, &ready.answers, &ready.plan.dns)),
@@ -211,12 +248,14 @@ fn work(
 pub fn prepare(cx: &Context, dir: &Path, mut answers: Answers) -> Result<Ready> {
     unfinished::before_setup(cx, dir)?;
     cx.step("Looking for the exact version of Harmony");
+    let first = Chosen::find(cx, dir, &answers.project);
+    let pinning = first.context(*cx);
     let mut cannot_start = None;
-    match upgrade::pin(cx, dir, &answers.image, true) {
+    match upgrade::pin(&pinning, dir, &answers.image, true) {
         Ok(image) => answers.image = image,
         Err(e) => {
             cannot_start = Some(e.0.replace("\nNothing was written.", ""));
-            answers.image = upgrade::pin(cx, dir, &answers.image, false)?;
+            answers.image = upgrade::pin(&pinning, dir, &answers.image, false)?;
         }
     }
     cx.check_cancel()?;
@@ -226,10 +265,8 @@ pub fn prepare(cx: &Context, dir: &Path, mut answers: Answers) -> Result<Ready> 
     };
     let mut plan = plan(dir, &answers, allow)?;
     plan.warnings.extend(local::warnings(&answers));
-    let (engine, podman) = Engine::with_project(cx, dir, &plan.project).map_or_else(
-        |_| ("docker".into(), false),
-        |e| (e.name().to_owned(), e.is_podman()),
-    );
+    let chosen = Chosen::find(cx, dir, &plan.project);
+    let cx = &chosen.context(*cx);
     if cannot_start.is_none() {
         cannot_start = start::check(cx, &plan).err().map(|e| e.0);
     }
@@ -241,7 +278,7 @@ pub fn prepare(cx: &Context, dir: &Path, mut answers: Answers) -> Result<Ready> 
             folder.display()
         ));
     }
-    if podman && !apply::is_root() && cannot_start.is_none() {
+    if chosen.podman && !apply::is_root() && cannot_start.is_none() {
         cannot_start = low_ports(&answers);
     }
     let runs = start::runs(cx, dir, &plan.project);
@@ -256,11 +293,11 @@ pub fn prepare(cx: &Context, dir: &Path, mut answers: Answers) -> Result<Ready> 
     }
     let needs_firewall = start::needs_firewall(cx, &plan).unwrap_or(plan.firewall.is_some());
     Ok(Ready {
-        is_new: !has_server(dir),
+        unclear: chosen.unclear.clone(),
         plan,
         answers,
-        engine,
-        podman,
+        engine: chosen.engine.clone(),
+        podman: chosen.podman,
         cannot_start,
         needs_firewall,
         runs,

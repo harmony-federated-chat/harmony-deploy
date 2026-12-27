@@ -52,7 +52,7 @@ impl Worker for Fake {
                         answers: *answers,
                         engine: "docker".into(),
                         podman: false,
-                        is_new: false,
+                        unclear: None,
                         cannot_start: None,
                         runs: self.runs,
                         taken: self.taken.clone(),

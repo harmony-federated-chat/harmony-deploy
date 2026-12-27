@@ -81,13 +81,66 @@ pub fn is_podman(cx: &Context, dir: &Path, project: &str) -> bool {
     Engine::with_project(cx, dir, project).is_ok_and(|e| e.is_podman())
 }
 
-/// The program for the stack called `project` in `dir`, and why it cannot be told, if it cannot.
-/// Then it is the one that did not answer.
-pub fn engine_for(cx: &Context, dir: &Path, project: &str) -> (String, Option<Error>) {
+/// Why it cannot be told which engine runs a server.
+pub struct Unclear {
+    /// For a text that says nothing about what was done.
+    pub reason: String,
+    pub error: Error,
+}
+
+fn unclear(refused: &engine::Refused) -> Unclear {
+    Unclear {
+        reason: refused.reason(),
+        error: refused.advice(),
+    }
+}
+
+/// The program for the stack in `dir`, called `project` if the folder has none, and why it cannot
+/// be told, if it cannot. Then it is the one that did not answer. `quick`: nothing is done with
+/// it, so an engine that hangs is not waited for long.
+pub fn engine_for(
+    cx: &Context,
+    dir: &Path,
+    project: &str,
+    quick: bool,
+) -> (String, Option<Unclear>) {
+    let limit = if quick { engine::SOON } else { engine::LIMIT };
+    match Engine::choose(cx, dir, project, limit) {
+        Ok(found) => (found.name().to_owned(), None),
+        Err(refused) => (refused.program.clone(), Some(unclear(&refused))),
+    }
+}
+
+/// The same for the wizard, which has just made the files or is about to. While no server in
+/// them was ever started, an engine that does not answer cannot run it: the first that does
+/// answer is taken.
+pub(crate) fn engine_for_plan(
+    cx: &Context,
+    dir: &Path,
+    project: &str,
+) -> (String, Option<Unclear>) {
     match Engine::choose(cx, dir, project, engine::LIMIT) {
         Ok(found) => (found.name().to_owned(), None),
-        Err(refused) => (refused.program.clone(), Some(refused.advice())),
+        Err(refused) => match &refused.answering {
+            Some(other) if !refused.conflict && !was_started(dir) => (other.clone(), None),
+            _ => (refused.program.clone(), Some(unclear(&refused))),
+        },
     }
+}
+
+/// Whether a server in `dir` may have data, also when that cannot be seen.
+fn was_started(dir: &Path) -> bool {
+    let database = fs::read_dir(dir.join("data/postgres"));
+    dir.join(STARTED).exists()
+        || match database {
+            Ok(mut entries) => entries.next().is_some(),
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
+}
+
+/// Whether docker or podman is there to be asked.
+pub fn has_engine() -> bool {
+    !engine::installed().is_empty()
 }
 
 /// ` --engine <used>` for a command that is printed: when one was given, or when there are two

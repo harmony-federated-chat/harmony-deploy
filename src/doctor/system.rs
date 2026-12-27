@@ -16,7 +16,7 @@ use serde_json::Value;
 use super::http::Timed;
 use super::sources::*;
 use crate::net;
-use crate::ops::{Context, engine::Engine, engine::TOO_LONG, engine_flag};
+use crate::ops::{Context, engine::Engine, engine::SOON, engine::TOO_LONG, engine_flag};
 
 /// The system's resolver, so what this machine gets. `pinned` names have their own answers.
 pub struct Resolver {
@@ -214,8 +214,6 @@ fn own_v4(table: &str) -> Vec<Ipv4Addr> {
 
 static NEVER: AtomicBool = AtomicBool::new(false);
 const LIMIT: Duration = Duration::from_secs(12);
-/// For each engine to say whether it has the stack.
-const CHOICE: Duration = Duration::from_secs(8);
 
 /// docker or podman.
 pub struct Containers<'a> {
@@ -241,7 +239,7 @@ impl<'a> Containers<'a> {
         };
         Self {
             given: program,
-            engine: Engine::choose(&cx, dir, project, CHOICE)
+            engine: Engine::choose(&cx, dir, project, SOON)
                 .map_err(|refused| (refused.program.clone(), refused.why.0.clone())),
             until,
             hangs: Mutex::new(None),

@@ -258,13 +258,44 @@ impl Unfinished {
 
 /// What has to be settled first. A run that turns out to be complete is noted as that.
 pub fn find(cx: &Context, dir: &Path) -> Result<Option<Unfinished>> {
+    let (unfinished, left) = find_quietly(cx, dir)?;
+    if let Some(text) = left {
+        cx.step(&text);
+    }
+    Ok(unfinished)
+}
+
+/// The same, for whoever shows where the copies lie on their own.
+pub(crate) fn find_quietly(
+    cx: &Context,
+    dir: &Path,
+) -> Result<(Option<Unfinished>, Option<String>)> {
     after_reset(dir)?;
     if Unfinished::find(dir)?.is_none() {
-        return Ok(None);
+        return Ok((None, None));
     }
     // Not when it is still at work.
     let _lock = apply::lock_folder(dir)?;
-    settle(cx, dir)
+    settle_quietly(cx, dir)
+}
+
+/// How the files begin that say where the old data lies.
+pub(crate) const OLD_DATA: &str = "old-data-";
+
+/// Puts `text` into a file of its own, which nothing writes over. The note that knew it is gone.
+fn keep(dir: &Path, text: String) -> String {
+    let stamp = super::stamp();
+    let mut name = format!("{OLD_DATA}{stamp}.txt");
+    let mut n = 1;
+    while dir.join(&name).symlink_metadata().is_ok() {
+        n += 1;
+        name = format!("{OLD_DATA}{stamp}-{n}.txt");
+    }
+    match apply::write_note(dir, &name, &text) {
+        Ok(_) => format!("{text}This is also in {}.\n", dir.join(name).display()),
+        // It is still said on the screen.
+        Err(_) => text,
+    }
 }
 
 /// A reset that was cut off comes first: a part of the server is somewhere else.
@@ -309,7 +340,7 @@ pub(crate) fn settle_quietly(
             left = x.settled(&engine, dir);
         }
         Unfinished::clear(dir)?;
-        return Ok((None, left));
+        return Ok((None, left.map(|text| keep(dir, text))));
     }
     Ok((Some(unfinished), None))
 }

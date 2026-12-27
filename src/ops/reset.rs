@@ -28,6 +28,8 @@ pub struct Reset {
     pub how_to_go_back: PathBuf,
     /// The answers of before, for the next server.
     pub answers: Answers,
+    /// Where the copies of a run that was cut off lie. Nothing else says it after this.
+    pub left: Option<String>,
 }
 
 /// What is lost, to be read before anything is done.
@@ -58,7 +60,8 @@ pub(crate) fn interrupted(dir: &Path) -> Option<String> {
 
 /// `typed` must be the server's domain.
 pub fn run(cx: &Context, dir: &Path, typed: &str, with_backup: bool) -> Result<Reset> {
-    if let Some(u) = unfinished::find(cx, dir)? {
+    let (cut_off, left) = unfinished::find_quietly(cx, dir)?;
+    if let Some(u) = cut_off {
         return Err(u.error(dir));
     }
     let stack = Stack::open(dir)?;
@@ -172,6 +175,7 @@ pub fn run(cx: &Context, dir: &Path, typed: &str, with_backup: bool) -> Result<R
         backup,
         how_to_go_back,
         answers,
+        left,
     })
 }
 
@@ -191,7 +195,7 @@ fn move_all(from: &Path, to: &Path) -> Result<()> {
 
 /// What a folder may have in it and still be free for a new server.
 pub(crate) fn is_kept(name: &str) -> bool {
-    name == backup::FOLDER || name.starts_with(ASIDE)
+    name == backup::FOLDER || name.starts_with(ASIDE) || name.starts_with(unfinished::OLD_DATA)
 }
 
 /// `harmony-2`: no container or volume has it.

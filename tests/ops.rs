@@ -12,9 +12,11 @@ use std::process::{Command, Stdio};
 
 use harmony_deploy::answers::Answers;
 use harmony_deploy::memory::Memory;
+use harmony_deploy::ops::reset;
 use harmony_deploy::ops::unfinished::Unfinished;
 use harmony_deploy::ops::{Context, start};
 use harmony_deploy::plan::{Allow, plan, saved_answers};
+use harmony_deploy::report;
 use harmony_deploy::wizard::{From, Wizard};
 use harmony_deploy::work;
 use tempfile::TempDir;
@@ -2128,7 +2130,7 @@ fn the_wizards_first_start_keeps_the_engine_of_its_plan() {
         answers.voice.public_ips = vec!["203.0.113.10".into()];
         let ready = work::prepare(&cx, &dir, answers).unwrap();
         work::write(&ready).unwrap();
-        start::up(&ready.context(cx), &ready.plan).unwrap();
+        start::up(&ready.chosen(&cx).context(cx), &ready.plan).unwrap();
         return;
     }
     let e = Env::new();
@@ -2262,4 +2264,376 @@ fn a_reset_that_cannot_write_the_way_back_says_what_happened() {
     fs::create_dir(e.dir().join("HOW-TO-GO-BACK.txt")).unwrap();
     e.run("reset", &["--confirm", "example.org", "--no-backup"])
         .bad(&["Could not write", "stopped", "before-reset-", "mv -n"]);
+}
+
+// The recheck: stopped containers and old volumes are no proof of who runs the server.
+
+const ALL_SERVICES: &str = "postgres\nharmony\npocket-id\ncaddy\n";
+
+impl Env {
+    /// The other engine keeps the stopped containers of a try.
+    fn leftovers(&self) -> String {
+        let other = self.other();
+        fs::write(other.join("stack"), self.dir().to_str().unwrap()).unwrap();
+        fs::write(other.join("stopped"), ALL_SERVICES).unwrap();
+        fs::copy(self.fake().join("images"), other.join("images")).unwrap();
+        stand_in(&other)
+    }
+    /// `what` without `--engine`; "FILE" among `args` stands for `file`.
+    fn without_engine(&self, path: &str, file: &Path, what: &str, args: &[&str]) -> Out {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_harmony-deploy"));
+        c.arg(what);
+        for arg in args {
+            match *arg {
+                "FILE" => c.arg(file),
+                _ => c.arg(arg),
+            };
+        }
+        c.arg("--dir").arg(self.dir());
+        c.env("XDG_STATE_HOME", self.tmp.path().join("state"));
+        c.env("PATH", path).stdin(Stdio::null());
+        self.shown(c, what)
+    }
+}
+
+const RESTORE: &[&str] = &["FILE", "--replace", "example.org", "--up"];
+const MOVERS: [(&str, &[&str]); 4] = [
+    ("restore", RESTORE),
+    ("reset", &["--confirm", "example.org"]),
+    ("reset", &["--confirm", "example.org", "--no-backup"]),
+    ("init", &["--yes", "--up"]),
+];
+
+#[test]
+fn the_engine_that_runs_the_server_wins_over_stopped_containers() {
+    for (what, args) in MOVERS {
+        for runs_it in ["docker", "podman"] {
+            let e = Env::new();
+            let file = e.backup();
+            let (runs, left) = (stand_in(&e.fake()), e.leftovers());
+            let path = if runs_it == "docker" {
+                e.engines(&runs, &left)
+            } else {
+                e.engines(&left, &runs)
+            };
+            e.without_engine(&path, &file, what, args).good();
+            assert_eq!(e.done_by_other(), Vec::<String>::new(), "{what} {runs_it}");
+        }
+    }
+}
+
+/// The one that runs it refuses: what the other has left says nothing.
+#[test]
+fn stopped_containers_are_no_proof_while_an_engine_refuses() {
+    for (what, args) in MOVERS {
+        for denied in ["docker", "podman"] {
+            let e = Env::new();
+            let file = e.backup();
+            let left = e.leftovers();
+            let path = if denied == "docker" {
+                e.engines(&refuses(), &left)
+            } else {
+                e.engines(&left, &refuses())
+            };
+            let before = files_and_folders(&e.dir());
+            e.without_engine(&path, &file, what, args)
+                .bad(&[DENIED, "--engine"]);
+            assert_eq!(files_and_folders(&e.dir()), before, "{what} {denied}");
+            assert_eq!(e.done_by_other(), Vec::<String>::new(), "{what} {denied}");
+        }
+    }
+}
+
+/// Nothing is moved while two engines run it, or while two have it stopped.
+#[test]
+fn two_engines_that_both_have_the_server_stop_everything() {
+    for running in [true, false] {
+        let e = Env::new();
+        let file = e.backup();
+        let left = e.leftovers();
+        if running {
+            fs::remove_file(e.other().join("stopped")).unwrap();
+        } else {
+            e.state("stopped", ALL_SERVICES);
+        }
+        let path = e.engines(&left, &stand_in(&e.fake()));
+        let before = files_and_folders(&e.dir());
+        for (what, args) in MOVERS {
+            e.without_engine(&path, &file, what, args)
+                .bad(&["--engine docker", "--engine podman"]);
+        }
+        assert_eq!(files_and_folders(&e.dir()), before);
+        assert_eq!(e.done_by_other(), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn old_volumes_are_no_proof_while_an_engine_refuses() {
+    let e = Env::with(&["--storage", "volumes"]);
+    let file = e.backup();
+    fs::write(e.other().join("more-volumes"), "harmony_postgres-data").unwrap();
+    let path = e.engines(&refuses(), &stand_in(&e.other()));
+    let before = files_and_folders(&e.dir());
+    e.without_engine(
+        &path,
+        &file,
+        "reset",
+        &["--confirm", "example.org", "--no-backup"],
+    )
+    .bad(&[DENIED, "--engine"]);
+    assert_eq!(files_and_folders(&e.dir()), before);
+}
+
+/// The backup of another server moves into this folder: the folder's stack says who runs it.
+#[test]
+fn a_backup_with_another_stack_name_goes_to_the_engine_of_the_folder() {
+    let file = Env::with(&["--project", "chat"]);
+    let file = (file.backup(), file);
+    for docker in ["empty", "refuses"] {
+        let e = Env::new();
+        let other = if docker == "empty" {
+            stand_in(&e.other())
+        } else {
+            refuses()
+        };
+        let path = e.engines(&other, &stand_in(&e.fake()));
+        e.without_engine(&path, &file.0, "restore", RESTORE).good();
+        assert_eq!(e.done_by_other(), Vec::<String>::new(), "{docker}");
+    }
+}
+
+#[test]
+fn init_without_up_says_nothing_wrong_about_engines() {
+    let e = Env::new();
+    let args: &[&str] = &["--yes"];
+    let file = PathBuf::new();
+    let none = e
+        .without_engine("/usr/bin:/bin", &file, "init", args)
+        .good();
+    assert!(!none.text.contains("Neither docker"), "{}", none.text);
+    for (docker, why, ip) in [
+        (refuses(), DENIED, "203.0.113.11"),
+        ("exec sleep 60".into(), "did not end", "203.0.113.12"),
+    ] {
+        let path = e.engines(&docker, &stand_in(&e.other()));
+        let begin = std::time::Instant::now();
+        let out = e
+            .without_engine(&path, &file, "init", &["--yes", "--public-ips", ip])
+            .good()
+            .says(&[why]);
+        assert!(begin.elapsed().as_secs() < 40, "{:?}", begin.elapsed());
+        for wrong in ["Nothing was changed", "compose up"] {
+            assert!(!out.text.contains(wrong), "{wrong}: {}", out.text);
+        }
+    }
+}
+
+/// Runs `name` again as a program with its own `PATH`, with the folder in `variable`.
+fn again(name: &str, variable: &str, dir: &Path, path: &str) {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env(variable, dir)
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("1 passed"), "{text}");
+}
+
+/// A context without `--engine`.
+fn any_engine(cancel: &std::sync::atomic::AtomicBool) -> Context<'_> {
+    Context {
+        engine: None,
+        cancel,
+        progress: &|_| {},
+        patience: std::time::Duration::from_secs(5),
+    }
+}
+
+fn new_answers() -> Answers {
+    let mut a = Answers {
+        domain: "new.example.org".into(),
+        admin_email: "a@example.org".into(),
+        project: "other".into(),
+        image: "x/new:2".into(),
+        ..Answers::default()
+    };
+    a.voice.public_ips = vec!["203.0.113.10".into()];
+    a
+}
+
+#[test]
+fn the_wizards_file_names_no_engine_when_it_cannot_tell() {
+    if let Some(dir) = std::env::var_os("STEPS_IN") {
+        let dir = PathBuf::from(dir);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let answers = saved_answers(&dir).unwrap().unwrap();
+        let ready = work::prepare(&any_engine(&cancel), &dir, answers).unwrap();
+        assert!(ready.cannot_start.is_some());
+        work::write(&ready).unwrap();
+        let steps = fs::read_to_string(dir.join(work::STEPS)).unwrap();
+        assert!(!steps.contains(" compose "), "{steps}");
+        assert!(steps.contains(DENIED), "{steps}");
+        return;
+    }
+    let e = Env::new();
+    let path = e.engines(&stand_in(&e.other()), &refuses());
+    again(
+        "the_wizards_file_names_no_engine_when_it_cannot_tell",
+        "STEPS_IN",
+        &e.dir(),
+        &path,
+    );
+}
+
+#[test]
+fn a_start_after_the_plan_chooses_again() {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let cx = any_engine(&cancel);
+    let plan_and_write = |dir: &Path| {
+        let ready = work::prepare(&cx, dir, new_answers()).unwrap();
+        work::write(&ready).unwrap();
+        ready
+    };
+    if let Some(dir) = std::env::var_os("BY_HAND_IN") {
+        let dir = PathBuf::from(dir);
+        let ready = plan_and_write(&dir);
+        // Somebody started it by hand with the engine that refuses, which wrote data.
+        fs::write(dir.join("data/postgres/PG_VERSION"), "17").unwrap();
+        let said = start::up(&ready.chosen(&cx).context(cx), &ready.plan)
+            .err()
+            .unwrap()
+            .0;
+        assert!(said.contains(DENIED), "{said}");
+        return;
+    }
+    if let Some(dir) = std::env::var_os("RETRY_IN") {
+        let dir = PathBuf::from(dir);
+        plan_and_write(&dir);
+        // Nothing was started yet, so a second try is like the first.
+        let ready = plan_and_write(&dir);
+        assert_eq!(ready.cannot_start, None);
+        start::up(&ready.chosen(&cx).context(cx), &ready.plan).unwrap();
+        return;
+    }
+    if let Some(dir) = std::env::var_os("BACK_IN") {
+        let dir = PathBuf::from(dir);
+        let ready = plan_and_write(&dir);
+        // It answers again, and somebody has started the server with it.
+        let base = dir.parent().unwrap();
+        let back = base.join("back");
+        fs::create_dir_all(&back).unwrap();
+        fs::copy(base.join("fake/images"), back.join("images")).unwrap();
+        fs::write(back.join("stack"), dir.to_str().unwrap()).unwrap();
+        program(&base.join("bin"), "docker", &stand_in(&back));
+        start::up(&ready.chosen(&cx).context(cx), &ready.plan).unwrap();
+        return;
+    }
+    for variable in ["BY_HAND_IN", "RETRY_IN", "BACK_IN"] {
+        let e = Env::new();
+        let path = e.engines(&refuses(), &stand_in(&e.other()));
+        fs::copy(e.fake().join("images"), e.other().join("images")).unwrap();
+        again(
+            "a_start_after_the_plan_chooses_again",
+            variable,
+            &e.tmp.path().join("new"),
+            &path,
+        );
+        if variable != "RETRY_IN" {
+            assert_eq!(e.done_by_other(), Vec::<String>::new(), "{variable}");
+        }
+    }
+}
+
+/// The names a restore gives its volumes are the ones a reset lists.
+#[test]
+fn a_reset_lists_the_volumes_that_a_way_back_keeps() {
+    for n in 1..200 {
+        let e = Env::with(&["--storage", "volumes"]);
+        let file = e.backup();
+        let args = [file.to_str().unwrap(), "--replace", "example.org", "--up"];
+        assert!(!e.cut("restore", &args, Cut::Step(n)).ok, "never kept");
+        let note = Unfinished::find(&e.dir()).unwrap();
+        if !note.is_some_and(|u| u.only_start()) || !e.run("recover", &["--back"]).ok {
+            continue;
+        }
+        let volumes = files_in(&e.fake().join("volumes"));
+        if !volumes.iter().any(|v| v.contains("-restored-")) {
+            continue;
+        }
+        let out = e
+            .run("reset", &["--confirm", "example.org", "--no-backup"])
+            .good();
+        for volume in volumes.iter().filter(|v| v.starts_with("harmony_")) {
+            assert!(
+                out.text.contains(volume.as_str()),
+                "{volume}:\n{}",
+                out.text
+            );
+        }
+        return;
+    }
+    panic!("no way back");
+}
+
+fn files_in(dir: &Path) -> Vec<String> {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// The files with the date in their names that say where the old messages lie.
+fn old_data(dir: &Path) -> String {
+    let named = files_in(dir)
+        .into_iter()
+        .filter(|n| n.starts_with("old-data-"));
+    named
+        .map(|n| fs::read_to_string(dir.join(n)).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_reset_says_where_the_old_messages_lie_and_keeps_it_in_a_file() {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let engine = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/engine.py");
+    for what in ["start", "reset"] {
+        for n in 1..200 {
+            let e = Env::new();
+            let file = e.backup();
+            let args = [file.to_str().unwrap(), "--replace", "example.org", "--up"];
+            let cut = e.cut("restore", &args, Cut::Step(n));
+            let note = Unfinished::find(&e.dir()).unwrap();
+            if cut.ok || !note.is_some_and(|u| u.only_start()) {
+                continue;
+            }
+            if what == "start" {
+                try_start(&e).unwrap();
+                // A later run of the wizard writes its own file again.
+                e.write(work::STEPS, "later");
+            } else {
+                let cx = Context {
+                    engine: Some(engine),
+                    ..any_engine(&cancel)
+                };
+                // The reset wants a server that is complete: somebody has started it.
+                e.started_by_hand("hand");
+                // The stand-in finds its state by this name.
+                let script = format!("FAKE={} exec {engine} \"$@\"", e.fake().display());
+                program(&e.tmp.path().join("bin"), "podman", &script);
+                let podman = e.tmp.path().join("bin/podman");
+                let cx = Context {
+                    engine: podman.to_str(),
+                    ..cx
+                };
+                let done = reset::run(&cx, &e.dir(), "example.org", false).unwrap();
+                let said = report::reset(&done);
+                assert!(said.contains(".before-"), "{said}");
+            }
+            let kept = old_data(&e.dir());
+            assert!(kept.contains(".before-"), "{what}: {kept:?}");
+            break;
+        }
+    }
 }

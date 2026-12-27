@@ -127,14 +127,35 @@ pub(crate) fn volume_names(project: &str) -> [String; 5] {
     ["postgres", "harmony", "pocket-id", "caddy", "coturn"].map(|s| format!("{project}_{s}-data"))
 }
 
+/// What a restore makes next to a folder or a volume of data.
+#[derive(Clone, Copy)]
+pub(crate) enum DataCopy {
+    /// What it is about to put there.
+    New,
+    /// What was there.
+    Before,
+    /// What was restored, after a way back.
+    Restored,
+}
+
+/// The name of such a copy of `real`. Volumes have no dot before the date of what is kept.
+pub(crate) fn copy_name(real: &str, volume: bool, copy: DataCopy, stamp: &str) -> String {
+    let dot = if volume { '-' } else { '.' };
+    match copy {
+        DataCopy::New => format!("{real}.new-{stamp}"),
+        DataCopy::Before => format!("{real}{dot}before-{stamp}"),
+        DataCopy::Restored => format!("{real}{dot}restored-{stamp}"),
+    }
+}
+
 /// Whether `name` is a volume of the stack, or a copy that a restore made of one.
 pub(crate) fn is_volume_of(project: &str, name: &str) -> bool {
     volume_names(project).iter().any(|volume| {
         name.strip_prefix(volume.as_str()).is_some_and(|rest| {
             rest.is_empty()
-                || ["-before-", ".restored-", ".new-"]
+                || [DataCopy::New, DataCopy::Before, DataCopy::Restored]
                     .iter()
-                    .any(|copy| rest.starts_with(copy))
+                    .any(|copy| rest.starts_with(&copy_name("", true, *copy, "")))
         })
     })
 }

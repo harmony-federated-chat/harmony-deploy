@@ -517,14 +517,14 @@ fn run(mut init: Init) -> Result<()> {
     }
 
     let given = init.engine.as_deref();
-    let (program, unclear) = maintain::engine_for(&dir, &plan.project, given);
+    let (program, unclear) = maintain::engine_for(&dir, &plan.project, given, !init.up);
     let flag = harmony_deploy::ops::engine_flag(given, &program);
-    match unclear {
-        // Before anything is written.
-        Some(e) if init.up => return Err(e),
-        Some(e) => say!("Note: {e}"),
-        None => {}
-    }
+    // Before anything is written.
+    let unclear = match unclear {
+        Some(u) if init.up => return Err(u.error),
+        // Without an engine there is nothing to tell apart, as in a container of our own.
+        unclear => unclear.filter(|_| harmony_deploy::ops::has_engine()),
+    };
     let engine = engine::Engine::new(program);
     if init.up {
         engine.check_project(&plan)?;
@@ -578,6 +578,7 @@ fn run(mut init: Init) -> Result<()> {
                     podman: engine.is_podman(),
                     done: init.up,
                     in_container,
+                    unclear: unclear.as_ref().map(|u| u.reason.as_str()),
                 }
             )
         ));

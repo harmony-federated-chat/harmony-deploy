@@ -12,7 +12,7 @@ use std::time::Duration;
 use clap::Args;
 use harmony_deploy::ops::unfinished::{self, Unfinished, Way};
 use harmony_deploy::ops::{
-    Context, Progress, Stack, backup, is_podman, reset, restore, size, upgrade,
+    Context, Progress, Stack, Unclear, backup, is_podman, reset, restore, size, upgrade,
 };
 use harmony_deploy::plan::Firewall;
 use harmony_deploy::{Error, Result, report};
@@ -294,14 +294,19 @@ pub fn settle_for_init(dir: &Path, engine: Option<&str>) -> Result<()> {
 }
 
 /// The program for `init`, and why it cannot be told, if it cannot.
-pub fn engine_for(dir: &Path, project: &str, given: Option<&str>) -> (String, Option<Error>) {
+pub fn engine_for(
+    dir: &Path,
+    project: &str,
+    given: Option<&str>,
+    quick: bool,
+) -> (String, Option<Unclear>) {
     let cx = Context {
         engine: given,
         cancel: &CANCEL,
         progress: &|_| {},
         patience: Duration::ZERO,
     };
-    harmony_deploy::ops::engine_for(&cx, dir, project)
+    harmony_deploy::ops::engine_for(&cx, dir, project, quick)
 }
 
 /// After `init` has started the server: that was the last step. It says where the copies are.

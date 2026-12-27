@@ -184,6 +184,9 @@ pub struct Start<'a> {
     pub done: bool,
     /// harmony-deploy itself runs in a container, so the folder has another name outside.
     pub in_container: bool,
+    /// Why it cannot be told which engine runs the server. Then no command names one: it could
+    /// start a second server on the same data.
+    pub unclear: Option<&'a str>,
 }
 
 /// How to start, and how to sign in the first time.
@@ -192,6 +195,12 @@ pub fn next_steps(plan: &Plan, start: &Start) -> String {
     let mut s = String::new();
     if start.done {
         s += "Started.\n";
+    } else if let Some(why) = start.unclear {
+        let _ = writeln!(
+            s,
+            "No command to start it is named here, because it cannot be told which engine runs \
+             it.\n{why}"
+        );
     } else {
         if let Some(f) = &plan.firewall {
             s += &firewall(f, start.podman);
@@ -239,13 +248,15 @@ pub fn next_steps(plan: &Plan, start: &Start) -> String {
             crate::snippets::STEPS
         );
     }
-    let _ = writeln!(
-        s,
-        "The first time, get the link that makes you the administrator:\n  \
-         {engine} compose logs {} | grep \"ADMIN SETUP\"\n\
-         Keep a backup of .env: it holds the secrets, and they are made only once.",
-        plan.harmony_service
-    );
+    if start.unclear.is_none() {
+        let _ = writeln!(
+            s,
+            "The first time, get the link that makes you the administrator:\n  \
+             {engine} compose logs {} | grep \"ADMIN SETUP\"",
+            plan.harmony_service
+        );
+    }
+    s += "Keep a backup of .env: it holds the secrets, and they are made only once.\n";
     s
 }
 
@@ -263,5 +274,8 @@ pub fn reset(done: &crate::ops::reset::Reset) -> String {
         let _ = writeln!(s, "The backup is {}", backup.display());
     }
     let _ = write!(s, "How to go back is in {}", done.how_to_go_back.display());
+    if let Some(left) = &done.left {
+        let _ = write!(s, "\n{left}");
+    }
     s
 }
