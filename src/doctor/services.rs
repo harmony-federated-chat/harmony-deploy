@@ -7,7 +7,7 @@ use std::fs;
 use std::net::SocketAddr;
 
 use super::sources::{Container, Protocol, Request};
-use super::{Check, Look, Status, http, text};
+use super::{CANNOT_BE_USED, Check, Look, Status, http, text};
 use crate::ops::size;
 use crate::{plan, render};
 
@@ -89,7 +89,7 @@ pub(super) fn checks(look: &mut Look<'_>) -> Vec<Check> {
     let containers = match containers {
         Ok(c) => c,
         Err(e) => {
-            let message = format!("{} with compose cannot be used: {e}", engine.name());
+            let message = format!("{} {CANNOT_BE_USED}: {e}", engine.name());
             // Missing rights say nothing about the server.
             let engine_check = if e.to_lowercase().contains("permission denied") {
                 Check::unknown(

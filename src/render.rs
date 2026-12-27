@@ -121,6 +121,12 @@ pub fn data_dirs(a: &Answers) -> Vec<&'static str> {
     }
 }
 
+/// The names compose may give the named volumes of a stack called `project`, whatever its
+/// answers are. Another stack's can begin the same way, so nothing goes by the beginning.
+pub(crate) fn volume_names(project: &str) -> [String; 5] {
+    ["postgres", "harmony", "pocket-id", "caddy", "coturn"].map(|s| format!("{project}_{s}-data"))
+}
+
 /// The names compose gives the named volumes.
 pub fn volumes(a: &Answers) -> Vec<String> {
     match a.storage {

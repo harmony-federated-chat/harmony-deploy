@@ -97,8 +97,14 @@ def mounts():
             found["/var/lib/harmony"] = data_of(stack, "harmony"); found["/app/data"] = data_of(stack, "pocket-id"); found["/var/lib/postgresql/data"] = data_of(stack, "postgres")
     return found
 def container(name): return path("container-" + name)
+def of_stack():
+    """Whether `ps` asks for the stack that is there: its `name:`, where compose.yaml says one."""
+    wanted = re.search(r"label=com.docker.compose.project=(\S+)", line)
+    try: name = re.search(r"^name: (.*)$", open(f"{stack}/compose.yaml").read(), re.M)
+    except FileNotFoundError: return True
+    return not wanted or not name or name.group(1).strip('"') == wanted.group(1)
 if args[0] == "ps":
-    if stack:
+    if stack and of_stack():
         for id, service in SERVICES.items():
             state = "exited" if service in read("stopped").split() else "running"
             print(f"{id}|{state}|{service}|{stack}")

@@ -516,7 +516,16 @@ fn run(mut init: Init) -> Result<()> {
         return Ok(());
     }
 
-    let engine = engine::Engine::new(init.engine);
+    let given = init.engine.as_deref();
+    let (program, unclear) = maintain::engine_for(&dir, &plan.project, given);
+    let flag = harmony_deploy::ops::engine_flag(given, &program);
+    match unclear {
+        // Before anything is written.
+        Some(e) if init.up => return Err(e),
+        Some(e) => say!("Note: {e}"),
+        None => {}
+    }
+    let engine = engine::Engine::new(program);
     if init.up {
         engine.check_project(&plan)?;
     }
@@ -548,10 +557,10 @@ fn run(mut init: Init) -> Result<()> {
         {
             show(&format!("\n{}", report::firewall(f, engine.is_podman())));
             if !ask("Are these rules in place? [y/N] ", init.non_interactive)?.unwrap_or(false) {
-                return Err(Error(
-                    "Not started. When the rules are in place, run again with --up --firewall-ready."
-                        .into(),
-                ));
+                return Err(Error(format!(
+                    "Not started. When the rules are in place, run again with --up --firewall-ready\
+                     {flag}."
+                )));
             }
         }
         maintain::listen()?;

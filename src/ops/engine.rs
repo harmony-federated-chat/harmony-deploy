@@ -15,17 +15,63 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process_group};
 
-use super::Context;
-use crate::{Error, Result};
+use super::{Context, Stack};
+use crate::answers::{self, Storage};
+use crate::{Error, Result, managed, render};
 
 /// Something that hangs must not hang forever.
-const LIMIT: Duration = Duration::from_secs(600);
+pub(crate) const LIMIT: Duration = Duration::from_secs(600);
 pub(crate) const TOO_LONG: &str = "did not end in time";
 
 pub(crate) struct Engine<'a> {
     program: String,
     cancel: Option<&'a AtomicBool>,
     hidden: Vec<String>,
+}
+
+/// An engine that did not say what it has, while no other one is known to have the server.
+pub(crate) struct Refused {
+    pub program: String,
+    /// In its own words.
+    pub why: Error,
+    /// The other ones that are installed.
+    others: Vec<String>,
+}
+
+impl Refused {
+    pub fn advice(&self) -> Error {
+        let Some(other) = self.others.first() else {
+            return Error(self.why.0.clone());
+        };
+        Error(format!(
+            "{}\n{program} and {other} are both installed, and it cannot be told whether {program} \
+             runs this server. Nothing was changed.\nSolve that first, for example run this as the \
+             user who runs the server, or with sudo. If the server is run with {other}, say so with \
+             --engine {other}.",
+            self.why,
+            program = self.program,
+        ))
+    }
+}
+
+/// Whether harmony-deploy's files are in `dir`, or what it leaves when it is cut off.
+pub(crate) fn has_server(dir: &Path) -> bool {
+    let ours = |name: &str| {
+        let text = crate::plan::read(&dir.join(name));
+        text.map_or(true, |t| t.is_some_and(|t| managed::is_ours(&t)))
+    };
+    [answers::FILE, super::unfinished::FILE]
+        .iter()
+        .any(|f| dir.join(f).symlink_metadata().is_ok())
+        || ours(render::COMPOSE)
+        || ours(render::ENV)
+}
+
+/// The names of the programs that are installed.
+pub(crate) fn installed() -> Vec<&'static str> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let there = |name: &&str| std::env::split_paths(&path).any(|d| d.join(name).is_file());
+    ["docker", "podman"].into_iter().filter(there).collect()
 }
 
 pub(crate) struct Container {
@@ -73,46 +119,89 @@ impl<'a> Engine<'a> {
 
     /// The one that was asked for, and all that are installed.
     pub fn all(cx: &Context<'a>) -> Vec<Self> {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let installed = ["docker", "podman"]
+        let installed = installed()
             .into_iter()
-            .filter(|name| Some(*name) != cx.engine)
-            .filter(|name| std::env::split_paths(&path).any(|d| d.join(name).is_file()));
+            .filter(|name| Some(*name) != cx.engine);
         let all = cx.engine.into_iter().chain(installed);
         all.map(|name| Self::new(cx, name)).collect()
     }
 
-    /// The engine to use. When several are installed, the one that has the stack or its data, or
-    /// else the first that answers; [`crate::detect::look`] takes the same one.
-    pub fn with_project(cx: &Context<'a>, project: &str) -> Result<Self> {
-        Self::with_project_within(cx, project, LIMIT)
+    /// The engine to use for the stack called `project` in `dir`. When several are installed: the
+    /// one that has the stack's containers, or else the one with its volumes. When none has it and
+    /// one did not say what it has, a server that is there stops here, and a new folder takes the
+    /// first that answers.
+    pub fn with_project(cx: &Context<'a>, dir: &Path, project: &str) -> Result<Self> {
+        Self::choose(cx, dir, project, LIMIT).map_err(|refused| refused.advice())
     }
 
-    /// The same, but each engine has only `limit` to say what it has.
-    pub fn with_project_within(cx: &Context<'a>, project: &str, limit: Duration) -> Result<Self> {
+    /// The same, but each engine has only `limit` to say what it has, and the one that did not
+    /// is given by itself.
+    pub fn choose(
+        cx: &Context<'a>,
+        dir: &Path,
+        project: &str,
+        limit: Duration,
+    ) -> std::result::Result<Self, Box<Refused>> {
         if let Some(program) = cx.engine {
             return Ok(Self::new(cx, program));
         }
-        let installed = Self::all(cx);
+        let mut installed = Self::all(cx);
         let mut best = 0;
         if installed.len() > 1 {
-            let running: Vec<_> = installed.iter().map(|e| e.list(project, limit)).collect();
-            best = running
-                .iter()
-                .position(|c| c.as_ref().is_ok_and(|c| !c.is_empty()))
-                .or_else(|| {
-                    let has = |e: &Self| e.volumes_of(project, limit).unwrap_or(false);
-                    installed.iter().position(has)
+            let lists: Vec<_> = installed.iter().map(|e| e.list(project, limit)).collect();
+            let containers = |here: bool| {
+                lists.iter().position(|l| {
+                    l.as_ref()
+                        .is_ok_and(|l| l.iter().any(|c| !here || c.is_from(dir)))
                 })
-                .or_else(|| running.iter().position(Result::is_ok))
-                .unwrap_or(0);
+            };
+            best = if let Some(found) = containers(true) {
+                found
+            } else {
+                // Volumes of this name are not those of a server that keeps its data in the folder.
+                let bind = matches!(Stack::find(dir), Ok(Some(s)) if s.storage == Storage::Bind);
+                let volumes: Vec<_> = installed
+                    .iter()
+                    .zip(&lists)
+                    .map(|(e, list)| match list {
+                        Ok(_) if !bind => e.volumes_of(project, limit),
+                        _ => Ok(false),
+                    })
+                    .collect();
+                let with_volumes = volumes.iter().position(|v| matches!(v, Ok(true)));
+                let failed = lists.iter().zip(&volumes).enumerate().find_map(|(i, both)| {
+                    let why = both.0.as_ref().err().or(both.1.as_ref().err())?;
+                    Some((i, why.0.clone()))
+                });
+                match failed {
+                    None => containers(false).or(with_volumes).unwrap_or(0),
+                    Some((i, why)) => match with_volumes {
+                        Some(found) => found,
+                        None if has_server(dir) => {
+                            let program = installed.remove(i).program;
+                            return Err(Box::new(Refused {
+                                program,
+                                why: Error(why),
+                                others: installed.into_iter().map(|e| e.program).collect(),
+                            }));
+                        }
+                        None => containers(false)
+                            .or_else(|| lists.iter().position(Result::is_ok))
+                            .unwrap_or(0),
+                    },
+                }
+            };
         }
         installed.into_iter().nth(best).ok_or_else(|| {
-            Error(
-                "Neither docker nor podman is installed here. If you have it somewhere else, give \
-                 its path with --engine."
-                    .into(),
-            )
+            Box::new(Refused {
+                program: "docker".into(),
+                why: Error(
+                    "Neither docker nor podman is installed here. If you have it somewhere else, \
+                     give its path with --engine."
+                        .into(),
+                ),
+                others: Vec::new(),
+            })
         })
     }
 
@@ -228,9 +317,9 @@ impl<'a> Engine<'a> {
     }
 
     fn volumes_of(&self, project: &str, limit: Duration) -> Result<bool> {
-        let prefix = format!("{project}_");
+        let names = render::volume_names(project);
         let all = self.call(&["volume", "ls", "-q"]).limit(limit).output()?;
-        Ok(all.lines().any(|v| v.starts_with(&prefix)))
+        Ok(all.lines().any(|v| names.iter().any(|n| n == v.trim())))
     }
 
     pub fn has_image(&self, name: &str) -> bool {

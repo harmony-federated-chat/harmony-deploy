@@ -79,7 +79,7 @@ fn look(args: Doctor, default_dir: PathBuf) -> Result<bool> {
     let project = project(&dir).unwrap_or_default();
     // What was asked before this may still take a while: about a minute for everything.
     let until = Instant::now() + Duration::from_secs(40);
-    let engine = Containers::new(args.engine.as_deref(), &project, until);
+    let engine = Containers::new(args.engine.as_deref(), &dir, &project, until);
     let sources = Sources {
         dns: &resolver,
         http: &client,

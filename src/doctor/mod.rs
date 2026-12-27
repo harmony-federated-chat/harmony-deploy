@@ -167,7 +167,12 @@ impl Look<'_> {
     /// Our own command for this folder.
     fn command(&self, what: &str, options: &str) -> String {
         let dir = text::quoted(self.dir);
-        format!("harmony-deploy {what} --dir {dir} {options}")
+        let engine = if options.contains("--up") {
+            self.sources.engine.flag()
+        } else {
+            String::new()
+        };
+        format!("harmony-deploy {what} --dir {dir} {options}{engine}")
             .trim_end()
             .to_owned()
     }
@@ -479,7 +484,11 @@ fn not_visible(checks: &mut [Check], answers: bool) {
         if !about || check.status != Status::Problem {
             continue;
         }
-        if answers {
+        // An engine that did not answer keeps its own words: they are the cause.
+        if answers && check.message.contains(CANNOT_BE_USED) {
+            check.status = Status::Unknown;
+            check.fix = Some(HINT.to_owned());
+        } else if answers {
             check.status = Status::Unknown;
             check.message = "The server answers, but this user's engine does not show its \
                              containers."
@@ -491,6 +500,9 @@ fn not_visible(checks: &mut [Check], answers: bool) {
         }
     }
 }
+
+/// In what is said about an engine that did not answer.
+pub(super) const CANNOT_BE_USED: &str = "with compose cannot be used";
 
 const AS_OWNER: &str = "Run doctor as the owner of the folder, or with sudo.";
 

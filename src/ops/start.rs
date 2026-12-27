@@ -25,13 +25,13 @@ pub fn needs_firewall(cx: &Context, plan: &Plan) -> Result<bool> {
     let Some(firewall) = &plan.firewall else {
         return Ok(false);
     };
-    let engine = Engine::with_project(cx, &plan.project)?;
+    let engine = Engine::with_project(cx, &plan.dir, &plan.project)?;
     Ok(firewall.changed || engine.containers(&plan.project)?.is_empty())
 }
 
 /// Refuses when the stack's name belongs to another folder or to old volumes.
 pub fn check(cx: &Context, plan: &Plan) -> Result<()> {
-    let engine = Engine::with_project(cx, &plan.project)?;
+    let engine = Engine::with_project(cx, &plan.dir, &plan.project)?;
     let containers = engine.containers(&plan.project)?;
     let folders = containers.iter().map(|c| c.folder.as_str());
     let volumes = || engine.ask(&["volume", "ls", "-q"]);
@@ -72,8 +72,8 @@ pub fn has_other_name(service: &str, plan: &Plan) -> bool {
 }
 
 /// Whether a part of the stack runs.
-pub fn runs(cx: &Context, project: &str) -> bool {
-    Engine::with_project(cx, project)
+pub fn runs(cx: &Context, dir: &Path, project: &str) -> bool {
+    Engine::with_project(cx, dir, project)
         .and_then(|e| e.containers(project))
         .is_ok_and(|all| all.iter().any(|c| c.running))
 }

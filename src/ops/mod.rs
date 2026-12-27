@@ -77,8 +77,26 @@ fn secrets_in(env: &BTreeMap<String, String>) -> Vec<String> {
 }
 
 /// Whether podman is used for this stack, and not docker.
-pub fn is_podman(cx: &Context, project: &str) -> bool {
-    Engine::with_project(cx, project).is_ok_and(|e| e.is_podman())
+pub fn is_podman(cx: &Context, dir: &Path, project: &str) -> bool {
+    Engine::with_project(cx, dir, project).is_ok_and(|e| e.is_podman())
+}
+
+/// The program for the stack called `project` in `dir`, and why it cannot be told, if it cannot.
+/// Then it is the one that did not answer.
+pub fn engine_for(cx: &Context, dir: &Path, project: &str) -> (String, Option<Error>) {
+    match Engine::choose(cx, dir, project, engine::LIMIT) {
+        Ok(found) => (found.name().to_owned(), None),
+        Err(refused) => (refused.program.clone(), Some(refused.advice())),
+    }
+}
+
+/// ` --engine <used>` for a command that is printed: when one was given, or when there are two
+/// and the next run could take the other.
+pub fn engine_flag(given: Option<&str>, used: &str) -> String {
+    if given.is_none() && engine::installed().len() < 2 {
+        return String::new();
+    }
+    format!(" --engine {}", apply::quoted(Path::new(used)))
 }
 
 /// A folder with a server of ours.
@@ -154,7 +172,7 @@ impl Stack {
 
     /// The engine that has this stack, and the stack's containers.
     pub(crate) fn engine<'a>(&self, cx: &Context<'a>) -> Result<(Engine<'a>, Vec<Container>)> {
-        let mut engine = Engine::with_project(cx, &self.project)?;
+        let mut engine = Engine::with_project(cx, &self.dir, &self.project)?;
         engine.hide(self.hidden());
         let containers = engine.containers(&self.project)?;
         if let Some(other) = containers.iter().find(|c| !c.is_from(&self.dir)) {

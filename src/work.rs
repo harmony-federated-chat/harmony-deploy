@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use crate::answers::Answers;
 use crate::detect::{self, Look, Machine, Record, Suggestion};
-use crate::ops::engine::Engine;
+use crate::ops::engine::{Engine, has_server};
 use crate::ops::{self, Context, Progress, reset, start, upgrade};
 use crate::plan::{Allow, DnsRecord, Plan, plan};
 use crate::{Error, Result, apply, local, report, settings};
@@ -63,6 +63,8 @@ pub struct Ready {
     pub answers: Answers,
     pub engine: String,
     pub podman: bool,
+    /// There was no server in the folder yet.
+    pub is_new: bool,
     pub cannot_start: Option<String>,
     pub needs_firewall: bool,
     /// The server, or a part of it, runs already.
@@ -72,6 +74,16 @@ pub struct Ready {
 }
 
 impl Ready {
+    /// For the start. A folder that was new keeps the engine its plan was made with: now that
+    /// the files are there, another one that does not answer would stop it.
+    pub fn context<'a>(&'a self, cx: Context<'a>) -> Context<'a> {
+        let chosen = self.is_new.then_some(self.engine.as_str());
+        Context {
+            engine: cx.engine.or(chosen),
+            ..cx
+        }
+    }
+
     /// Everything to do elsewhere, and how to start by hand if it does not run yet.
     pub fn steps(&self, started: bool) -> String {
         format!(
@@ -173,7 +185,7 @@ fn work(
         Task::Plan(dir, answers) => News::Planned(prepare(&cx, &dir, *answers).map(Arc::new)),
         Task::Write(ready) => News::Written(write(&ready)),
         Task::Start(ready) => {
-            let started = start::up(&cx, &ready.plan).map_err(|e| {
+            let started = start::up(&ready.context(cx), &ready.plan).map_err(|e| {
                 let ports = ports_in(&e.0, &ready.answers);
                 Error(format!("{e}{ports}"))
             });
@@ -210,7 +222,7 @@ pub fn prepare(cx: &Context, dir: &Path, mut answers: Answers) -> Result<Ready> 
     };
     let mut plan = plan(dir, &answers, allow)?;
     plan.warnings.extend(local::warnings(&answers));
-    let (engine, podman) = Engine::with_project(cx, &plan.project).map_or_else(
+    let (engine, podman) = Engine::with_project(cx, dir, &plan.project).map_or_else(
         |_| ("docker".into(), false),
         |e| (e.name().to_owned(), e.is_podman()),
     );
@@ -228,7 +240,7 @@ pub fn prepare(cx: &Context, dir: &Path, mut answers: Answers) -> Result<Ready> 
     if podman && !apply::is_root() && cannot_start.is_none() {
         cannot_start = low_ports(&answers);
     }
-    let runs = start::runs(cx, &plan.project);
+    let runs = start::runs(cx, dir, &plan.project);
     let taken = if runs {
         Vec::new()
     } else {
@@ -240,6 +252,7 @@ pub fn prepare(cx: &Context, dir: &Path, mut answers: Answers) -> Result<Ready> 
     }
     let needs_firewall = start::needs_firewall(cx, &plan).unwrap_or(plan.firewall.is_some());
     Ok(Ready {
+        is_new: !has_server(dir),
         plan,
         answers,
         engine,

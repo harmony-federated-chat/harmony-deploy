@@ -30,16 +30,9 @@ struct Container {
 }
 
 impl Engine {
-    /// `program`, or the one that is installed.
-    pub fn new(program: Option<String>) -> Self {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let installed = |name: &&str| std::env::split_paths(&path).any(|d| d.join(name).is_file());
-        Self {
-            program: program.unwrap_or_else(|| {
-                let found = ["docker", "podman"].into_iter().find(installed);
-                found.unwrap_or("docker").to_owned()
-            }),
-        }
+    /// Which one that is, [`harmony_deploy::ops::engine_for`] says.
+    pub fn new(program: String) -> Self {
+        Self { program }
     }
 
     pub fn name(&self) -> &str {

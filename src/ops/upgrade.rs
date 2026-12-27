@@ -274,7 +274,13 @@ pub fn pin(cx: &Context, dir: &Path, image: &str, start: bool) -> Result<String>
     if !start {
         return Ok(image.to_owned());
     }
-    let engine = Engine::with_project(cx, "")?;
+    let project = Stack::find(dir)?.map(|s| s.project).unwrap_or_default();
+    let engine = match Engine::with_project(cx, dir, &project) {
+        Ok(engine) => engine,
+        // As below: a server that is there says itself what is wrong, when it starts.
+        Err(_) if there.is_some() => return Ok(image.to_owned()),
+        Err(e) => return Err(Error(format!("{e}\nNothing was written."))),
+    };
     match restore::fetch(&engine, image).and_then(|()| pinned(&engine, image)) {
         Ok(pinned) => Ok(pinned),
         // A server that is there says itself what is wrong, when it starts.

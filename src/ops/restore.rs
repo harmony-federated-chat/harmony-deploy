@@ -68,6 +68,8 @@ pub struct Restored {
     pub started: bool,
     /// The commands that start the server.
     pub start: String,
+    /// For commands of harmony-deploy that are printed, see [`super::engine_flag`].
+    pub engine_flag: String,
     pub notes: Vec<String>,
 }
 
@@ -93,7 +95,7 @@ pub fn prepare(cx: &Context, file: &Path, dir: &Path) -> Result<Prepared> {
             )));
         }
     }
-    let engine = Engine::with_project(cx, &manifest.project)?;
+    let engine = Engine::with_project(cx, dir, &manifest.project)?;
     let containers = containers(&engine, &manifest, stack.as_ref())?;
     if let Some(other) = containers.iter().find(|c| !c.is_from(dir)) {
         return Err(Error(format!(
@@ -156,7 +158,7 @@ fn same_rules(dir: &Path, new: &Firewall) -> bool {
 
 impl Prepared {
     /// Why the server cannot be started here now. Nothing has been changed yet.
-    fn check_start(&self, options: &Options) -> Result<()> {
+    fn check_start(&self, options: &Options, engine_flag: &str) -> Result<()> {
         if !options.up && !self.present.as_ref().is_some_and(|p| p.running) {
             return Ok(());
         }
@@ -165,7 +167,7 @@ impl Prepared {
                 "The server of the backup listens on {ip}, and this machine does not have that \
                  address. Nothing was changed.\nIf it is a VPN's, start that first. For another \
                  address, restore into an empty folder without --up, and then run:\n  \
-                 harmony-deploy init --dir {} --listen <address> --up",
+                 harmony-deploy init --dir {} --listen <address> --up{engine_flag}",
                 apply::quoted(&self.dir)
             )));
         }
@@ -216,7 +218,11 @@ pub(crate) fn exists(engine: &Engine, place: &str) -> Result<bool> {
 /// Puts the backup in place. When this fails, what was there is as it was, and runs if it ran.
 pub fn run(cx: &Context, prepared: &Prepared, options: &Options) -> Result<Restored> {
     let dir = &prepared.dir;
-    prepared.check_start(options)?;
+    let flag = prepared.listen_missing.map(|_| {
+        let used = super::engine_for(cx, dir, &prepared.manifest.project).0;
+        super::engine_flag(cx.engine, &used)
+    });
+    prepared.check_start(options, flag.as_deref().unwrap_or_default())?;
     fs::create_dir_all(dir).map_err(|e| {
         Error(format!(
             "Could not make {0}: {e}\nMake it once with sudo, then run again:\n  \
@@ -295,7 +301,7 @@ impl<'a> Job<'a> {
         stores: &[(&'static str, Option<&'static str>)],
     ) -> Result<Self> {
         let folder = fs::metadata(&p.dir).map_err(|e| io_error("open", &p.dir, &e))?;
-        let engine = Engine::with_project(cx, &p.manifest.project)?;
+        let engine = Engine::with_project(cx, &p.dir, &p.manifest.project)?;
         let real = stores.iter();
         let real = real.map(|(store, _)| place(&p.manifest, &p.dir, store));
         let stamp = exchange::free_stamp(&engine, &p.dir, &real.collect::<Vec<_>>())?;
@@ -915,6 +921,7 @@ impl<'a> Job<'a> {
                 apply::quoted(dir),
                 engine.name()
             ),
+            engine_flag: super::engine_flag(self.cx.engine, engine.name()),
             notes: self.notes,
         };
         if x.start {

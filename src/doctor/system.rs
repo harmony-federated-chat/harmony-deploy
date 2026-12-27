@@ -16,7 +16,7 @@ use serde_json::Value;
 use super::http::Timed;
 use super::sources::*;
 use crate::net;
-use crate::ops::{Context, engine::Engine, engine::TOO_LONG};
+use crate::ops::{Context, engine::Engine, engine::TOO_LONG, engine_flag};
 
 /// The system's resolver, so what this machine gets. `pinned` names have their own answers.
 pub struct Resolver {
@@ -219,7 +219,10 @@ const CHOICE: Duration = Duration::from_secs(8);
 
 /// docker or podman.
 pub struct Containers<'a> {
-    engine: Result<Engine<'a>, String>,
+    /// The one that was asked for.
+    given: Option<&'a str>,
+    /// The one that is used, or the name of the one that did not say what it has, and why.
+    engine: Result<Engine<'a>, (String, String)>,
     until: Instant,
     /// What it said when it did not answer in time. It is not asked again: the rest needs the
     /// time.
@@ -227,9 +230,9 @@ pub struct Containers<'a> {
 }
 
 impl<'a> Containers<'a> {
-    /// `program`, or the one that has the stack called `project`. After `until` it is not asked
-    /// any more.
-    pub fn new(program: Option<&'a str>, project: &str, until: Instant) -> Self {
+    /// `program`, or the one that has the stack called `project` in `dir`. After `until` it is not
+    /// asked any more.
+    pub fn new(program: Option<&'a str>, dir: &Path, project: &str, until: Instant) -> Self {
         let cx = Context {
             engine: program,
             cancel: &NEVER,
@@ -237,14 +240,16 @@ impl<'a> Containers<'a> {
             patience: LIMIT,
         };
         Self {
-            engine: Engine::with_project_within(&cx, project, CHOICE).map_err(|e| e.0),
+            given: program,
+            engine: Engine::choose(&cx, dir, project, CHOICE)
+                .map_err(|refused| (refused.program.clone(), refused.why.0.clone())),
             until,
             hangs: Mutex::new(None),
         }
     }
 
     fn engine(&self) -> Result<&Engine<'a>, String> {
-        self.engine.as_ref().map_err(Clone::clone)
+        self.engine.as_ref().map_err(|(_, why)| why.clone())
     }
 
     fn ask(&self, args: &[&str]) -> Result<String, String> {
@@ -272,9 +277,15 @@ impl<'a> Containers<'a> {
 }
 
 impl Runtime for Containers<'_> {
+    fn flag(&self) -> String {
+        engine_flag(self.given, &self.name())
+    }
+
     fn name(&self) -> String {
-        self.engine()
-            .map_or("docker".to_owned(), |e| e.name().to_owned())
+        match &self.engine {
+            Ok(engine) => engine.name().to_owned(),
+            Err((name, _)) => name.clone(),
+        }
     }
 
     fn available(&self) -> Result<(), String> {

@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 
 use harmony_deploy::ops::{Context, start};
 use harmony_deploy::plan::{Allow, plan, saved_answers};
+use harmony_deploy::{answers::Answers, work};
 use tempfile::TempDir;
 
 struct Env {
@@ -1872,4 +1873,249 @@ fn a_restored_or_upgraded_server_with_volumes_is_marked_as_started() {
     fs::remove_file(&mark).unwrap();
     restore(&e, &e.dir(), &file, &["--replace", "example.org"]).good();
     assert!(mark.exists());
+}
+
+// Two engines on one machine, and only one of them runs the server.
+
+/// What an engine that this user may not use answers.
+const DENIED: &str = "permission denied while trying to connect to the engine";
+
+fn refuses() -> String {
+    format!("echo '{DENIED}' >&2; exit 1")
+}
+
+/// An engine whose state is in `fake`.
+fn stand_in(fake: &Path) -> String {
+    let engine = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/engine.py");
+    format!("FAKE={} exec {engine} \"$@\"", fake.display())
+}
+
+impl Env {
+    /// The state of an engine that has nothing of this server.
+    fn other(&self) -> PathBuf {
+        let other = self.tmp.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        other
+    }
+    /// A `PATH` with a docker and a podman that answer like this.
+    fn engines(&self, docker: &str, podman: &str) -> String {
+        let bin = self.tmp.path().join("bin");
+        program(&bin, "docker", docker);
+        program(&bin, "podman", podman);
+        format!("{}:/usr/bin:/bin", bin.display())
+    }
+    /// Runs it without `--engine`.
+    fn found(&self, path: &str, what: &str, args: &[&str]) -> Out {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_harmony-deploy"));
+        c.arg(what).arg("--dir").arg(self.dir()).args(args);
+        c.env("XDG_STATE_HOME", self.tmp.path().join("state"));
+        c.env("PATH", path).stdin(Stdio::null());
+        self.shown(c, what)
+    }
+    /// What the engine with nothing was asked to do, apart from questions.
+    fn done_by_other(&self) -> Vec<String> {
+        let log = fs::read_to_string(self.other().join("log")).unwrap_or_default();
+        let acts = |l: &&str| {
+            let mut words = l.split(' ');
+            let first = words.next().unwrap_or_default();
+            ["compose", "run", "start", "stop", "rm", "exec", "pull"].contains(&first)
+                && !l.starts_with("compose version")
+        };
+        log.lines().filter(acts).map(str::to_owned).collect()
+    }
+}
+
+/// Each of them, with docker refusing and podman empty, and the other way round.
+fn refused_and_nothing_moved(what: &str, args: &[&str]) {
+    for denied in ["docker", "podman"] {
+        let e = Env::new();
+        let file = e.backup();
+        let empty = stand_in(&e.other());
+        let path = if denied == "docker" {
+            e.engines(&refuses(), &empty)
+        } else {
+            e.engines(&empty, &refuses())
+        };
+        let before = files_and_folders(&e.dir());
+        e.state("log", "");
+        let file = file.to_str().unwrap().to_owned();
+        let args: Vec<_> = args
+            .iter()
+            .map(|a| if *a == "FILE" { &*file } else { *a })
+            .collect();
+        let mut c = Command::new(env!("CARGO_BIN_EXE_harmony-deploy"));
+        c.arg(what);
+        if what == "restore" {
+            c.arg(&file)
+                .args(&args[1..])
+                .arg("--dir")
+                .arg(e.dir());
+        } else {
+            c.arg("--dir").arg(e.dir()).args(&args);
+        }
+        c.env("XDG_STATE_HOME", e.tmp.path().join("state"));
+        c.env("PATH", &path).stdin(Stdio::null());
+        e.shown(c, what).bad(&[DENIED, "--engine"]);
+        assert_eq!(files_and_folders(&e.dir()), before, "{what} {denied}");
+        assert!(e.is("7 hello"), "{what} {denied}");
+        assert_eq!(e.done_by_other(), Vec::<String>::new(), "{what} {denied}");
+    }
+}
+
+#[test]
+fn a_restore_stops_when_an_engine_refuses() {
+    refused_and_nothing_moved("restore", &["FILE", "--replace", "example.org", "--up"]);
+}
+
+#[test]
+fn a_reset_stops_when_an_engine_refuses() {
+    refused_and_nothing_moved("reset", &["--confirm", "example.org"]);
+}
+
+#[test]
+fn a_reset_without_a_backup_stops_when_an_engine_refuses() {
+    refused_and_nothing_moved("reset", &["--confirm", "example.org", "--no-backup"]);
+}
+
+#[test]
+fn an_upgrade_stops_when_an_engine_refuses() {
+    refused_and_nothing_moved("upgrade", &["--yes", "--image", "x/new:2"]);
+}
+
+#[test]
+fn a_backup_stops_when_an_engine_refuses() {
+    refused_and_nothing_moved("backup", &[]);
+}
+
+#[test]
+fn init_up_stops_when_an_engine_refuses() {
+    refused_and_nothing_moved("init", &["--yes", "--up"]);
+}
+
+#[test]
+fn doctor_reports_the_engine_that_refuses() {
+    let e = Env::new();
+    let path = e.engines(&refuses(), &stand_in(&e.other()));
+    let out = e.found(&path, "doctor", &["--resolve", "example.org=203.0.113.10"]);
+    let out = out.says(&["docker with compose cannot be used", DENIED, "cannot be seen"]);
+    // The empty one is never named, so no command starts a server there.
+    assert!(!out.text.contains("podman"), "{}", out.text);
+}
+
+#[test]
+fn doctor_reports_the_engine_that_is_too_slow() {
+    let e = Env::new();
+    let path = e.engines("exec sleep 20", &stand_in(&e.other()));
+    let out = e.found(&path, "doctor", &["--resolve", "example.org=203.0.113.10"]);
+    let out = out.says(&["docker with compose cannot be used", "did not end in time"]);
+    assert!(!out.text.contains("podman"), "{}", out.text);
+}
+
+#[test]
+fn the_engine_that_has_the_stack_is_taken_while_another_refuses() {
+    let e = Env::new();
+    let path = e.engines(&refuses(), &stand_in(&e.fake()));
+    e.found(&path, "backup", &[]).good();
+    // And it is in the commands that are printed, because there are two.
+    let said = e.found(&path, "init", &["--yes", "--up"]).good();
+    assert!(e.runs(), "{}", said.text);
+}
+
+#[test]
+fn a_new_folder_takes_the_engine_that_answers() {
+    let e = Env::new();
+    let dir = e.tmp.path().join("new");
+    let path = e.engines(&refuses(), &stand_in(&e.other()));
+    fs::copy(e.fake().join("images"), e.other().join("images")).unwrap();
+    let mut c = Command::new(env!("CARGO_BIN_EXE_harmony-deploy"));
+    c.args(["init", "--yes", "--up", "--domain", "new.example.org"])
+        .args(["--admin-email", "a@example.org", "--public-ips", "203.0.113.10"])
+        .args(["--project", "other", "--image", "x/new:2", "--dir"])
+        .arg(&dir);
+    c.env("XDG_STATE_HOME", e.tmp.path().join("state"));
+    c.env("PATH", &path).stdin(Stdio::null());
+    e.shown(c, "init").good();
+    let log = fs::read_to_string(e.other().join("log")).unwrap();
+    assert!(log.contains("compose up"), "{log}");
+}
+
+/// The wizard's start looks for the engines in `PATH`, which only a program of its own can
+/// have to itself: this test runs itself again.
+#[test]
+fn the_wizards_start_stops_when_an_engine_refuses() {
+    if let Some(dir) = std::env::var_os("START_IN") {
+        let dir = PathBuf::from(dir);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let cx = Context {
+            engine: None,
+            cancel: &cancel,
+            progress: &|_| {},
+            patience: std::time::Duration::from_secs(5),
+        };
+        let answers = saved_answers(&dir).unwrap().unwrap();
+        let plan = plan(&dir, &answers, Allow::default()).unwrap();
+        let said = start::up(&cx, &plan).err().unwrap().0;
+        assert!(said.contains(DENIED) && said.contains("--engine"), "{said}");
+        return;
+    }
+    for denied in ["docker", "podman"] {
+        let e = Env::new();
+        let empty = stand_in(&e.other());
+        let path = if denied == "docker" {
+            e.engines(&refuses(), &empty)
+        } else {
+            e.engines(&empty, &refuses())
+        };
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "the_wizards_start_stops_when_an_engine_refuses"])
+            .env("START_IN", e.dir())
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+        assert_eq!(e.done_by_other(), Vec::<String>::new(), "{denied}");
+        assert!(e.is("7 hello"));
+    }
+}
+
+/// A new folder is planned with the engine that answers; its files must not stop the start.
+#[test]
+fn the_wizards_first_start_keeps_the_engine_of_its_plan() {
+    if let Some(dir) = std::env::var_os("FIRST_START_IN") {
+        let dir = PathBuf::from(dir);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let cx = Context {
+            engine: None,
+            cancel: &cancel,
+            progress: &|_| {},
+            patience: std::time::Duration::from_secs(5),
+        };
+        let mut answers = Answers {
+            domain: "new.example.org".into(),
+            admin_email: "a@example.org".into(),
+            project: "other".into(),
+            image: "x/new:2".into(),
+            ..Answers::default()
+        };
+        answers.voice.public_ips = vec!["203.0.113.10".into()];
+        let ready = work::prepare(&cx, &dir, answers).unwrap();
+        work::write(&ready).unwrap();
+        start::up(&ready.context(cx), &ready.plan).unwrap();
+        return;
+    }
+    let e = Env::new();
+    let dir = e.tmp.path().join("new");
+    let path = e.engines(&refuses(), &stand_in(&e.other()));
+    fs::copy(e.fake().join("images"), e.other().join("images")).unwrap();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "the_wizards_first_start_keeps_the_engine_of_its_plan"])
+        .env("FIRST_START_IN", &dir)
+        .env("PATH", path)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("1 passed"), "{text}");
 }

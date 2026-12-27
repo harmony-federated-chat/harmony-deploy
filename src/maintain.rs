@@ -293,6 +293,17 @@ pub fn settle_for_init(dir: &Path, engine: Option<&str>) -> Result<()> {
     settle(&cx, dir, true)
 }
 
+/// The program for `init`, and why it cannot be told, if it cannot.
+pub fn engine_for(dir: &Path, project: &str, given: Option<&str>) -> (String, Option<Error>) {
+    let cx = Context {
+        engine: given,
+        cancel: &CANCEL,
+        progress: &|_| {},
+        patience: Duration::ZERO,
+    };
+    harmony_deploy::ops::engine_for(&cx, dir, project)
+}
+
 /// After `init` has started the server: that was the last step. It says where the copies are.
 pub fn started(dir: &Path, engine: &str) {
     let cx = Context {
@@ -378,7 +389,7 @@ pub fn restore(args: Restore) -> Result<()> {
         }
         let will_start = options.up || prepared.present.as_ref().is_some_and(|p| p.running);
         if let Some(f) = &prepared.firewall {
-            let podman = is_podman(cx, &prepared.manifest.project);
+            let podman = is_podman(cx, dir, &prepared.manifest.project);
             if !will_start {
                 say!("\n{}", report::firewall(f, podman));
             } else if !options.firewall_ready {
@@ -419,8 +430,9 @@ pub fn restore(args: Restore) -> Result<()> {
     }
     say!(
         "On another machine, or with another address: change the DNS records, and tell voice the new \
-         address with\n  harmony-deploy init --dir {} --public-ips <address> --up",
-        dir.display()
+         address with\n  harmony-deploy init --dir {} --public-ips <address> --up{}",
+        dir.display(),
+        done.engine_flag
     );
     Ok(())
 }
@@ -513,7 +525,7 @@ pub fn upgrade(args: Upgrade) -> Result<()> {
         }
         if let Some(f) = offer.plan.firewall.as_ref().filter(|f| f.changed) {
             offer.firewall_ready =
-                args.firewall_ready || rules_are_there(f, is_podman(cx, &offer.stack.project))?;
+                args.firewall_ready || rules_are_there(f, is_podman(cx, &offer.stack.dir, &offer.stack.project))?;
         }
         let done = upgrade::run(cx, &offer)?;
         say!("The new version is running.");

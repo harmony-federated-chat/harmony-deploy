@@ -122,6 +122,10 @@ pub struct Container {
 pub trait Runtime: Sync {
     /// `docker` or `podman`.
     fn name(&self) -> String;
+    /// What a command of harmony-deploy needs, so that it takes the same one.
+    fn flag(&self) -> String {
+        String::new()
+    }
     /// Whether the engine answers and has compose.
     fn available(&self) -> Result<(), String>;
     fn containers(&self, project: &str) -> Result<Vec<Container>, String>;
