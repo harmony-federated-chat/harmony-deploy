@@ -83,8 +83,9 @@ harmony-deploy reset
 
 It ends the server and makes room for a new, empty one, for example with another domain. It says what is lost, makes a
 [backup](#backup) (`--no-backup` leaves it out; without a running server there can be none) and wants the domain typed
-(`--confirm <domain>` in a script). Nothing is deleted: everything goes to `before-reset-<date>/` in the folder, with
-`HOW-TO-GO-BACK.txt`. If it is cut off while it moves the files (a power cut), `reset-not-finished.txt` in the folder says
+(`--confirm <domain>` in a script). Nothing is deleted: everything but `backups/` and what was put aside earlier goes to
+`before-reset-<date>/` in the folder, with `HOW-TO-GO-BACK.txt`. It waits while a restore or an upgrade is
+[cut off](#when-it-was-cut-off). If it is cut off while it moves the files (a power cut), `reset-not-finished.txt` in the folder says
 how to put them back. Named volumes stay as they are, and the new stack gets another name.
 
 ## The proxy
@@ -300,6 +301,9 @@ complete.
 - Run it as the same user as before, with `sudo` only if you used it then.
 
 The note about it is `.harmony-deploy-unfinished` in the stack's folder.
+
+A [full reset](#full-reset) that was cut off is different: `reset-not-finished.txt` in the folder says how to put the
+files back by hand. Until that is done, nothing else is done in that folder, and `doctor` says so too.
 
 ## Versions
 
