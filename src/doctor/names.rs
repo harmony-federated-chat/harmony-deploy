@@ -71,6 +71,14 @@ pub(super) fn checks(look: &Look<'_>, web: &Asked, voice: &Asked) -> Names {
     all
 }
 
+/// The command that makes the records.
+fn made(look: &Look<'_>) -> String {
+    format!(
+        " With Cloudflare this makes it: {}",
+        look.command("dns", "")
+    )
+}
+
 fn one(look: &Look<'_>, id: &str, name: &str, used: Use) -> Check {
     let kind = look.a.proxy.kind;
     // With the other kinds, the web names lead to the proxy or the tunnel, not to this machine.
@@ -100,7 +108,9 @@ fn one(look: &Look<'_>, id: &str, name: &str, used: Use) -> Check {
             id,
             format!("{name} has no address in DNS{why}."),
             format!(
-                "Add a record for {name} that points to {target}, then wait a few minutes.{website}"
+                "Add a record for {name} that points to {target}, then wait a few \
+                 minutes.{website}{}",
+                made(look)
             ),
         );
     }
@@ -139,7 +149,10 @@ fn one(look: &Look<'_>, id: &str, name: &str, used: Use) -> Check {
         return Check::note(
             id,
             format!("{is}, and has no IPv4 address: people with IPv4 only cannot connect."),
-            format!("Add an A record for {name} that points to {target}."),
+            format!(
+                "Add an A record for {name} that points to {target}.{}",
+                made(look)
+            ),
         );
     }
     // A website of one's own may be there: its record is right wherever it leads.
@@ -227,7 +240,7 @@ fn other_address(
         return Check::problem(
             id,
             format!("{to}."),
-            format!("Change the record of {name} to {target}."),
+            format!("Change the record of {name} to {target}.{}", made(look)),
         );
     }
     Check::problem(

@@ -1118,3 +1118,24 @@ fn a_server_from_before_is_not_asked_for_names() {
     s.sees(&["not chosen here", "Your address cannot be changed."]);
     assert!(!s.show().contains("full reset"));
 }
+
+#[test]
+fn dns_records_are_offered_where_cloudflare_has_the_dns() {
+    let mut s = Session::new(empty_vps(), &[]);
+    s.begin();
+    s.enter();
+    s.finish();
+    // Never by pressing Enter alone.
+    assert!(!s.show().contains("> Make the DNS records"));
+    assert!(s.app.wants_dns().is_none());
+    s.choose("Make the DNS records");
+    s.enter();
+    assert!(s.app.is_over());
+    assert_eq!(s.app.wants_dns(), Some(&*s.dir()));
+
+    let mut s = Session::new(at_home("web|caddy:2|0.0.0.0:443->443/tcp|web"), &[]);
+    s.begin();
+    s.enter();
+    s.finish();
+    assert!(!s.show().contains("Make the DNS records at Cloudflare"));
+}

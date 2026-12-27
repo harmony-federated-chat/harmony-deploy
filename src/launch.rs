@@ -104,9 +104,11 @@ pub fn run() -> Result<()> {
     tui::run(&mut app)?;
     // The terminal may be gone.
     let _ = std::io::stdout().write_all(app.last_words().as_bytes());
+    // One of them at most.
     let proxy = app
         .wants_proxy()
-        .map_or(Ok(()), crate::proxy_cmd::after_wizard);
+        .map_or(Ok(()), crate::proxy_cmd::after_wizard)
+        .and_then(|()| app.wants_dns().map_or(Ok(()), crate::dns_cmd::after_wizard));
     if app.has_no_administrator() {
         if let Err(e) = proxy {
             let _ = writeln!(std::io::stderr(), "{e}");

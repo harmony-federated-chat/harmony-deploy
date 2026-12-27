@@ -90,6 +90,7 @@ enum Action {
     Retry,
     /// Set up Nginx Proxy Manager, in the terminal after the wizard.
     SetUpProxy,
+    MakeDns,
     CheckAgain,
     AllSteps,
     Done,
@@ -113,6 +114,7 @@ impl Action {
             Self::StartLater => "Do not start it now",
             Self::Retry => "Try again",
             Self::SetUpProxy => "Set up Nginx Proxy Manager",
+            Self::MakeDns => "Make the DNS records at Cloudflare",
             Self::CheckAgain => "Check again",
             Self::AllSteps => "Show everything to do",
             Self::Finish => "Finish",
@@ -129,6 +131,7 @@ impl Action {
 
 pub struct App {
     proxy: Option<std::path::PathBuf>,
+    dns: Option<std::path::PathBuf>,
     pub wizard: Wizard,
     worker: Box<dyn Worker>,
     screen: Screen,
@@ -173,6 +176,7 @@ impl App {
             worker,
             screen: Screen::Summary,
             proxy: None,
+            dns: None,
             leaving: false,
             over: false,
             colours,
@@ -231,6 +235,16 @@ impl App {
     /// The folder whose Nginx Proxy Manager is to be set up once the wizard is closed.
     pub fn wants_proxy(&self) -> Option<&std::path::Path> {
         self.proxy.as_deref()
+    }
+
+    /// The folder whose DNS records are to be made once the wizard is closed.
+    pub fn wants_dns(&self) -> Option<&std::path::Path> {
+        self.dns.as_deref()
+    }
+
+    fn dns_to_make(&self) -> Option<std::path::PathBuf> {
+        let ready = self.ready.as_ref()?;
+        (self.wizard.dns_provider.as_deref() == Some("Cloudflare")).then(|| ready.plan.dir.clone())
     }
 
     fn proxy_to_set_up(&self) -> Option<std::path::PathBuf> {
@@ -640,6 +654,10 @@ impl App {
                 if self.proxy_to_set_up().is_some() {
                     all.insert(0, Action::SetUpProxy);
                 }
+                // Not the first: it is done only when chosen.
+                if self.dns_to_make().is_some() {
+                    all.push(Action::MakeDns);
+                }
                 all
             }
             Screen::AllSteps => vec![Action::Done],
@@ -824,6 +842,10 @@ impl App {
                 self.proxy = self.proxy_to_set_up();
                 self.over = true;
             }
+            Action::MakeDns => {
+                self.dns = self.dns_to_make();
+                self.over = true;
+            }
             Action::CheckAgain => self.check(),
             Action::AllSteps => self.go(Screen::AllSteps),
             Action::Done => self.go(Screen::Done),
@@ -928,9 +950,9 @@ pub fn run(app: &mut App) -> Result<()> {
     let stopped = keys.stop();
     let _ = ratatui::try_restore();
     done.map_err(failed)?;
-    if !stopped && app.wants_proxy().is_some() {
+    if !stopped && (app.wants_proxy().is_some() || app.wants_dns().is_some()) {
         return Err(Error(
-            "The terminal is still busy. Run harmony-deploy proxy to go on.".into(),
+            "The terminal is still busy. Run harmony-deploy dns or proxy to go on.".into(),
         ));
     }
     Ok(())
