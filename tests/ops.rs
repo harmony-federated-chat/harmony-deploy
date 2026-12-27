@@ -10,11 +10,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use harmony_deploy::ops::{Context, start};
-use harmony_deploy::plan::{Allow, plan, saved_answers};
 use harmony_deploy::answers::Answers;
 use harmony_deploy::memory::Memory;
 use harmony_deploy::ops::unfinished::Unfinished;
+use harmony_deploy::ops::{Context, start};
+use harmony_deploy::plan::{Allow, plan, saved_answers};
 use harmony_deploy::wizard::{From, Wizard};
 use harmony_deploy::work;
 use tempfile::TempDir;
@@ -1966,10 +1966,7 @@ fn refused_and_nothing_moved(what: &str, args: &[&str]) {
         let mut c = Command::new(env!("CARGO_BIN_EXE_harmony-deploy"));
         c.arg(what);
         if what == "restore" {
-            c.arg(&file)
-                .args(&args[1..])
-                .arg("--dir")
-                .arg(e.dir());
+            c.arg(&file).args(&args[1..]).arg("--dir").arg(e.dir());
         } else {
             c.arg("--dir").arg(e.dir()).args(&args);
         }
@@ -2017,7 +2014,11 @@ fn doctor_reports_the_engine_that_refuses() {
     let e = Env::new();
     let path = e.engines(&refuses(), &stand_in(&e.other()));
     let out = e.found(&path, "doctor", &["--resolve", "example.org=203.0.113.10"]);
-    let out = out.says(&["docker with compose cannot be used", DENIED, "cannot be seen"]);
+    let out = out.says(&[
+        "docker with compose cannot be used",
+        DENIED,
+        "cannot be seen",
+    ]);
     // The empty one is never named, so no command starts a server there.
     assert!(!out.text.contains("podman"), "{}", out.text);
 }
@@ -2049,7 +2050,12 @@ fn a_new_folder_takes_the_engine_that_answers() {
     fs::copy(e.fake().join("images"), e.other().join("images")).unwrap();
     let mut c = Command::new(env!("CARGO_BIN_EXE_harmony-deploy"));
     c.args(["init", "--yes", "--up", "--domain", "new.example.org"])
-        .args(["--admin-email", "a@example.org", "--public-ips", "203.0.113.10"])
+        .args([
+            "--admin-email",
+            "a@example.org",
+            "--public-ips",
+            "203.0.113.10",
+        ])
         .args(["--project", "other", "--image", "x/new:2", "--dir"])
         .arg(&dir);
     c.env("XDG_STATE_HOME", e.tmp.path().join("state"));
@@ -2130,7 +2136,10 @@ fn the_wizards_first_start_keeps_the_engine_of_its_plan() {
     let path = e.engines(&refuses(), &stand_in(&e.other()));
     fs::copy(e.fake().join("images"), e.other().join("images")).unwrap();
     let out = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "the_wizards_first_start_keeps_the_engine_of_its_plan"])
+        .args([
+            "--exact",
+            "the_wizards_first_start_keeps_the_engine_of_its_plan",
+        ])
         .env("FIRST_START_IN", &dir)
         .env("PATH", path)
         .output()
@@ -2167,10 +2176,7 @@ fn the_wizard_says_first_that_a_run_was_cut_off() {
             return;
         }
         seen += 1;
-        let answers = saved_answers(&e.dir())
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let answers = saved_answers(&e.dir()).ok().flatten().unwrap_or_default();
         let memory = Memory::at(&e.tmp.path().join("state/wizard.toml"));
         let dir = Some((e.dir(), From::Default));
         let opened = Wizard::new(dir, Path::new("/"), Vec::new(), memory);

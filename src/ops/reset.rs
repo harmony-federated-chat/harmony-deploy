@@ -327,7 +327,7 @@ mod tests {
     fn the_way_back_works_in_a_folder_with_a_space() {
         let tmp = tempfile::TempDir::new().unwrap();
         let dir = tmp.path().join("my harmony");
-        a_server(&dir);
+        let _made = a_server(&dir);
         let stack = Stack::open(&dir).unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let cx = Context {

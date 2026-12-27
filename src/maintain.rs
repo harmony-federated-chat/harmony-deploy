@@ -532,8 +532,8 @@ pub fn upgrade(args: Upgrade) -> Result<()> {
             }
         }
         if let Some(f) = offer.plan.firewall.as_ref().filter(|f| f.changed) {
-            offer.firewall_ready =
-                args.firewall_ready || rules_are_there(f, is_podman(cx, &offer.stack.dir, &offer.stack.project))?;
+            offer.firewall_ready = args.firewall_ready
+                || rules_are_there(f, is_podman(cx, &offer.stack.dir, &offer.stack.project))?;
         }
         let done = upgrade::run(cx, &offer)?;
         say!("The new version is running.");

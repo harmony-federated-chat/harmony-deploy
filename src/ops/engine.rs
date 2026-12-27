@@ -169,10 +169,14 @@ impl<'a> Engine<'a> {
                     })
                     .collect();
                 let with_volumes = volumes.iter().position(|v| matches!(v, Ok(true)));
-                let failed = lists.iter().zip(&volumes).enumerate().find_map(|(i, both)| {
-                    let why = both.0.as_ref().err().or(both.1.as_ref().err())?;
-                    Some((i, why.0.clone()))
-                });
+                let failed = lists
+                    .iter()
+                    .zip(&volumes)
+                    .enumerate()
+                    .find_map(|(i, both)| {
+                        let why = both.0.as_ref().err().or(both.1.as_ref().err())?;
+                        Some((i, why.0.clone()))
+                    });
                 match failed {
                     None => containers(false).or(with_volumes).unwrap_or(0),
                     Some((i, why)) => match with_volumes {
