@@ -281,6 +281,12 @@ impl Look<'_> {
 /// Looks at the server in `dir`. `progress` hears which group is next. An error means that
 /// there is nothing to look at.
 pub fn run(dir: &Path, sources: &Sources<'_>, progress: &(dyn Fn(Group) + Sync)) -> Result<Report> {
+    if let Some(check) = folder::half_reset(dir) {
+        progress(Group::Folder);
+        return Ok(Report {
+            checks: vec![check],
+        });
+    }
     let (dir, a) = open(dir)?;
     let env = fs::read_to_string(dir.join(render::ENV));
     let env_readable = env.is_ok();

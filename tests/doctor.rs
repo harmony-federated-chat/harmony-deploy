@@ -1701,6 +1701,31 @@ fn odd_records() {
     is(&r, "names.domain", Status::Ok, "");
 }
 
+#[test]
+fn a_reset_that_was_cut_off() {
+    let s = Stack::new();
+    let said = "A full reset was interrupted.\nMove that back:\n  mv -n before-reset-1/* .\n";
+    fs::write(s.dir.join("reset-not-finished.txt"), said).unwrap();
+    let r = s.look(&World::healthy());
+    is(
+        &r,
+        "folder.unfinished",
+        Status::Problem,
+        "mv -n before-reset-1/* .",
+    );
+    only(&r, &["folder.unfinished"]);
+    // Also when the settings are gone already.
+    fs::remove_file(s.dir.join(".env")).unwrap();
+    fs::remove_file(s.dir.join("harmony-deploy.toml")).unwrap();
+    let r = s.look(&World::healthy());
+    is(
+        &r,
+        "folder.unfinished",
+        Status::Problem,
+        "mv -n before-reset-1/* .",
+    );
+}
+
 /// The first thing to settle, whatever else is wrong; also when the answers cannot be read.
 #[test]
 fn work_that_was_cut_off() {

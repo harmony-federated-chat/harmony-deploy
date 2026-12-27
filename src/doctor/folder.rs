@@ -12,7 +12,7 @@ use std::time::UNIX_EPOCH;
 use super::{AS_OWNER, Check, Look, Status, text};
 use crate::answers::Storage;
 use crate::managed::Action;
-use crate::ops::{backup, size, unfinished::Unfinished};
+use crate::ops::{backup, reset, size, unfinished::Unfinished};
 use crate::plan::{Allow, plan};
 use crate::{Error, render};
 
@@ -24,6 +24,14 @@ pub(super) const NO_VOLUMES: &str = "The engine does not have these volumes";
 /// Whether something is not there for us only because of missing rights.
 fn denied<T>(result: &std::io::Result<T>) -> bool {
     matches!(result, Err(e) if e.kind() == ErrorKind::PermissionDenied)
+}
+
+/// A full reset that was cut off: a part of the server is somewhere else, so there is nothing else
+/// to look at.
+pub(super) fn half_reset(dir: &Path) -> Option<Check> {
+    let how = reset::interrupted(dir)?;
+    let message = "A full reset was cut off while it moved the files of this server.";
+    Some(Check::problem("folder.unfinished", message, &how))
 }
 
 /// A backup, a restore or an upgrade that was cut off. Only its note is read.
