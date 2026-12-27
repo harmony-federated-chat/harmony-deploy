@@ -4,9 +4,15 @@
 # Everything runs in the toolchain container of the Containerfile; the host needs only podman.
 PODMAN ?= podman
 TOOLCHAIN = localhost/harmony-deploy-toolchain
-TARGET_VOL ?= harmony-deploy-target
+# One cargo cache volume for every checkout; scripts/cargo-cache.sh (around each cargo step,
+# $(CACHE)) lets one step at a time use it, removes it at CACHE_MAX_GB and rebuilds what another
+# checkout built. No other name is taken: every new one would be a cache that nothing removes.
+override TARGET_VOL := harmony-deploy-target
+CACHE_MAX_GB ?= 30
+CACHE = PODMAN="$(PODMAN)" IMAGE="$(TOOLCHAIN)" CACHE_MAX_GB="$(CACHE_MAX_GB)" \
+	scripts/cargo-cache.sh $(TARGET_VOL) deploy="$(CURDIR)" --
 MUSL = $(shell uname -m)-unknown-linux-musl
-RUN = $(PODMAN) run --rm --cpus 3 --cpu-shares 16 --memory 4g --security-opt label=disable \
+RUN = $(CACHE) $(PODMAN) run --rm --cpus 3 --cpu-shares 16 --memory 4g --security-opt label=disable \
 	-v "$(CURDIR)":/src -v $(TARGET_VOL):/target $(TOOLCHAIN)
 # The tests write the disk out again and again, which takes long next to other work.
 RUN_TEST = $(subst run --rm,run --rm --tmpfs /ops -e OPS_TEST_DIR=/ops,$(RUN))
