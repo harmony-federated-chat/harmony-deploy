@@ -7,8 +7,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -25,6 +26,7 @@ use crate::proxy::Software;
 use crate::report;
 use crate::wizard::{DIR, From, Wizard};
 use crate::work::{Check, Chosen, News, Ready, Task, Worker};
+use crate::stop::{self, STOP};
 use crate::{Error, Result, settings};
 
 mod input;
@@ -888,14 +890,11 @@ fn link_title(is_old: bool) -> &'static str {
     }
 }
 
-static STOP: AtomicBool = AtomicBool::new(false);
-
 /// Runs it on this terminal until it is over, or until the terminal is gone. The terminal is as
 /// before afterwards, also after a panic or a stop from outside.
 pub fn run(app: &mut App) -> Result<()> {
     let failed = |e: std::io::Error| Error(format!("Could not use this terminal: {e}"));
-    ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))
-        .map_err(|e| Error(format!("Could not listen for a stop: {e}")))?;
+    stop::listen()?;
     let mut terminal = ratatui::try_init().map_err(failed)?;
     let restore = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -903,7 +902,7 @@ pub fn run(app: &mut App) -> Result<()> {
         restore(info);
     }));
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
-    let events = read_events();
+    let keys = Keys::read();
     let done = loop {
         if app.over {
             break Ok(());
@@ -911,7 +910,7 @@ pub fn run(app: &mut App) -> Result<()> {
         app.tick();
         let drawn = terminal.draw(|frame| app.draw(frame)).map(drop);
         // Without its terminal it cannot go on.
-        let is_gone = match events.recv_timeout(Duration::from_millis(120)) {
+        let is_gone = match keys.events.recv_timeout(Duration::from_millis(120)) {
             Ok(event) => {
                 app.event(event);
                 false
@@ -925,45 +924,79 @@ pub fn run(app: &mut App) -> Result<()> {
     };
     app.worker.cancel();
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    // Whoever asks questions after this needs every line, so the keys are no longer read.
+    let stopped = keys.stop();
     let _ = ratatui::try_restore();
-    done.map_err(failed)
+    done.map_err(failed)?;
+    if !stopped && app.wants_proxy().is_some() {
+        return Err(Error(
+            "The terminal is still busy. Run harmony-deploy proxy to go on.".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The keys, from a thread of its own: when the terminal goes away while crossterm reads, it
 /// tries again for ever. The other end closes when the terminal is gone.
-fn read_events() -> Receiver<Event> {
-    let (send, receive) = channel();
-    std::thread::spawn(move || {
-        let stdin = std::io::stdin();
-        let wait = Timespec {
-            tv_sec: 0,
-            tv_nsec: 100_000_000,
-        };
-        loop {
-            let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
-            match rustix::event::poll(&mut fds, Some(&wait)) {
-                // crossterm still wants to hear about a window of another size: when that waits
-                // for the next key, it takes the key's place.
-                Ok(_) | Err(rustix::io::Errno::INTR) => {}
-                Err(_) => return,
-            }
-            let gone = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
-            if fds[0].revents().intersects(gone) {
+struct Keys {
+    events: Receiver<Event>,
+    over: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+}
+
+impl Keys {
+    /// True when the thread is gone, which it is not when crossterm tries for ever.
+    fn stop(self) -> bool {
+        self.over.store(true, Ordering::Relaxed);
+        let until = Instant::now() + Duration::from_secs(1);
+        while !self.thread.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.thread.is_finished()
+    }
+
+    fn read() -> Self {
+        let (send, events) = channel();
+        let over = Arc::new(AtomicBool::new(false));
+        let done = over.clone();
+        let thread = std::thread::spawn(move || read_events(&send, &done));
+        Self {
+            events,
+            over,
+            thread,
+        }
+    }
+}
+
+fn read_events(send: &Sender<Event>, over: &AtomicBool) {
+    let stdin = std::io::stdin();
+    let wait = Timespec {
+        tv_sec: 0,
+        tv_nsec: 100_000_000,
+    };
+    loop {
+        let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+        match rustix::event::poll(&mut fds, Some(&wait)) {
+            // crossterm still wants to hear about a window of another size: when that waits
+            // for the next key, it takes the key's place.
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(_) => return,
+        }
+        let gone = PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
+        if fds[0].revents().intersects(gone) || over.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut got_any = false;
+        while event::poll(Duration::ZERO).unwrap_or(false) {
+            let Ok(event) = event::read() else { return };
+            got_any = true;
+            if send.send(event).is_err() {
                 return;
             }
-            let mut got_any = false;
-            while event::poll(Duration::ZERO).unwrap_or(false) {
-                let Ok(event) = event::read() else { return };
-                got_any = true;
-                if send.send(event).is_err() {
-                    return;
-                }
-            }
-            if !got_any && !fds[0].revents().is_empty() {
-                // A part of a key: the rest comes.
-                std::thread::sleep(Duration::from_millis(20));
-            }
         }
-    });
-    receive
+        if !got_any && !fds[0].revents().is_empty() {
+            // A part of a key: the rest comes.
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }

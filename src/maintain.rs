@@ -5,7 +5,7 @@
 
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use harmony_deploy::ops::{
     Context, Progress, Stack, Unclear, backup, is_podman, reset, restore, size, upgrade,
 };
 use harmony_deploy::plan::{Firewall, Plan};
-use harmony_deploy::{Error, Result, report};
+use harmony_deploy::{Error, Result, report, stop};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
 
@@ -131,14 +131,14 @@ impl Patience {
     }
 }
 
-pub static CANCEL: AtomicBool = AtomicBool::new(false);
+pub use harmony_deploy::stop::STOP as CANCEL;
 
 /// From here on Ctrl-C, a stop from cron or systemd and a terminal that goes away only set
 /// [`CANCEL`]: whoever does the work stops where nothing is half done.
 pub fn listen() -> Result<()> {
-    static ONCE: OnceLock<std::result::Result<(), String>> = OnceLock::new();
-    let begun = ONCE.get_or_init(|| {
-        ctrlc::set_handler(|| CANCEL.store(true, Ordering::Relaxed)).map_err(|e| e.to_string())?;
+    stop::listen()?;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
         std::thread::spawn(|| {
             while !CANCEL.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(50));
@@ -148,11 +148,8 @@ pub fn listen() -> Result<()> {
                 let _ = writeln!(std::io::stderr(), "\n{text}");
             }
         });
-        Ok(())
     });
-    begun
-        .clone()
-        .map_err(|e| Error(format!("Could not listen for Ctrl-C: {e}")))
+    Ok(())
 }
 
 /// While a question is open, nothing has been changed and there is nothing to wait for.

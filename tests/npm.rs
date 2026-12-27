@@ -666,3 +666,97 @@ fn a_proxy_elsewhere_gets_the_published_ports() {
     });
     e.nothing_to_change();
 }
+
+/// The wizard in a real terminal, to where it offers to set up Nginx Proxy Manager, and on to the
+/// question for its address.
+fn from_the_wizard(e: &Env, then: &[&str]) -> (bool, String) {
+    let here = concat!(env!("CARGO_MANIFEST_DIR"), "/tests");
+    let dir = e.tmp.path().join("new");
+    let questions: Vec<_> = (1..=6)
+        .flat_map(|n| [format!("see Question {n} of 6"), r"type \r".to_owned()])
+        .collect();
+    let mut steps: Vec<&str> = questions.iter().map(String::as_str).collect();
+    steps.extend([
+        "see Is this right?",
+        r"type \r",
+        "see This is what will be written",
+        r"type \r",
+        "see > Set up Nginx Proxy Manager",
+        r"type \r",
+        "read Address of Nginx Proxy Manager",
+    ]);
+    steps.extend(then);
+    let fake = e.tmp.path().join("fake");
+    std::fs::create_dir_all(&fake).unwrap();
+    let out = Command::new("python3")
+        .arg(format!("{here}/terminal.py"))
+        .arg(steps.join("\n"))
+        .arg(env!("CARGO_BIN_EXE_harmony-deploy"))
+        .args(["--domain", DOMAIN, "--web-host", CHAT])
+        .args(["--admin-email", "admin@example.org"])
+        .args(["--public-ips", "203.0.113.10"])
+        .args(["--proxy", "container", "--proxy-network", "edge"])
+        .args(["--proxy-software", "nginx-proxy-manager", "--dir"])
+        .arg(&dir)
+        .args(["--engine", &format!("{here}/engine.py")])
+        .env("FAKE", fake)
+        .env("XDG_STATE_HOME", e.tmp.path().join("state"))
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned()
+        + &String::from_utf8_lossy(&out.stderr);
+    let _ = std::fs::remove_dir_all(dir);
+    (out.status.success(), said)
+}
+
+/// The wizard reads keys in a thread of its own, which must not take any line of the questions.
+/// Many times, as it is a race.
+#[test]
+fn from_the_wizard_every_line_is_taken() {
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(set_up_from_the_wizard);
+        }
+    });
+}
+
+fn set_up_from_the_wizard() {
+    let e = Env::new();
+    let url = format!("type {}\\r", e.npm.url);
+    let email = format!("type {EMAIL}\\r");
+    let password = format!("type {PASSWORD}\\r");
+    for run in 0..5 {
+        let mut steps = vec![
+            &*url,
+            "read Email:",
+            &email,
+            "read Password:",
+            &password,
+        ];
+        // The first one makes everything, and then there is nothing to say yes to.
+        steps.extend(match run {
+            0 => ["read Do this?", r"type y\r"],
+            _ => ["read Nothing to change", "restored"],
+        });
+        steps.extend(["end", "restored"]);
+        let (ok, text) = from_the_wizard(&e, &steps);
+        assert!(ok && text.contains("ended 0"), "run {run}: {text}");
+    }
+    assert_eq!(e.npm.with(|s| s.proxy.len()), 2);
+}
+
+#[test]
+fn ctrl_c_at_a_question_after_the_wizard_ends_it() {
+    let e = Env::new();
+    let url = format!("type {}\\r", e.npm.url);
+    let email = format!("type {EMAIL}\\r");
+    for steps in [
+        &[r"type \x03"][..],
+        &[&url, "read Email:", &email, "read Password:", r"type \x03"],
+    ] {
+        let steps = [steps, &["read Nothing was changed.", "end", "restored"]].concat();
+        let (ok, text) = from_the_wizard(&e, &steps);
+        assert!(ok && text.contains("ended 1"), "{text}");
+    }
+    assert_eq!(e.npm.with(|s| s.writes()), Vec::<String>::new());
+}

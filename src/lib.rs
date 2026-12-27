@@ -25,6 +25,7 @@ pub mod report;
 pub mod secrets;
 pub mod settings;
 pub mod snippets;
+pub mod stop;
 pub mod tui;
 pub mod wizard;
 pub mod work;
