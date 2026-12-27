@@ -14,6 +14,7 @@ use std::time::Duration;
 use crate::answers::Answers;
 use crate::detect::{self, Look, Machine, Record, Suggestion};
 use crate::ops::engine::{Engine, has_server};
+use crate::ops::unfinished;
 use crate::ops::{self, Context, Progress, reset, start, upgrade};
 use crate::plan::{Allow, DnsRecord, Plan, plan};
 use crate::{Error, Result, apply, local, report, settings};
@@ -189,9 +190,11 @@ fn work(
                 let ports = ports_in(&e.0, &ready.answers);
                 Error(format!("{e}{ports}"))
             });
-            if started.is_ok() {
+            if let Ok(done) = &started {
                 // It said how to start it. That it stays so is no reason to fail.
-                let _ = apply::write_note(&ready.plan.dir, STEPS, &ready.steps(true));
+                let left = done.left.as_ref().map(|l| format!("\n{l}"));
+                let text = ready.steps(true) + left.as_deref().unwrap_or_default();
+                let _ = apply::write_note(&ready.plan.dir, STEPS, &text);
             }
             News::Started(started)
         }
@@ -206,6 +209,7 @@ fn work(
 
 /// Makes the plan. What stands in the way of a start does not stand in the way of the files.
 pub fn prepare(cx: &Context, dir: &Path, mut answers: Answers) -> Result<Ready> {
+    unfinished::before_setup(cx, dir)?;
     cx.step("Looking for the exact version of Harmony");
     let mut cannot_start = None;
     match upgrade::pin(cx, dir, &answers.image, true) {

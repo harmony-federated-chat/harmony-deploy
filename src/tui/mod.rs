@@ -222,6 +222,7 @@ impl App {
         if let Some(Started {
             link: Some(link),
             is_old,
+            ..
         }) = &self.started
         {
             s += &format!("{}\n{link}\n", link_title(*is_old));
@@ -256,7 +257,10 @@ impl App {
                     by_hand(&self.wizard.dir, engine)
                 )
             }
-            Outcome::Started => "The server is running.".into(),
+            Outcome::Started => match self.started.as_ref().and_then(|s| s.left.as_ref()) {
+                Some(left) => format!("The server is running.\n{left}"),
+                None => "The server is running.".into(),
+            },
         }
     }
 

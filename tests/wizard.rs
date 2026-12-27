@@ -69,6 +69,7 @@ impl Worker for Fake {
                 self.news.push(News::Started(Ok(Started {
                     link: Some(link.into()),
                     is_old: false,
+                    left: fs::read_to_string(self.state.with_file_name("left")).ok(),
                 })));
             }
             Task::Check(ready) => {
@@ -890,4 +891,19 @@ fn words_that_nobody_saw_come_first_the_next_time() {
     s.sees(&["Where should"]);
     let mut s = Session::in_folder(s.tmp, empty_vps(), &[]);
     s.sees(&["Where should"]);
+}
+
+#[test]
+fn where_the_old_messages_lie_is_said_after_a_start() {
+    let tmp = TempDir::new().unwrap();
+    fs::create_dir(tmp.path().join("state")).unwrap();
+    let text = "The copies are in data/postgres.before-1";
+    fs::write(tmp.path().join("state/left"), text).unwrap();
+    let mut s = Session::in_folder(tmp, empty_vps(), &[]);
+    s.begin();
+    s.enter();
+    s.finish();
+    s.sees(&["data/postgres.before-1"]);
+    let words = s.app.last_words();
+    assert!(words.contains(text), "{words}");
 }

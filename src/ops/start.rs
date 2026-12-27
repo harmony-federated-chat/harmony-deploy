@@ -18,6 +18,8 @@ pub struct Started {
     pub link: Option<String>,
     /// It is from an earlier start, so somebody may have used it.
     pub is_old: bool,
+    /// Where the copies of a run that was cut off lie. Nothing else says it after this.
+    pub left: Option<String>,
 }
 
 /// Whether the firewall rules must be in place before [`up`].
@@ -120,9 +122,26 @@ pub fn up(cx: &Context, plan: &Plan) -> Result<Started> {
     let dir = &plan.dir;
     let _lock = apply::lock_folder(dir)?;
     // As `init --up`: when only the start is missing, this is it.
-    if let Some(u) = unfinished::settle(cx, dir)?.filter(|u| !u.only_start()) {
+    let (cut_off, left) = unfinished::settle_quietly(cx, dir)?;
+    if let Some(u) = cut_off.filter(|u| !u.only_start()) {
         return Err(u.error(dir));
     }
+    // The note that knew it is gone, also when the start fails now.
+    match start_and_wait(cx, plan) {
+        Ok(mut started) => {
+            started.left = left.or(started.left);
+            Ok(started)
+        }
+        Err(e) => Err(match left {
+            Some(left) => Error(format!("{e}\n{left}")),
+            None => e,
+        }),
+    }
+}
+
+/// [`up`], once nothing is in the way.
+fn start_and_wait(cx: &Context, plan: &Plan) -> Result<Started> {
+    let dir = &plan.dir;
     check(cx, plan)?;
     let stack = Stack::open(dir)?;
     let (engine, containers) = stack.engine(cx)?;
@@ -166,7 +185,7 @@ pub fn up(cx: &Context, plan: &Plan) -> Result<Started> {
     cx.step("Waiting until it answers");
     wait_until_ready(cx, &engine, dir)?;
     // It was the last step of what was cut off, if something was. The server runs either way.
-    let _ = unfinished::settle(cx, dir);
+    let left = unfinished::settle_quietly(cx, dir).map_or(None, |s| s.1);
     // It sets up the sign-in service first, which takes a moment. A server that has an
     // administrator never writes the link again.
     let patience = Duration::from_secs(if containers.is_empty() { 60 } else { 5 });
@@ -179,6 +198,7 @@ pub fn up(cx: &Context, plan: &Plan) -> Result<Started> {
         if link.is_some() || begin.elapsed() > patience {
             return Ok(Started {
                 is_old: is_same || link.is_none(),
+                left,
                 link: link.or(old_link),
             });
         }

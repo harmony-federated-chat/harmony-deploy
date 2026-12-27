@@ -12,7 +12,11 @@ use std::process::{Command, Stdio};
 
 use harmony_deploy::ops::{Context, start};
 use harmony_deploy::plan::{Allow, plan, saved_answers};
-use harmony_deploy::{answers::Answers, work};
+use harmony_deploy::answers::Answers;
+use harmony_deploy::memory::Memory;
+use harmony_deploy::ops::unfinished::Unfinished;
+use harmony_deploy::wizard::{From, Wizard};
+use harmony_deploy::work;
 use tempfile::TempDir;
 
 struct Env {
@@ -2118,4 +2122,66 @@ fn the_wizards_first_start_keeps_the_engine_of_its_plan() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{text}");
     assert!(text.contains("1 passed"), "{text}");
+}
+
+/// A restore over the server, cut at each step in the folder: `look` sees what is left.
+fn after_each_cut_of_a_restore(mut look: impl FnMut(&Env, &Unfinished)) {
+    for n in 1..200 {
+        let e = Env::new();
+        let file = e.backup();
+        let args = [file.to_str().unwrap(), "--replace", "example.org", "--up"];
+        let out = e.cut("restore", &args, Cut::Step(n));
+        if out.ok {
+            assert!(n > 5, "{n}");
+            return;
+        }
+        if let Some(u) = Unfinished::find(&e.dir()).unwrap() {
+            look(&e, &u);
+        }
+    }
+    panic!("it never ended");
+}
+
+#[test]
+fn the_wizard_says_first_that_a_run_was_cut_off() {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut seen = 0;
+    after_each_cut_of_a_restore(|e, u| {
+        if u.only_start() {
+            return;
+        }
+        seen += 1;
+        let answers = saved_answers(&e.dir())
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let memory = Memory::at(&e.tmp.path().join("state/wizard.toml"));
+        let dir = Some((e.dir(), From::Default));
+        let opened = Wizard::new(dir, Path::new("/"), Vec::new(), memory);
+        let engine = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/engine.py");
+        let cx = Context {
+            engine: Some(engine),
+            cancel: &cancel,
+            progress: &|_| {},
+            patience: std::time::Duration::from_secs(5),
+        };
+        let prepared = work::prepare(&cx, &e.dir(), answers);
+        for said in [opened.err(), prepared.err()] {
+            let said = said.expect("nothing said").0;
+            assert!(said.contains("harmony-deploy recover"), "{said}");
+        }
+    });
+    assert!(seen > 3, "{seen}");
+}
+
+#[test]
+fn the_start_gives_back_where_the_old_messages_lie() {
+    let mut last = None;
+    after_each_cut_of_a_restore(|e, u| {
+        if u.only_start() {
+            last = Some(try_start(e).unwrap().left);
+        }
+    });
+    let left = last.expect("never only the start").expect("no word");
+    assert!(left.contains(".before-"), "{left}");
 }

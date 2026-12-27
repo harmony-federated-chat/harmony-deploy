@@ -479,6 +479,12 @@ impl App {
     fn show_done(&self, b: &mut Body, w: usize) {
         let Some(ready) = &self.ready else { return };
         if let Some(started) = &self.started {
+            if let Some(left) = &started.left {
+                for line in left.lines() {
+                    b.add(w, Look::Plain, line);
+                }
+                b.gap();
+            }
             if let Some(link) = &started.link {
                 b.add(w, Look::Bold, link_title(started.is_old));
                 b.add(w, Look::Good, link);

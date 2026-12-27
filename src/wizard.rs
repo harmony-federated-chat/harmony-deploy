@@ -7,10 +7,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use crate::answers::{self, Answers, Problem};
 use crate::detect::{Look, Suggestion};
 use crate::memory::Memory;
+use crate::ops::{Context, unfinished};
 use crate::plan;
 use crate::proxy::Kind;
 use crate::settings::{self, Change, Installed, SETTINGS, Shape, applies, get, put};
@@ -145,6 +148,15 @@ impl Wizard {
     /// Reads what is known about a folder.
     fn open(&mut self, dir: &Path) -> Result<()> {
         let dir = std::path::absolute(dir).map_err(|e| Error(format!("{}: {e}", dir.display())))?;
+        // A run that was cut off leaves files that look like something else.
+        static NEVER: AtomicBool = AtomicBool::new(false);
+        let cx = Context {
+            engine: None,
+            cancel: &NEVER,
+            progress: &|_| {},
+            patience: Duration::ZERO,
+        };
+        unfinished::before_setup(&cx, &dir)?;
         // Whether volumes are there, the engine tells later; until then they count.
         let (saved, installed) = (plan::saved_answers(&dir)?, Installed::find(&dir, false)?);
         self.saved = saved;

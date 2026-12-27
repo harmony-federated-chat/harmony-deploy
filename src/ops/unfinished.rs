@@ -272,25 +272,46 @@ fn after_reset(dir: &Path) -> Result<()> {
     reset::interrupted(dir).map_or(Ok(()), |why| Err(Error(why)))
 }
 
+/// Refuses what only `recover` can go on from: for a screen that would else take the folder for
+/// something else. Where only the start is missing, it may go on.
+pub(crate) fn before_setup(cx: &Context, dir: &Path) -> Result<()> {
+    after_reset(dir)?;
+    if Unfinished::find(dir)?.is_none_or(|u| u.only_start()) {
+        return Ok(());
+    }
+    find(cx, dir)?.map_or(Ok(()), |u| Err(u.error(dir)))
+}
+
 /// For whoever holds the folder's lock.
 pub(crate) fn settle(cx: &Context, dir: &Path) -> Result<Option<Unfinished>> {
+    let (unfinished, left) = settle_quietly(cx, dir)?;
+    if let Some(text) = left {
+        cx.step(&text);
+    }
+    Ok(unfinished)
+}
+
+/// The same, but where the copies lie is given back: the note goes, so it is said only now.
+pub(crate) fn settle_quietly(
+    cx: &Context,
+    dir: &Path,
+) -> Result<(Option<Unfinished>, Option<String>)> {
     after_reset(dir)?;
     let Some(mut unfinished) = Unfinished::find(dir)? else {
-        return Ok(None);
+        return Ok((None, None));
     };
     let engine = Engine::named(cx, &unfinished.engine);
     let is_here = unfinished.is_here(&engine).unwrap_or(false);
     if is_here && unfinished.is_over(&engine, dir).unwrap_or(false) {
+        let mut left = None;
         if let Some(x) = &mut unfinished.exchange {
             x.clean_up(&engine, dir);
-            if let Some(text) = x.settled(&engine, dir) {
-                cx.step(&text);
-            }
+            left = x.settled(&engine, dir);
         }
         Unfinished::clear(dir)?;
-        return Ok(None);
+        return Ok((None, left));
     }
-    Ok(Some(unfinished))
+    Ok((Some(unfinished), None))
 }
 
 /// Refuses while something is to be settled. For whoever holds the folder's lock.

@@ -283,7 +283,7 @@ Before it closes the server, it looks whether there is room for the backup and f
 ## When it was cut off
 
 A restore or an upgrade goes on when your connection drops, or puts everything back. After a power cut or a kill it can
-be halfway. Then the next `init`, `backup`, `restore` or `upgrade` says so first, and asks what you want:
+be halfway. Then the wizard and the next `init`, `backup`, `restore`, `upgrade` or `reset` say so first and name what you can do:
 
 ```sh
 harmony-deploy recover            # what happened, and what you can do
