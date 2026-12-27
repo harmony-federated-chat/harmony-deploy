@@ -755,6 +755,9 @@ fn harmony_service(a: &Answers) -> String {
         },
         a.proxy.hops(),
     );
+    if !a.require_passkey {
+        s += "      HARMONY_REQUIRE_PASSKEY: \"false\"\n";
+    }
     if !a.has_voice() {
         s += "      HARMONY_VOICE: \"false\"\n";
     } else if a.has_coturn() {
@@ -962,6 +965,16 @@ fn coturn_service(a: &Answers, config_hash: &str) -> String {
 mod tests {
     use super::*;
     use crate::proxy::{Kind, Proxy};
+
+    /// Only test setups switch it off; a stack from before stays as it is.
+    #[test]
+    fn the_passkey_requirement_is_written_only_when_switched_off() {
+        let mut a = Answers::default();
+        assert!(!harmony_service(&a).contains("HARMONY_REQUIRE_PASSKEY"));
+        assert!(!a.to_file().contains("require_passkey"));
+        a = toml::from_str("require_passkey = false").unwrap();
+        assert!(harmony_service(&a).contains("      HARMONY_REQUIRE_PASSKEY: \"false\"\n"));
+    }
 
     /// A variable that is not in the lists would be taken for the administrator's own.
     #[test]

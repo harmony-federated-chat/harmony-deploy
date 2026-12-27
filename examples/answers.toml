@@ -22,6 +22,8 @@ admin_email = "admin@example.org"
 #storage = "bind"
 # May an invite link also create an account for somebody who has none?
 #allow_invite_signups = true
+# false: sign-ins without a passkey go through. Only for scripted tests.
+#require_passkey = true
 
 # The web client and the API run on this name. Default: the domain. With another name, the domain
 # only has to show /.well-known/polyproto-core.

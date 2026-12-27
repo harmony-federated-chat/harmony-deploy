@@ -210,6 +210,8 @@ impl Wizard {
         self.own.clear();
         self.notes.clear();
         let found = self.look.suggestions();
+        // Not one of the settings asked about.
+        a.require_passkey = self.saved.as_ref().is_none_or(|s| s.require_passkey);
         // Which kind of proxy the flags and the draft were for, if they say.
         let given_kind = self.given.iter().find(|g| g.field == "proxy.kind");
         let given_kind = given_kind.map(|g| g.value.clone());
@@ -892,6 +894,22 @@ mod tests {
         w.answer("voice.sfu_port", "7000").unwrap();
         assert!(w.problem("voice.sfu_port").is_none());
         assert!(w.missing().contains("--domain or HARMONY_DEPLOY_DOMAIN"));
+    }
+
+    /// The wizard does not ask for it, and does not lose it either.
+    #[test]
+    fn a_switched_off_passkey_requirement_is_kept() {
+        let tmp = TempDir::new().unwrap();
+        let mut a = Answers {
+            domain: "chat.example.org".into(),
+            admin_email: "a@example.org".into(),
+            require_passkey: false,
+            ..Answers::default()
+        };
+        a.voice.public_ips = vec!["203.0.113.10".into()];
+        let made = plan::plan(&tmp.path().join("harmony"), &a, plan::Allow::default()).unwrap();
+        crate::apply::apply(&made).unwrap();
+        assert!(!wizard(&tmp, &[]).answers.require_passkey);
     }
 
     #[test]

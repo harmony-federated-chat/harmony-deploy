@@ -108,7 +108,9 @@ if [ "$KIND" = container ]; then
     ports=(--proxy container --proxy-network "$EDGE" --proxy-software caddy) network=$EDGE
     "$ENGINE" network create "$EDGE" >/dev/null
 fi
-run init init --dir "$stack" --yes --up --domain "$DOMAIN" --admin-email admin@example.org --image "$MOVING" \
+# The scripted sign-ins use one-time links, so nobody has a passkey.
+echo "require_passkey = false" > "$work/answers.toml"
+run init init --dir "$stack" --answers "$work/answers.toml" --yes --up --domain "$DOMAIN" --admin-email admin@example.org --image "$MOVING" \
     --project "$PROJECT" --storage "$STORAGE" "${ports[@]}" --voice off
 if [ "$KIND" = container ]; then
     { printf '{\n\tlocal_certs\n}\n'; cat "$stack/proxy/Caddyfile"; } > "$work/Caddyfile"

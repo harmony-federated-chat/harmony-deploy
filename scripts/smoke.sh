@@ -57,6 +57,8 @@ admin_email = "admin@example.org"
 image = "$IMAGE"
 project = "$PROJECT"
 storage = "$STORAGE"
+# The scripted sign-ins use one-time links, so nobody has a passkey.
+require_passkey = false
 [proxy]
 kind = "caddy"
 http_port = $HTTP_PORT

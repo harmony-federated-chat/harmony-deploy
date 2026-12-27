@@ -861,6 +861,7 @@ mod tests {
             project: "chat".into(),
             storage: Storage::Volumes,
             allow_invite_signups: false,
+            require_passkey: true,
             proxy: Proxy {
                 kind: Kind::Remote,
                 http_port: Some(81),

@@ -44,6 +44,10 @@ pub struct Answers {
     pub project: String,
     pub storage: Storage,
     pub allow_invite_signups: bool,
+    /// Whether the server holds back a sign-in without a passkey. Only scripted test setups
+    /// switch it off: in the answers file, not asked for and without a flag.
+    #[serde(skip_serializing_if = "Clone::clone")]
+    pub require_passkey: bool,
     pub proxy: Proxy,
     pub voice: Voice,
 }
@@ -139,6 +143,7 @@ impl Default for Answers {
             project: String::new(),
             storage: Storage::Bind,
             allow_invite_signups: true,
+            require_passkey: true,
             proxy: Proxy::default(),
             voice: Voice::default(),
         }
