@@ -1700,3 +1700,19 @@ fn odd_records() {
     is(&r, "voice.address", Status::Ok, "203.0.113.5");
     is(&r, "names.domain", Status::Ok, "");
 }
+
+/// The first thing to settle, whatever else is wrong; also when the answers cannot be read.
+#[test]
+fn work_that_was_cut_off() {
+    let s = Stack::new();
+    let note = "engine = \"podman\"\n[upgrade]\nstage = \"changing\"\nfrom = \"x/old:1\"\nto = \"x/new:2\"\nbackup = \"/b/one\"\n";
+    fs::write(s.dir.join(".harmony-deploy-unfinished"), note).unwrap();
+    let r = s.look(&World::healthy());
+    is(&r, "folder.unfinished", Status::Problem, "recover --back");
+    only(&r, &["folder.unfinished"]);
+    assert_eq!(r.checks[0].id, "folder.unfinished");
+
+    fs::write(s.dir.join("harmony-deploy.toml"), "domain = [").unwrap();
+    let r = s.look(&World::healthy());
+    is(&r, "folder.unfinished", Status::Problem, "recover");
+}

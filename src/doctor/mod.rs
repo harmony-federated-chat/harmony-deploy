@@ -286,6 +286,7 @@ pub fn run(dir: &Path, sources: &Sources<'_>, progress: &(dyn Fn(Group) + Sync))
     let env_readable = env.is_ok();
     let env = env_file::parse(&env.unwrap_or_default());
     progress(Group::Folder);
+    let mut checks = Vec::from_iter(folder::unfinished(&dir));
     let a = match a {
         Ok(a) => a,
         Err(check) => {
@@ -294,9 +295,8 @@ pub fn run(dir: &Path, sources: &Sources<'_>, progress: &(dyn Fn(Group) + Sync))
                 "Nothing else can be checked without the answers of this folder.",
                 "Repair that file first, then run doctor again.",
             );
-            return Ok(Report {
-                checks: vec![check, rest],
-            });
+            checks.extend([check, rest]);
+            return Ok(Report { checks });
         }
     };
     let mut look = Look {
@@ -311,7 +311,7 @@ pub fn run(dir: &Path, sources: &Sources<'_>, progress: &(dyn Fn(Group) + Sync))
         starting: BTreeSet::new(),
         addresses: BTreeMap::new(),
     };
-    let mut checks = folder::checks(&look);
+    checks.extend(folder::checks(&look));
     progress(Group::Services);
     checks.extend(services::checks(&mut look));
     if Instant::now() < sources.until {

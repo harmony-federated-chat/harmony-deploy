@@ -12,7 +12,7 @@ use std::time::UNIX_EPOCH;
 use super::{AS_OWNER, Check, Look, Status, text};
 use crate::answers::Storage;
 use crate::managed::Action;
-use crate::ops::{backup, size};
+use crate::ops::{backup, size, unfinished::Unfinished};
 use crate::plan::{Allow, plan};
 use crate::{Error, render};
 
@@ -24,6 +24,20 @@ pub(super) const NO_VOLUMES: &str = "The engine does not have these volumes";
 /// Whether something is not there for us only because of missing rights.
 fn denied<T>(result: &std::io::Result<T>) -> bool {
     matches!(result, Err(e) if e.kind() == ErrorKind::PermissionDenied)
+}
+
+/// A backup, a restore or an upgrade that was cut off. Only its note is read.
+pub(super) fn unfinished(dir: &Path) -> Option<Check> {
+    let said = match Unfinished::find(dir) {
+        Ok(None) => return None,
+        Ok(Some(u)) => u.error(dir).to_string(),
+        Err(e) => e.to_string(),
+    };
+    let (message, fix) = said.split_once('\n').unwrap_or((
+        &said,
+        "Look why the file cannot be read, then run doctor again.",
+    ));
+    Some(Check::problem("folder.unfinished", message, fix))
 }
 
 pub(super) fn checks(look: &Look<'_>) -> Vec<Check> {

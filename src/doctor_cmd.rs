@@ -137,7 +137,10 @@ fn print(report: &Report) {
             check.message.replace('\n', "\n              ")
         );
         if let Some(fix) = &check.fix {
-            println!("              -> {fix}");
+            println!(
+                "              -> {}",
+                fix.replace('\n', "\n                 ")
+            );
         }
     }
     let count = |s| report.checks.iter().filter(|c| c.status == s).count();
