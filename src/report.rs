@@ -323,6 +323,14 @@ pub fn reset(done: &crate::ops::reset::Reset) -> String {
     if let Some(backup) = &done.backup {
         let _ = writeln!(s, "The backup is {}", backup.display());
     }
+    if let Some(token) = &done.token {
+        let _ = writeln!(
+            s,
+            "Your Cloudflare API token went with it. Delete it if the old server does not come \
+             back:\n  {}",
+            token.display()
+        );
+    }
     let _ = write!(s, "How to go back is in {}", done.how_to_go_back.display());
     if let Some(left) = &done.left {
         let _ = write!(s, "\n{left}");

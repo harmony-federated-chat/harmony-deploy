@@ -112,7 +112,8 @@ it becomes public) and for an API token with Zone:Read and DNS:Edit for the one 
 taken. It shows what it would do and writes after a yes.
 
 - Its records have the comment `harmony-deploy`. A record that somebody else made for one of the names is only
-  changed or deleted after a question of its own; `--yes` does not cover it. Other names are not touched.
+  changed, replaced or deleted after a question of its own; `--yes` does not cover it. Other names are not
+  touched, also not your own dynamic name: it only says what to do there.
 - New records are "DNS only". A TURN record that is proxied is fixed: Cloudflare's proxy carries no UDP.
 - The token is kept only if you say so, in `cloudflare-token` in the folder, readable by you alone.
 - In scripts: `--target`, `--yes`, and the token in `HARMONY_DEPLOY_CLOUDFLARE_TOKEN` or `--token-file`.

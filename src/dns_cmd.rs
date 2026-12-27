@@ -3,7 +3,9 @@
 
 //! `harmony-deploy dns`: makes the server's DNS records at Cloudflare.
 
+use std::fs::Permissions;
 use std::io::IsTerminal;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -61,6 +63,10 @@ fn read(file: &Path) -> Result<String> {
         .map_err(|e| Error(format!("Could not read {}: {e}", file.display())))
 }
 
+fn others_can_read(file: &Path) -> bool {
+    std::fs::metadata(file).is_ok_and(|m| m.permissions().mode() & 0o077 != 0)
+}
+
 pub fn dns(args: Dns) -> Result<()> {
     maintain::listen()?;
     let dir = args
@@ -106,10 +112,24 @@ pub fn dns(args: Dns) -> Result<()> {
     let kept = dir.join(TOKEN_FILE);
     let mut typed = false;
     let token = if let Some(file) = &args.token_file {
+        if others_can_read(file) {
+            say(&format!(
+                "Warning: others can read the token in {}.",
+                file.display()
+            ));
+        }
         read(file)?
     } else if let Ok(token) = std::env::var(TOKEN) {
         token
     } else if kept.exists() {
+        if others_can_read(&kept) {
+            say(&format!(
+                "{} held a token that others can read. It is closed to them now.",
+                kept.display()
+            ));
+            std::fs::set_permissions(&kept, Permissions::from_mode(0o600))
+                .map_err(|e| Error(format!("Could not close {}: {e}", kept.display())))?;
+        }
         read(&kept)?
     } else if terminal {
         typed = true;
@@ -161,12 +181,14 @@ pub fn dns(args: Dns) -> Result<()> {
     } else {
         Ok(found)
     };
-    if typed && terminal && !args.yes && after.is_ok() {
+    // Somebody who has pressed Ctrl-C is not asked anything more.
+    if typed && terminal && !args.yes && after.is_ok() && !CANCEL.load(Ordering::Relaxed) {
         let question = format!(
             "Keep the token in {} (only you can read it) for next time? [y/N] ",
             kept.display()
         );
-        if yes(&question)?
+        // Ctrl-C here is a no: what was written is written.
+        if yes(&question).unwrap_or(false)
             && let Err(e) = dns::keep_token(&dir, &token)
         {
             say(&e.0);

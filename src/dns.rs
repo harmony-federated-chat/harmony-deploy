@@ -26,7 +26,7 @@ pub struct Zone {
 }
 
 /// A record that is there.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
     pub id: String,
     pub kind: String,
@@ -55,22 +55,25 @@ pub enum How {
     Lost,
 }
 
-/// Where the records are. New records carry our mark and are not proxied.
+/// What has to be done with one record.
+#[derive(Debug)]
+pub enum Op {
+    Create(Target),
+    /// The same type: where it leads, and whether the proxy goes off.
+    Change(Record, Option<Target>, bool),
+    /// Another type, for which the record makes way for a new one, proxied or not.
+    Replace(Record, Target, bool),
+    Delete(Record),
+}
+
+/// Where the records are. New records carry our mark.
 pub trait Provider {
-    /// The zone with exactly this name.
+    /// The zone with exactly this name, an active one if there are several.
     fn zone(&self, name: &str) -> Result<Option<Zone>>;
     /// The records of exactly this name, of every type.
     fn records(&self, zone: &Zone, name: &str) -> Result<Vec<Record>>;
-    fn create(&self, zone: &Zone, name: &str, to: &Target) -> std::result::Result<(), Refused>;
-    /// Changes where it leads and whether it is proxied; the rest stays.
-    fn change(
-        &self,
-        zone: &Zone,
-        record: &Record,
-        to: Option<&Target>,
-        unproxy: bool,
-    ) -> std::result::Result<(), Refused>;
-    fn delete(&self, zone: &Zone, record: &Record) -> std::result::Result<(), Refused>;
+    /// Does all of `ops` for the name, or nothing.
+    fn write(&self, zone: &Zone, name: &str, ops: &[Op]) -> std::result::Result<(), Refused>;
 }
 
 /// Where a name leads.
@@ -159,6 +162,8 @@ struct Want {
     voice: bool,
     /// The domain itself, when the server is elsewhere: a website may be there.
     website: bool,
+    /// Voice leads there through another name.
+    leads: bool,
 }
 
 /// Which targets the settings give, and whether the web's has to be asked for.
@@ -225,57 +230,64 @@ impl Names {
     fn wants(&self, web: Option<&Target>) -> Vec<Want> {
         self.wants
             .iter()
-            .filter_map(|(name, voice, website)| {
+            .map(|(name, voice, website)| {
                 let to = if *voice && self.voice.is_some() {
                     self.voice.clone()
                 } else {
                     web.cloned()
                 };
-                // A name never leads to itself.
-                let to = to.filter(|to| *to != Target::Name(name.clone()));
-                if to.is_none() && !voice {
-                    return None;
-                }
-                Some(Want {
+                // A name never leads to itself: its record is from elsewhere.
+                let to =
+                    to.filter(|to| !self.has_its_record(name) && *to != Target::Name(name.clone()));
+                Want {
                     name: name.clone(),
                     to,
                     voice: *voice,
                     website: *website,
-                })
+                    leads: false,
+                }
             })
             .collect()
     }
-}
-
-/// What has to be done with one record.
-#[derive(Debug)]
-enum Op {
-    Create(Target),
-    /// Where it leads, and whether the proxy goes off.
-    Change(Record, Option<Target>, bool),
-    Delete(Record),
 }
 
 impl Op {
     fn record(&self) -> Option<&Record> {
         match self {
             Self::Create(_) => None,
-            Self::Change(r, ..) | Self::Delete(r) => Some(r),
+            Self::Change(r, ..) | Self::Replace(r, ..) | Self::Delete(r) => Some(r),
         }
     }
 
     fn text(&self) -> String {
-        let is = |r: &Record| {
-            let proxied = if r.proxied { " (proxied)" } else { "" };
-            format!("{} {}{proxied}", clean(&r.kind, 10), clean(&r.content, 80))
-        };
+        let stays = |proxied: bool| if proxied { " (stays proxied)" } else { "" };
         match self {
             Self::Create(to) => to.to_string(),
-            Self::Change(r, Some(to), _) => format!("{} -> {to}", is(r)),
-            Self::Change(r, None, _) => format!("{} -> DNS only", is(r)),
+            Self::Change(r, Some(to), unproxy) => {
+                let after = if *unproxy {
+                    ", DNS only"
+                } else {
+                    stays(r.proxied)
+                };
+                format!("{} -> {to}{after}", is(r))
+            }
+            Self::Change(r, None, _) => format!(
+                "{} -> DNS only, so {} becomes public",
+                is(r),
+                clean(&r.content, 80)
+            ),
+            Self::Replace(r, to, proxied) => {
+                format!("{} replaced by {to}{}", is(r), stays(*proxied))
+            }
             Self::Delete(r) => format!("{} removed", is(r)),
         }
     }
+}
+
+/// A record that is there, as it may be shown.
+fn is(r: &Record) -> String {
+    let proxied = if r.proxied { " (proxied)" } else { "" };
+    format!("{} {}{proxied}", clean(&r.kind, 10), clean(&r.content, 80))
 }
 
 #[derive(Debug)]
@@ -283,6 +295,8 @@ struct Item {
     name: String,
     zone: Zone,
     ops: Vec<Op>,
+    /// The records that lead somewhere, as they were when the plan was made.
+    seen: Vec<Record>,
     /// Why nothing is done.
     keep: String,
     notes: Vec<String>,
@@ -354,15 +368,44 @@ fn wildcard(provider: &dyn Provider, zone: &Zone, name: &str) -> Result<Vec<Reco
     Ok(Vec::new())
 }
 
+/// The name from which on the zone is delegated to other name servers, at or above `name`.
+fn delegated(
+    provider: &dyn Provider,
+    zone: &Zone,
+    name: &str,
+    there: &[Record],
+) -> Result<Option<String>> {
+    if name == zone.name {
+        return Ok(None);
+    }
+    let is_ns = |records: &[Record]| records.iter().any(|r| r.kind == "NS");
+    if is_ns(there) {
+        return Ok(Some(name.to_owned()));
+    }
+    let mut at = name;
+    while let Some((_, parent)) = at.split_once('.') {
+        if parent == zone.name {
+            break;
+        }
+        if is_ns(&provider.records(zone, parent)?) {
+            return Ok(Some(parent.to_owned()));
+        }
+        at = parent;
+    }
+    Ok(None)
+}
+
 fn item(provider: &dyn Provider, zone: Zone, want: &Want) -> Result<Item> {
     let name = &want.name;
     let all = provider.records(&zone, name)?;
+    let delegation = delegated(provider, &zone, name, &all)?;
     let none_at_all = all.is_empty();
     let there: Vec<_> = all.into_iter().filter(leads).collect();
     let mut item = Item {
         name: name.clone(),
         zone,
         ops: Vec::new(),
+        seen: there.clone(),
         keep: String::new(),
         notes: Vec::new(),
         fault: None,
@@ -373,11 +416,42 @@ fn item(provider: &dyn Provider, zone: Zone, want: &Want) -> Result<Item> {
             clean(&item.zone.name, 80)
         ));
     }
+    if let Some(at) = delegation {
+        item.fault = Some(format!(
+            "{at} is delegated to other name servers (NS record), so nobody gets a record here."
+        ));
+        return Ok(item);
+    }
+    // Voice leads here, and it is not ours to change.
+    if let Some(r) = there
+        .iter()
+        .find(|r| want.leads && !want.voice && r.proxied)
+    {
+        item.fault = Some(format!(
+            "is proxied, and voice leads there: Cloudflare's proxy carries no UDP. It is not \
+             changed here: set it to DNS only in Cloudflare. Then anybody can look up {}.",
+            clean(&r.content, 80)
+        ));
+    }
     let proxy_off = |r: &Record| want.voice && r.proxied;
     let udp = "It must be DNS only: Cloudflare's proxy carries no UDP, so voice does not work.";
     let Some(to) = &want.to else {
         if there.is_empty() {
-            item.fault = Some("has no record yet; your dynamic DNS makes it.".into());
+            let over = if none_at_all {
+                wildcard(provider, &item.zone, name)?
+            } else {
+                Vec::new()
+            };
+            if let Some(first) = over.iter().find(|r| leads(r)) {
+                item.keep = format!("as it should be: {} covers it", clean(&first.name, 80));
+            } else {
+                item.fault = Some(
+                    "has no record, and voice or the web leads there. Your dynamic DNS makes it, \
+                     or give another --target."
+                        .into(),
+                );
+            }
+            return Ok(item);
         }
         for r in there.into_iter().filter(|r| proxy_off(r)) {
             item.ops.push(Op::Change(r, None, true));
@@ -435,9 +509,13 @@ fn item(provider: &dyn Provider, zone: Zone, want: &Want) -> Result<Item> {
         Some(at) => {
             let old = there.remove(at);
             let unproxy = proxy_off(&old);
-            // What conflicts with it goes first.
             item.ops.extend(there.into_iter().map(Op::Delete));
-            item.ops.push(Op::Change(old, Some(to.clone()), unproxy));
+            item.ops.push(if old.kind == to.kind() {
+                Op::Change(old, Some(to.clone()), unproxy)
+            } else {
+                let proxied = old.proxied && !unproxy;
+                Op::Replace(old, to.clone(), proxied)
+            });
         }
     }
     Ok(item)
@@ -447,14 +525,32 @@ fn item(provider: &dyn Provider, zone: Zone, want: &Want) -> Result<Item> {
 pub fn read(provider: &dyn Provider, names: &Names, web: Option<&Target>) -> Result<Plan> {
     let mut known = Vec::new();
     let mut wants = names.wants(web);
+    // Voice that leads to another name is proxied when that one is.
+    let through: Vec<_> = wants
+        .iter()
+        .filter_map(|w| match &w.to {
+            Some(Target::Name(to)) if w.voice => Some(to.clone()),
+            _ => None,
+        })
+        .collect();
+    for to in through {
+        if let Some(want) = wants.iter_mut().find(|w| w.name == to) {
+            want.leads = true;
+        } else {
+            wants.push(Want {
+                name: to,
+                to: None,
+                voice: false,
+                website: false,
+                leads: true,
+            });
+        }
+    }
     let mut items = Vec::new();
-    let mut n = 0;
-    while n < wants.len() {
-        let want = &wants[n];
+    for want in &wants {
         let Some(zone) = zone_of(provider, &mut known, &want.name)? else {
             // What is only looked at may be at another provider.
             if want.to.is_none() {
-                n += 1;
                 continue;
             }
             return Err(Error(format!(
@@ -464,20 +560,6 @@ pub fn read(provider: &dyn Provider, names: &Names, web: Option<&Target>) -> Res
             )));
         };
         items.push(item(provider, zone, want)?);
-        // Voice that leads to another name is proxied when that one is.
-        if want.voice
-            && let Some(Target::Name(to)) = &want.to
-            && !wants.iter().any(|w| w.name == *to)
-        {
-            let to = to.clone();
-            wants.push(Want {
-                name: to,
-                to: None,
-                voice: true,
-                website: false,
-            });
-        }
-        n += 1;
     }
     let mut public: Vec<_> = wants
         .iter()
@@ -538,11 +620,7 @@ impl Plan {
         }
         for i in &self.items {
             let what = if i.ops.is_empty() {
-                if i.keep.is_empty() {
-                    i.fault.clone().unwrap_or_default()
-                } else {
-                    i.keep.clone()
-                }
+                i.fault.clone().unwrap_or_else(|| i.keep.clone())
             } else if i.is_foreign() {
                 format!("not made by harmony-deploy: {}", i.what())
             } else if matches!(i.ops[..], [Op::Create(_)]) {
@@ -551,7 +629,8 @@ impl Plan {
                 format!("changed  {}", i.what())
             };
             let _ = writeln!(s, "  {:width$}  {what}", i.name);
-            for note in &i.notes {
+            let fault = i.fault.iter().filter(|_| !i.ops.is_empty());
+            for note in i.notes.iter().chain(fault) {
                 let _ = writeln!(s, "      {note}");
             }
         }
@@ -573,16 +652,26 @@ impl Plan {
                 let _ = writeln!(s, "{}: left as it was.", i.name);
             } else if !i.ops.is_empty() {
                 let _ = writeln!(s, "{}: not as it should be: {}", i.name, i.what());
-            } else if let Some(fault) = &i.fault {
+            }
+            if let Some(fault) = &i.fault {
                 let _ = writeln!(s, "{}: {fault}", i.name);
+            }
+            if !i.zone.active {
+                let _ = writeln!(
+                    s,
+                    "{}: the zone {} is not active at Cloudflare yet, so nobody gets its records.",
+                    i.name,
+                    clean(&i.zone.name, 80)
+                );
             }
         }
         s
     }
 }
 
-/// Writes what `plan` says, but for the names in `declined`. `stop` is asked between two
-/// writes. Returns what went wrong.
+/// Writes what `plan` says, but for the names in `declined`, all of one name at once. A name
+/// whose records changed since the plan was made is left. `stop` is asked between two names.
+/// Returns what went wrong.
 pub fn apply(
     provider: &dyn Provider,
     plan: &Plan,
@@ -590,24 +679,44 @@ pub fn apply(
     stop: &dyn Fn() -> bool,
 ) -> String {
     let mut wrong = String::new();
-    for i in plan.items.iter().filter(|i| !declined.contains(&i.name)) {
-        for op in &i.ops {
-            if stop() {
-                return wrong + "Stopped. Run this again to do the rest.\n";
+    let by_id = |records: &[Record]| {
+        let mut all = records.to_vec();
+        all.sort_by(|a, b| a.id.cmp(&b.id));
+        all
+    };
+    let to_write = plan
+        .items
+        .iter()
+        .filter(|i| !i.ops.is_empty() && !declined.contains(&i.name));
+    for i in to_write {
+        if stop() {
+            return wrong + "Stopped. Run this again to do the rest.\n";
+        }
+        let now = match provider.records(&i.zone, &i.name) {
+            Ok(mut all) => {
+                all.retain(leads);
+                all
             }
-            let done = match op {
-                Op::Create(to) => provider.create(&i.zone, &i.name, to),
-                Op::Change(r, to, unproxy) => provider.change(&i.zone, r, to.as_ref(), *unproxy),
-                Op::Delete(r) => provider.delete(&i.zone, r),
-            };
-            if let Err(no) = done {
-                let _ = writeln!(wrong, "{}: {} failed. {}", i.name, op.text(), no.why);
-                match no.how {
-                    How::No => break,
-                    How::Token => return wrong,
-                    // It is not known what was done, so nothing more is.
-                    How::Lost => return wrong + "Run this again to see what was done.\n",
-                }
+            Err(e) => return wrong + &format!("{}: nothing was written. {e}\n", i.name),
+        };
+        if by_id(&now) != by_id(&i.seen) {
+            let now: Vec<_> = now.iter().map(is).collect();
+            let _ = writeln!(
+                wrong,
+                "{}: changed since it was looked at, so it was left as it is now ({}). Run this \
+                 again.",
+                i.name,
+                now.join(", ")
+            );
+            continue;
+        }
+        if let Err(no) = provider.write(&i.zone, &i.name, &i.ops) {
+            let _ = writeln!(wrong, "{}: {} failed. {}", i.name, i.what(), no.why);
+            match no.how {
+                How::No => {}
+                How::Token => return wrong,
+                // It is not known what was done, so nothing more is.
+                How::Lost => return wrong + "Run this again to see what was done.\n",
             }
         }
     }

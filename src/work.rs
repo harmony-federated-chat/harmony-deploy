@@ -58,7 +58,8 @@ pub enum News {
     Chosen(Chosen),
     Started(Result<start::Started>),
     Checked(Vec<Check>),
-    Reset(Result<String>),
+    /// What to say, and where the DNS token went.
+    Reset(Result<(String, Option<PathBuf>)>),
 }
 
 /// The engine for what is done with a plan, see [`ops::engine_for_plan`].
@@ -243,7 +244,9 @@ fn work(
             dir,
             domain,
             backup,
-        } => News::Reset(reset::run(&cx, &dir, &domain, backup).map(|r| report::reset(&r))),
+        } => News::Reset(
+            reset::run(&cx, &dir, &domain, backup).map(|r| (report::reset(&r), r.token)),
+        ),
     })
 }
 

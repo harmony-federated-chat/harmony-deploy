@@ -28,6 +28,14 @@ struct State {
     /// The token may not change records.
     read_only: bool,
     redirects: bool,
+    /// The zones are not taken over yet.
+    pending: bool,
+    /// A pending zone of the same name comes before the active one.
+    pending_twin: bool,
+    /// Somebody takes the record of the web name over when it is read the second time.
+    taken_over: bool,
+    /// A batch with this name in it fails, after its first operations.
+    batch_fails: Option<&'static str>,
     /// Every request: method, path with query, and body.
     seen: Vec<(String, String, String)>,
     next: u64,
@@ -79,6 +87,42 @@ impl State {
         all
     }
 
+    fn batch(&mut self, zone: &str, body: &Value) -> Result<(), (u32, &'static str)> {
+        let list = |key: &str| body[key].as_array().cloned().unwrap_or_default();
+        let fails = self.batch_fails;
+        let is_failing = |name: &Value| fails.is_some_and(|n| name == n);
+        for op in list("deletes") {
+            let at = self.records.iter().position(|r| r["id"] == op["id"]);
+            let at = at.ok_or((81044, "Record does not exist."))?;
+            if is_failing(&self.records.remove(at)["name"]) && list("posts").is_empty() {
+                return Err((1004, "DNS Validation Error"));
+            }
+        }
+        for op in list("patches") {
+            let record = self.records.iter_mut().find(|r| r["id"] == op["id"]);
+            let record = record.ok_or((81044, "Record does not exist."))?;
+            if op.get("type").is_some_and(|t| *t != record["type"]) {
+                return Err((9999, "The type of a record cannot be changed."));
+            }
+            for (k, v) in op.as_object().unwrap() {
+                record[k] = v.clone();
+            }
+            if is_failing(&record["name"]) {
+                return Err((1004, "DNS Validation Error"));
+            }
+        }
+        for mut made in list("posts") {
+            if is_failing(&made["name"]) {
+                return Err((1004, "DNS Validation Error"));
+            }
+            self.next += 1;
+            made["id"] = json!(format!("r{}", self.next));
+            made["zone"] = json!(zone);
+            self.records.push(made);
+        }
+        Ok(())
+    }
+
     fn answer(&mut self, method: &str, path: &str, body: &str) -> (u16, Value) {
         let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
         if self.redirects {
@@ -110,12 +154,19 @@ impl State {
         };
         if rest.is_empty() {
             let name = value("name").unwrap_or_default();
-            let all: Vec<_> = self
+            let status = if self.pending { "pending" } else { "active" };
+            let mut all: Vec<_> = self
                 .zones
                 .iter()
                 .filter(|(z, _)| *z == name)
-                .map(|(z, id)| json!({"id": id, "name": z, "status": "active"}))
+                .map(|(z, id)| json!({"id": id, "name": z, "status": status}))
                 .collect();
+            if self.pending_twin && !all.is_empty() {
+                all.insert(
+                    0,
+                    json!({"id": "zother", "name": name, "status": "pending"}),
+                );
+            }
             return ok(Value::Array(all));
         }
         let mut parts = rest.trim_start_matches('/').split('/');
@@ -130,30 +181,28 @@ impl State {
         match (method, id) {
             ("GET", None) => {
                 let name = value("name.exact").expect("asked by name");
+                let asked = format!("name.exact={CHAT}&");
+                let reads = self.seen.iter().filter(|(_, p, _)| p.contains(&asked));
+                if self.taken_over && name == CHAT && reads.count() == 2 {
+                    for r in self.records.iter_mut().filter(|r| r["name"] == CHAT) {
+                        r["comment"] = json!("Kari's new site");
+                        r["content"] = json!("192.0.2.77");
+                    }
+                }
                 let all = self.records.iter();
                 let all = all.filter(|r| r["zone"] == zone.as_str() && r["name"] == name.as_str());
                 ok(Value::Array(all.cloned().collect()))
             }
-            ("POST", None) => {
-                self.next += 1;
-                let mut made = body;
-                made["id"] = json!(format!("r{}", self.next));
-                made["zone"] = json!(zone);
-                self.records.push(made.clone());
-                ok(made)
-            }
-            ("PATCH", Some(id)) => {
-                let Some(record) = self.records.iter_mut().find(|r| r["id"] == id) else {
-                    return no(404, 81044, "Record does not exist.");
-                };
-                for (k, v) in body.as_object().unwrap() {
-                    record[k] = v.clone();
+            // All of it or nothing: deletes, then patches, then posts.
+            ("POST", Some("batch")) => {
+                let before = self.records.clone();
+                match self.batch(&zone, &body) {
+                    Ok(()) => ok(json!({})),
+                    Err((code, why)) => {
+                        self.records = before;
+                        no(400, code, why)
+                    }
                 }
-                ok(record.clone())
-            }
-            ("DELETE", Some(id)) => {
-                self.records.retain(|r| r["id"] != id);
-                ok(json!({"id": id}))
             }
             _ => no(405, 10405, "Method not allowed"),
         }
@@ -429,6 +478,7 @@ fn a_website_at_the_domain_stays() {
 fn a_proxied_web_name_stays_and_voice_does_not() {
     let e = Env::new();
     e.good();
+    let before = e.writes().len();
     e.cf.with(|s| {
         for r in &mut s.records {
             r["proxied"] = json!(true);
@@ -436,12 +486,10 @@ fn a_proxied_web_name_stays_and_voice_does_not() {
     });
     let text = e.good();
     has(&text, &["DNS only", "UDP"]);
+    assert_eq!(e.writes().len(), before + 1);
     assert_eq!(e.of(CHAT), [format!("A {HERE} proxied")]);
     assert_eq!(e.of(TURN), a(HERE));
-    assert_eq!(
-        e.writes().iter().filter(|w| w.starts_with("PATCH")).count(),
-        1
-    );
+    has(&text, &[&format!("{HERE} becomes public")]);
     e.nothing_to_change(HERE);
 
     // Somebody else's needs its own yes for that too.
@@ -451,17 +499,36 @@ fn a_proxied_web_name_stays_and_voice_does_not() {
     assert_eq!(e.writes(), Vec::<String>::new());
 }
 
+/// The owner's own dynamic name is not one of the server's: it is never written, only said.
 #[test]
-fn a_dynamic_name_that_voice_leads_to_is_not_proxied() {
+fn a_dynamic_name_that_voice_leads_to_is_only_said_when_proxied() {
     let e = Env::with(&["--public-ips", "home.example.org"]);
-    e.cf.with(|s| s.add("A", "home.example.org", "192.0.2.4", true, ""));
+    e.cf.with(|s| s.add("A", "home.example.org", "192.0.2.4", true, "harmony-deploy"));
     let (ok, text) = e.run("home.example.org");
     assert!(!ok, "{text}");
     has(
         &text,
-        &["home.example.org", "UDP", "not made by harmony-deploy"],
+        &[
+            "home.example.org",
+            "UDP",
+            "DNS only",
+            "192.0.2.4",
+            "not changed here",
+        ],
     );
-    assert_eq!(e.writes(), Vec::<String>::new());
+    assert_eq!(e.of("home.example.org"), ["A 192.0.2.4 proxied"]);
+    assert_eq!(e.of(TURN), ["CNAME home.example.org"]);
+}
+
+/// The same for a web name that voice leads to: a proxied web name stays.
+#[test]
+fn a_web_name_that_voice_leads_to_is_only_said_when_proxied() {
+    let e = Env::with(&["--web-host", CHAT, "--public-ips", CHAT]);
+    e.cf.with(|s| s.add("A", CHAT, "192.0.2.4", true, ""));
+    let (ok, text) = e.run(CHAT);
+    assert!(!ok, "{text}");
+    has(&text, &["UDP", "DNS only", "192.0.2.4"]);
+    assert_eq!(e.of(CHAT), ["A 192.0.2.4 proxied"]);
 }
 
 #[test]
@@ -563,7 +630,14 @@ fn the_token_comes_from_a_file_but_not_from_a_flag_or_the_global_key() {
     assert!(!ok, "{text}");
     has(&text, &["HARMONY_DEPLOY_CLOUDFLARE_TOKEN"]);
     assert!(!Env::output(&mut e.command(&["--token", "x"])).0);
-    for key in ["0123456789abcdef0123456789abcdef01234", "cfk_abcdefgh"] {
+    let hex = "0123456789abcdef".repeat(3);
+    for key in [
+        &hex[..37],
+        &hex[..38],
+        &hex[..40],
+        &hex[..45],
+        "cfk_abcdefgh",
+    ] {
         let before = e.cf.with(|s| s.seen.len());
         let (ok, text) = Env::output(
             e.command(&["--yes", "--target", HERE])
@@ -664,4 +738,191 @@ fn in_a_terminal() {
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(&file).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn a_change_of_type_replaces_the_record_in_one_batch() {
+    let e = Env::new();
+    e.good();
+    e.cf.with(|s| {
+        s.add("AAAA", CHAT, "2001:db8::1", false, "harmony-deploy");
+        s.seen.clear();
+    });
+    let (ok, text) = e.run("proxy.example.net");
+    assert!(ok, "{text}");
+    for name in [DOMAIN, CHAT, AUTH] {
+        assert_eq!(e.of(name), ["CNAME proxy.example.net"], "{name}");
+    }
+    let writes = e.writes();
+    assert_eq!(writes.len(), 3, "{writes:?}");
+    assert!(writes.iter().all(|w| w.ends_with("/dns_records/batch")));
+    e.cf.with(|s| assert!(s.records.iter().all(|r| r["comment"] == "harmony-deploy")));
+    let (ok, text) = e.run("2001:db8::7");
+    assert!(ok, "{text}");
+    assert_eq!(e.of(CHAT), ["AAAA 2001:db8::7"]);
+}
+
+#[test]
+fn a_failed_change_leaves_the_name_as_it_was() {
+    let e = Env::new();
+    e.good();
+    e.cf.with(|s| {
+        s.add("AAAA", CHAT, "2001:db8::1", false, "harmony-deploy");
+        s.batch_fails = Some(CHAT);
+    });
+    let (ok, text) = e.run("proxy.example.net");
+    assert!(!ok, "{text}");
+    has(&text, &["DNS Validation Error"]);
+    assert_eq!(e.of(CHAT), [format!("A {HERE}"), "AAAA 2001:db8::1".into()]);
+    assert_eq!(e.of(AUTH), ["CNAME proxy.example.net"]);
+}
+
+#[test]
+fn a_record_that_changed_after_the_plan_is_left() {
+    let e = Env::new();
+    e.good();
+    e.cf.with(|s| {
+        s.seen.clear();
+        s.taken_over = true;
+    });
+    let (ok, text) = e.run("198.51.100.7");
+    assert!(!ok, "{text}");
+    has(&text, &["changed since", "192.0.2.77"]);
+    assert_eq!(e.of(CHAT), a("192.0.2.77"));
+    assert_eq!(e.of(AUTH), a("198.51.100.7"));
+    assert_eq!(e.writes().len(), 2);
+}
+
+#[test]
+fn only_our_own_comment_is_our_mark() {
+    let e = Env::new();
+    e.cf.with(|s| {
+        s.add(
+            "A",
+            CHAT,
+            "192.0.2.1",
+            false,
+            "harmony-deployment of Ola, do not touch",
+        )
+    });
+    has(&e.bad(), &["not made by harmony-deploy"]);
+    assert_eq!(e.writes(), Vec::<String>::new());
+}
+
+#[test]
+fn a_zone_that_is_not_active_is_said() {
+    let e = Env::new();
+    e.cf.with(|s| s.pending = true);
+    has(&e.bad(), &["not active", DOMAIN]);
+    // Also when there is nothing to write.
+    has(&e.bad(), &["not active"]);
+
+    // Of two zones with the name, the active one.
+    let e = Env::new();
+    e.cf.with(|s| s.pending_twin = true);
+    e.good();
+    assert_eq!(e.of(CHAT), a(HERE));
+}
+
+#[test]
+fn a_name_that_is_delegated_elsewhere_is_said() {
+    let e = Env::with(&[
+        "--web-host",
+        CHAT,
+        "--auth-host",
+        "auth.chat.example.org",
+        "--public-ips",
+        HERE,
+    ]);
+    e.cf.with(|s| s.add("NS", CHAT, "ns1.example.net", false, ""));
+    has(&e.bad(), &["delegated"]);
+    assert_eq!(e.of("auth.chat.example.org"), Vec::<String>::new());
+    assert_eq!(
+        e.of(CHAT),
+        Vec::<String>::new()
+            .into_iter()
+            .chain(["NS ns1.example.net".into()])
+            .collect::<Vec<String>>()
+    );
+}
+
+#[test]
+fn a_target_without_a_record_of_its_own_is_said() {
+    let e = Env::new();
+    let (ok, text) = e.run(AUTH);
+    assert!(!ok, "{text}");
+    has(&text, &["auth.example.org: has no record"]);
+    assert_eq!(e.of(CHAT), ["CNAME auth.example.org"]);
+    assert_eq!(e.of(AUTH), Vec::<String>::new());
+}
+
+#[test]
+fn a_proxied_web_name_that_is_changed_is_said_to_stay_so() {
+    let e = Env::new();
+    e.good();
+    e.cf.with(|s| {
+        for r in s.records.iter_mut().filter(|r| r["name"] == CHAT) {
+            r["proxied"] = json!(true);
+        }
+    });
+    let (ok, text) = e.run("198.51.100.7");
+    assert!(ok, "{text}");
+    has(&text, &["stays proxied"]);
+    assert_eq!(e.of(CHAT), ["A 198.51.100.7 proxied"]);
+}
+
+#[test]
+fn ctrl_c_at_the_question_about_the_token_is_a_no() {
+    let e = Env::new();
+    let out = Command::new("python3")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/terminal.py"))
+        .arg(
+            [
+                &format!("read [{HERE}]:"),
+                r"type \r",
+                "read API token (",
+                &format!("type {TOKEN}\\r"),
+                "read Do this? [y/N]",
+                r"type y\r",
+                "read Keep the token",
+                r"type \x03",
+                "end",
+                "restored",
+            ]
+            .join("\n"),
+        )
+        .arg(env!("CARGO_BIN_EXE_harmony-deploy"))
+        .args(["dns", "--dir"])
+        .arg(e.dir())
+        .env("HARMONY_DEPLOY_CLOUDFLARE_API", &e.cf.url)
+        .env_remove("HARMONY_DEPLOY_CLOUDFLARE_TOKEN")
+        .env_remove("HARMONY_DEPLOY_DNS_TARGET")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    has(&said, &["All records are as they should be", "ended 0"]);
+    assert!(!said.contains("Nothing was changed"), "{said}");
+    assert!(!e.dir().join("cloudflare-token").exists());
+}
+
+#[test]
+fn a_token_file_that_others_can_read_is_said() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = Env::new();
+    let mode = |path: &PathBuf| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    for file in [e.tmp.path().join("token"), e.dir().join("cloudflare-token")] {
+        std::fs::write(&file, TOKEN).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let own = file.starts_with(e.dir());
+        let mut command = e.command(&["--yes", "--target", HERE]);
+        command.env_remove("HARMONY_DEPLOY_CLOUDFLARE_TOKEN");
+        if !own {
+            command.arg("--token-file").arg(&file);
+        }
+        let (ok, text) = Env::output(&mut command);
+        assert!(ok, "{text}");
+        has(&text, &["others can read", file.to_str().unwrap()]);
+        // Only our own file is closed.
+        assert_eq!(mode(&file), if own { 0o600 } else { 0o644 }, "{text}");
+    }
 }

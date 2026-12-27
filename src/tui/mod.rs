@@ -91,6 +91,7 @@ enum Action {
     /// Set up Nginx Proxy Manager, in the terminal after the wizard.
     SetUpProxy,
     MakeDns,
+    DeleteToken,
     CheckAgain,
     AllSteps,
     Done,
@@ -115,6 +116,7 @@ impl Action {
             Self::Retry => "Try again",
             Self::SetUpProxy => "Set up Nginx Proxy Manager",
             Self::MakeDns => "Make the DNS records at Cloudflare",
+            Self::DeleteToken => "Delete the Cloudflare token",
             Self::CheckAgain => "Check again",
             Self::AllSteps => "Show everything to do",
             Self::Finish => "Finish",
@@ -132,6 +134,8 @@ impl Action {
 pub struct App {
     proxy: Option<std::path::PathBuf>,
     dns: Option<std::path::PathBuf>,
+    /// The DNS token that a reset put aside.
+    old_token: Option<std::path::PathBuf>,
     pub wizard: Wizard,
     worker: Box<dyn Worker>,
     screen: Screen,
@@ -177,6 +181,7 @@ impl App {
             screen: Screen::Summary,
             proxy: None,
             dns: None,
+            old_token: None,
             leaving: false,
             over: false,
             colours,
@@ -488,7 +493,8 @@ impl App {
                 self.finish_up();
             }
             News::Checked(all) => self.checks = Some(all),
-            News::Reset(Ok(text)) => {
+            News::Reset(Ok((text, token))) => {
+                self.old_token = token;
                 self.outcome = Outcome::Reset(text.clone());
                 self.message = text;
                 self.go(Screen::ResetDone);
@@ -666,7 +672,13 @@ impl App {
                 Action::ResetWithBackup,
                 Action::ResetWithoutBackup,
             ],
-            Screen::ResetDone => vec![Action::Reopen],
+            Screen::ResetDone => {
+                let mut all = vec![Action::Reopen];
+                if self.old_token.is_some() {
+                    all.push(Action::DeleteToken);
+                }
+                all
+            }
             Screen::Word => vec![Action::Begin],
             _ => Vec::new(),
         }
@@ -858,6 +870,16 @@ impl App {
             Action::ResetWithBackup => self.go(Screen::ResetName { backup: true }),
             Action::ResetWithoutBackup => self.go(Screen::ResetName { backup: false }),
             Action::Begin => self.first_screen(),
+            Action::DeleteToken => {
+                if let Some(token) = self.old_token.take() {
+                    let said = match std::fs::remove_file(&token) {
+                        Ok(()) => "The token is deleted.".to_owned(),
+                        Err(e) => format!("Could not delete the token: {e}"),
+                    };
+                    self.message = format!("{}\n{said}", self.message);
+                    self.fill();
+                }
+            }
             Action::Reopen => {
                 self.ready = None;
                 self.written = None;

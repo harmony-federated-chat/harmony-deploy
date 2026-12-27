@@ -512,6 +512,15 @@ pub fn reset(args: Reset) -> Result<()> {
         };
         let done = reset::run(cx, dir, &typed, !args.no_backup)?;
         say!("{}", report::reset(&done));
+        if let Some(token) = done.token.filter(|_| std::io::stdin().is_terminal()) {
+            // The reset is done: whatever does not say yes keeps it.
+            let answer = read_answer("Delete it now? [y/N] ").unwrap_or_default();
+            if matches!(&*answer.trim().to_lowercase(), "y" | "yes") {
+                std::fs::remove_file(&token)
+                    .map_err(|e| Error(format!("Could not delete {}: {e}", token.display())))?;
+                say!("The token is deleted.");
+            }
+        }
         say!("Run harmony-deploy to set up the new one. The old answers are filled in.");
         Ok(())
     })

@@ -26,6 +26,8 @@ pub struct Reset {
     pub backup: Option<PathBuf>,
     /// How to go back.
     pub how_to_go_back: PathBuf,
+    /// The token of `harmony-deploy dns`, which went with the rest.
+    pub token: Option<PathBuf>,
     /// The answers of before, for the next server.
     pub answers: Answers,
     /// Where the copies of a run that was cut off lie. Nothing else says it after this.
@@ -169,7 +171,9 @@ pub fn run(cx: &Context, dir: &Path, typed: &str, with_backup: bool) -> Result<R
     fs::remove_file(&unfinished).map_err(|e| io_error("remove", &unfinished, &e))?;
     // The next wizard starts with them.
     memory::Memory::load().remember(dir, &answers);
+    let token = Some(aside.join(crate::dns::TOKEN_FILE)).filter(|t| t.exists());
     Ok(Reset {
+        token,
         aside,
         volumes,
         backup,
@@ -250,7 +254,7 @@ fn go_back(stack: &Stack, engine: &Engine, aside: &Path, volumes: &[String]) -> 
             cd {dir} && {e} compose down\n   \
             new=before-return-$(date +%Y-%m-%dT%H-%M-%S)\n   \
             mkdir $new && mv .env *.yaml *.yml *.toml *.txt config proxy data \\\n     \
-            .harmony-deploy-unfinished .harmony-deploy-trial.yaml $new/\n   \
+            cloudflare-token .harmony-deploy-unfinished .harmony-deploy-trial.yaml $new/\n   \
             (what is not there gives a message; that is fine)\n\
          2. Move the old files back and start. This replaces nothing that is still there:\n   \
             mv -n {from}/.[!.]* {from}/* {dir}/\n   \

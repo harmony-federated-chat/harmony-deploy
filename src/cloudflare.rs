@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::dns::{How, Provider, Record, Refused, Target, Zone};
+use crate::dns::{How, Op, Provider, Record, Refused, Target, Zone};
 use crate::doctor::http::Client;
 use crate::doctor::sources::{Failure, Http, Request};
 use crate::npm::clean;
@@ -39,7 +39,7 @@ pub fn check_token(token: &str) -> Result<String> {
         return Err(Error("That is no API token.".into()));
     }
     let hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
-    if token.starts_with("cfk_") || token.len() == 37 && token.chars().all(hex) {
+    if token.starts_with("cfk_") || (37..=45).contains(&token.len()) && token.chars().all(hex) {
         return Err(Error(
             "That looks like the global API key, which can do everything with your account and \
              is not taken. Make an API token with Zone:Read and DNS:Edit for the one zone."
@@ -184,10 +184,22 @@ fn body(kind: &str, name: &str, content: &str) -> Value {
     json!({"type": kind, "name": name, "content": content})
 }
 
+fn new_record(name: &str, to: &Target, proxied: bool) -> Value {
+    let mut new = body(to.kind(), name, &to.content());
+    // 1 is "automatic".
+    new["ttl"] = json!(1);
+    new["proxied"] = json!(proxied);
+    new["comment"] = json!(MARK);
+    new
+}
+
 impl Provider for Cloudflare {
     fn zone(&self, name: &str) -> Result<Option<Zone>> {
         let all = self.list(&format!("zones?name={name}&per_page=50"))?;
-        let found = all.iter().find(|z| text(&z["name"]) == name);
+        let found = all
+            .iter()
+            .filter(|z| text(&z["name"]) == name)
+            .min_by_key(|z| z["status"] != "active");
         found
             .map(|z| {
                 Ok(Zone {
@@ -215,42 +227,39 @@ impl Provider for Cloudflare {
                     name: text(&r["name"]),
                     content: text(&r["content"]),
                     proxied: r["proxied"] == true,
-                    ours: text(&r["comment"]).starts_with(MARK),
+                    ours: r["comment"] == MARK,
                 })
             })
             .collect()
     }
 
-    fn create(&self, zone: &Zone, name: &str, to: &Target) -> std::result::Result<(), Refused> {
-        let mut new = body(to.kind(), name, &to.content());
-        // 1 is "automatic".
-        new["ttl"] = json!(1);
-        new["proxied"] = json!(false);
-        new["comment"] = json!(MARK);
-        let path = format!("zones/{}/dns_records", zone.id);
-        self.call("POST", &path, Some(&new)).map(drop)
-    }
-
-    fn change(
-        &self,
-        zone: &Zone,
-        record: &Record,
-        to: Option<&Target>,
-        unproxy: bool,
-    ) -> std::result::Result<(), Refused> {
-        let mut new = match to {
-            Some(to) => body(to.kind(), &record.name, &to.content()),
-            None => body(&record.kind, &record.name, &record.content),
-        };
-        if unproxy {
-            new["proxied"] = json!(false);
+    /// In one batch, which Cloudflare does as a whole: deletes first, then patches, then new
+    /// ones. The type of a record cannot be changed, only replaced.
+    fn write(&self, zone: &Zone, name: &str, ops: &[Op]) -> std::result::Result<(), Refused> {
+        let (mut deletes, mut patches, mut posts) = (Vec::new(), Vec::new(), Vec::new());
+        for op in ops {
+            match op {
+                Op::Create(to) => posts.push(new_record(name, to, false)),
+                Op::Change(r, to, unproxy) => {
+                    let mut new = match to {
+                        Some(to) => body(to.kind(), &r.name, &to.content()),
+                        None => body(&r.kind, &r.name, &r.content),
+                    };
+                    new["id"] = json!(r.id);
+                    if *unproxy {
+                        new["proxied"] = json!(false);
+                    }
+                    patches.push(new);
+                }
+                Op::Replace(r, to, proxied) => {
+                    deletes.push(json!({"id": r.id}));
+                    posts.push(new_record(name, to, *proxied));
+                }
+                Op::Delete(r) => deletes.push(json!({"id": r.id})),
+            }
         }
-        let path = format!("zones/{}/dns_records/{}", zone.id, record.id);
-        self.call("PATCH", &path, Some(&new)).map(drop)
-    }
-
-    fn delete(&self, zone: &Zone, record: &Record) -> std::result::Result<(), Refused> {
-        let path = format!("zones/{}/dns_records/{}", zone.id, record.id);
-        self.call("DELETE", &path, None).map(drop)
+        let all = json!({"deletes": deletes, "patches": patches, "posts": posts});
+        let path = format!("zones/{}/dns_records/batch", zone.id);
+        self.call("POST", &path, Some(&all)).map(drop)
     }
 }

@@ -789,6 +789,8 @@ fn a_name_without_a_record() {
     w.dns.remove(AUTH);
     let r = s.look(&w);
     is(&r, "names.auth", Status::Problem, AUTH);
+    let fix = check(&r, "names.auth").fix.clone().unwrap();
+    assert!(fix.contains("harmony-deploy dns --dir"), "{fix}");
     is(&r, "web.signin", Status::Unknown, "name");
     only(&r, &["names.auth"]);
 }
@@ -1144,6 +1146,27 @@ fn a_proxy_elsewhere_at_home_behind_a_router_that_answers() {
         is(&r, "web.discovery", Status::Unknown, "mobile data");
         only(&r, &[]);
     }
+}
+
+/// `harmony-deploy dns` leaves a tunnel's web names alone, and replaces an AAAA record.
+#[test]
+fn the_command_for_dns_is_only_named_where_it_does_that() {
+    let s = Stack::behind(Kind::Tunnel, |_| {});
+    let mut w = World::without_caddy(&s);
+    w.at_home();
+    w.web_at(ELSEWHERE);
+    w.dns.remove(AUTH);
+    let r = s.look(&w);
+    let fix = check(&r, "names.auth").fix.clone().unwrap();
+    assert!(!fix.contains("harmony-deploy dns"), "{fix}");
+
+    let s = Stack::new();
+    let mut w = World::healthy();
+    w.dns
+        .insert(AUTH.to_owned(), vec!["2001:db8::1".parse().unwrap()]);
+    let r = s.look(&w);
+    let fix = check(&r, "names.auth").fix.clone().unwrap();
+    assert!(fix.contains("replaces the AAAA"), "{fix}");
 }
 
 #[test]

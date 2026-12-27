@@ -71,8 +71,11 @@ pub(super) fn checks(look: &Look<'_>, web: &Asked, voice: &Asked) -> Names {
     all
 }
 
-/// The command that makes the records.
-fn made(look: &Look<'_>) -> String {
+/// The command that makes the records. A tunnel's web names it leaves to the tunnel.
+fn made(look: &Look<'_>, used: Use) -> String {
+    if look.a.proxy.kind == Kind::Tunnel && !used.voice {
+        return String::new();
+    }
     format!(
         " With Cloudflare this makes it: {}",
         look.command("dns", "")
@@ -110,7 +113,7 @@ fn one(look: &Look<'_>, id: &str, name: &str, used: Use) -> Check {
             format!(
                 "Add a record for {name} that points to {target}, then wait a few \
                  minutes.{website}{}",
-                made(look)
+                made(look, used)
             ),
         );
     }
@@ -151,7 +154,10 @@ fn one(look: &Look<'_>, id: &str, name: &str, used: Use) -> Check {
             format!("{is}, and has no IPv4 address: people with IPv4 only cannot connect."),
             format!(
                 "Add an A record for {name} that points to {target}.{}",
-                made(look)
+                made(look, used).replace(
+                    "makes it",
+                    "does it, and replaces the AAAA record after asking"
+                )
             ),
         );
     }
@@ -240,7 +246,10 @@ fn other_address(
         return Check::problem(
             id,
             format!("{to}."),
-            format!("Change the record of {name} to {target}.{}", made(look)),
+            format!(
+                "Change the record of {name} to {target}.{}",
+                made(look, used)
+            ),
         );
     }
     Check::problem(

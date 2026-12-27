@@ -1596,6 +1596,45 @@ fn a_reset_without_a_running_server_needs_no_backup() {
         .good();
 }
 
+/// The token of `harmony-deploy dns` goes with the old server: it is named, and can be deleted.
+#[test]
+fn a_reset_names_the_token_and_asks_about_it() {
+    let e = Env::new();
+    e.write("cloudflare-token", "the-token");
+    let out = e.run("reset", &["--confirm", "example.org", "--no-backup"]);
+    let out = out.good().says(&["cloudflare-token", "Cloudflare"]);
+    let kept = aside(&e).join("cloudflare-token");
+    assert!(kept.exists(), "{}", out.text);
+    let how = fs::read_to_string(aside(&e).join("HOW-TO-GO-BACK.txt")).unwrap();
+    assert!(how.contains("cloudflare-token"), "{how}");
+
+    for (answer, stays) in [(r"type \r", true), (r"type y\r", false)] {
+        let e = Env::new();
+        e.write("cloudflare-token", "the-token");
+        let engine = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/engine.py");
+        let steps = [
+            "read Type example.org to go on:",
+            r"type example.org\r",
+            "read Delete it now? [y/N]",
+            answer,
+            "end",
+        ];
+        let out = Command::new("python3")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/terminal.py"))
+            .arg(steps.join("\n"))
+            .arg(env!("CARGO_BIN_EXE_harmony-deploy"))
+            .args(["reset", "--no-backup", "--engine", engine, "--dir"])
+            .arg(e.dir())
+            .env("FAKE", e.fake())
+            .env("XDG_STATE_HOME", e.tmp.path().join("state"))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(said.contains("ended 0"), "{said}");
+        assert_eq!(aside(&e).join("cloudflare-token").exists(), stays, "{said}");
+    }
+}
+
 /// A program that answers like this, in a folder for `PATH`.
 fn program(at: &Path, name: &str, script: &str) {
     fs::create_dir_all(at).unwrap();

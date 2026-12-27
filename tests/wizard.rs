@@ -91,14 +91,19 @@ impl Worker for Fake {
                 let answers = saved_answers(&dir).unwrap().unwrap();
                 let aside = dir.join("before-reset-1");
                 fs::create_dir(&aside).unwrap();
+                let token = dir.join("cloudflare-token").exists();
                 for entry in fs::read_dir(&dir).unwrap().flatten() {
                     if entry.path() != aside {
                         fs::rename(entry.path(), aside.join(entry.file_name())).unwrap();
                     }
                 }
                 Memory::at(&self.state).remember(&dir, &answers);
-                let text = format!("The old server is in {}", aside.display());
-                self.news.push(News::Reset(Ok(text)));
+                let mut text = format!("The old server is in {}", aside.display());
+                let token = token.then(|| aside.join("cloudflare-token"));
+                if let Some(token) = &token {
+                    text += &format!("\n{}", token.display());
+                }
+                self.news.push(News::Reset(Ok((text, token))));
             }
         }
     }
@@ -1138,4 +1143,27 @@ fn dns_records_are_offered_where_cloudflare_has_the_dns() {
     s.enter();
     s.finish();
     assert!(!s.show().contains("Make the DNS records at Cloudflare"));
+}
+
+#[test]
+fn a_reset_in_the_wizard_offers_to_delete_the_token() {
+    let s = set_up(empty_vps());
+    fs::write(s.dir().join("data/postgres/PG_VERSION"), "17").unwrap();
+    fs::write(s.dir().join("cloudflare-token"), "the-token").unwrap();
+    let mut s = Session::in_folder(s.tmp, empty_vps(), &[]);
+    s.choose("Domain");
+    s.key(KeyCode::Enter);
+    s.choose("Full reset");
+    s.key(KeyCode::Enter);
+    s.choose("Reset without a backup");
+    s.key(KeyCode::Enter);
+    s.paste("chat.example.org");
+    s.key(KeyCode::Enter);
+    s.sees(&["cloudflare-token"]);
+    let kept = s.dir().join("before-reset-1/cloudflare-token");
+    assert!(kept.exists());
+    s.choose("Delete the Cloudflare token");
+    s.key(KeyCode::Enter);
+    s.sees(&["is deleted"]);
+    assert!(!kept.exists());
 }
