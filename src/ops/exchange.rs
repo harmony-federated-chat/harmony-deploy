@@ -8,6 +8,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use super::engine::{Container, Engine, mount};
 use super::restore::{down, exists, start, wait_until_ready};
 use super::unfinished::{Unfinished, Way, step, sync};
-use super::{Context, Stack};
+use super::{Context, Stack, stamp};
 use crate::{Error, Result, apply, io_error, render};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,8 +74,8 @@ pub(crate) struct Store {
     pub had: bool,
 }
 
-const REFUSES: &str = "# harmony-deploy is exchanging the data of this server.";
 const IN_PLACE: &str = "The backup is in its place.";
+const REFUSES: &str = "# harmony-deploy is exchanging the data of this server.";
 
 fn there(path: &Path) -> bool {
     path.symlink_metadata().is_ok()
@@ -489,7 +490,6 @@ impl Exchange {
             .then(|| dir.join(&self.old).join(HOW_TO))
     }
 
-    pub fn recover(
     /// For people: where that is, and how to get it back.
     fn replaced(&self, dir: &Path) -> String {
         self.how_to(dir).map_or_else(String::new, |how| {
@@ -513,6 +513,7 @@ impl Exchange {
         (!rest.is_empty()).then(|| format!("{is}{rest}\n"))
     }
 
+    pub fn recover(
         cx: &Context,
         engine: &Engine,
         dir: &Path,
@@ -636,6 +637,35 @@ impl Store {
             Path::new(&self.aside),
         )
     }
+}
+
+/// The time, for the names of the copies. When the clock was set back, there may be some with that
+/// name: then with a number, so that nothing is written over them. `real`: where the data is.
+pub(crate) fn free_stamp(engine: &Engine, dir: &Path, real: &[String]) -> Result<String> {
+    let mut names = Vec::new();
+    let mut folders = vec![dir];
+    for place in real.iter().map(Path::new).filter(|p| p.is_absolute()) {
+        folders.extend(place.parent().filter(|p| !folders.contains(p)));
+    }
+    for folder in folders {
+        let entries = match fs::read_dir(folder) {
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            entries => entries.map_err(|e| io_error("read", folder, &e))?,
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| io_error("read", folder, &e))?;
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    if real.iter().any(|p| !p.starts_with('/')) {
+        let volumes = engine.ask(&["volume", "ls", "-q"])?;
+        names.extend(volumes.lines().map(str::to_owned));
+    }
+    let now = stamp();
+    let numbered = (2..).map(|n| format!("{now}-{n}"));
+    let mut all = std::iter::once(now.clone()).chain(numbered);
+    let is_free = |s: &String| !names.iter().any(|n| n.ends_with(&format!("-{s}")));
+    all.find(is_free).ok_or_else(|| Error("?".into()))
 }
 
 /// `of`: the project and store it belongs to. It is labelled as compose would do it.

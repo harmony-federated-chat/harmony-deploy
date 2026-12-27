@@ -15,7 +15,7 @@ use super::archive::{self, Image, Manifest};
 use super::engine::{Container, Engine, Temporary, mount};
 use super::exchange::{self, Exchange, Phase};
 use super::unfinished::{self, Unfinished};
-use super::{Context, STACK_DIRS, Service, Stack, backup, images, size, stack_files, stamp};
+use super::{Context, STACK_DIRS, Service, Stack, backup, images, size, stack_files};
 use crate::answers::{self, Answers, Storage};
 use crate::plan::{Firewall, OVERRIDES, saved_answers};
 use crate::proxy::Kind;
@@ -295,10 +295,13 @@ impl<'a> Job<'a> {
         stores: &[(&'static str, Option<&'static str>)],
     ) -> Result<Self> {
         let folder = fs::metadata(&p.dir).map_err(|e| io_error("open", &p.dir, &e))?;
-        let stamp = stamp();
+        let engine = Engine::with_project(cx, &p.manifest.project)?;
+        let real = stores.iter();
+        let real = real.map(|(store, _)| place(&p.manifest, &p.dir, store));
+        let stamp = exchange::free_stamp(&engine, &p.dir, &real.collect::<Vec<_>>())?;
         Ok(Self {
             cx,
-            engine: Engine::with_project(cx, &p.manifest.project)?,
+            engine,
             p,
             owner: apply::owner_of(&folder),
             files: p.dir.join(format!(".harmony-restore-{stamp}")),

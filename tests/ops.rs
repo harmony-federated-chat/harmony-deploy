@@ -832,6 +832,51 @@ fn a_way_back_with_volumes_cut_off_late_says_where_the_messages_are() {
     cut_off_on_the_way_back("volumes");
 }
 
+/// A clock that was set back can give a name a second time.
+#[test]
+fn a_copy_is_never_written_over() {
+    for storage in ["bind", "volumes"] {
+        let e = Env::with(&["--storage", storage]);
+        let file = e.backup();
+        fs::write(e.data("postgres/db"), "7 later").unwrap();
+        // All the names of the next minutes.
+        let now = std::time::SystemTime::now();
+        let now = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let seconds: String = (now..now + 300).map(|s| format!("@{s}\n")).collect();
+        fs::write(e.tmp.path().join("seconds"), seconds).unwrap();
+        let stamps = Command::new("date")
+            .args(["-u", "+%Y-%m-%dT%H-%M-%SZ", "-f"])
+            .arg(e.tmp.path().join("seconds"))
+            .output()
+            .unwrap();
+        let stamps = String::from_utf8(stamps.stdout).unwrap();
+        assert_eq!(stamps.lines().count(), 300);
+        let real = e.data("postgres/db").parent().unwrap().to_owned();
+        let dash = if storage == "bind" { "." } else { "-" };
+        let old: Vec<_> = stamps
+            .lines()
+            .map(|s| PathBuf::from(format!("{}{dash}before-{s}", real.display())))
+            .collect();
+        for copy in &old {
+            fs::create_dir(copy).unwrap();
+            fs::write(copy.join("db"), "7 older").unwrap();
+        }
+        let args = [file.to_str().unwrap(), "--replace", "example.org"];
+        let out = e.run("restore", &args).good();
+        assert!(e.is("7 hello") && e.runs(), "{storage}");
+        for copy in &old {
+            let db = fs::read_to_string(copy.join("db")).unwrap();
+            assert_eq!(db, "7 older", "{}", copy.display());
+        }
+        fs::write(e.data("postgres/db"), "7 hello").unwrap();
+        let all = e.databases();
+        let later = all.iter().find(|(_, db)| db == "7 later").unwrap();
+        let name = later.0.file_name().unwrap().to_str().unwrap();
+        assert!(name.ends_with("Z-2"), "{name}");
+        out.says(&[name]);
+    }
+}
+
 /// A server that runs but never gets ready is not one that is open.
 #[test]
 fn a_note_stays_until_the_server_is_ready() {
