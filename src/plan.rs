@@ -358,7 +358,7 @@ fn override_warnings(dir: &Path, a: &Answers) -> Result<Vec<String>> {
 }
 
 /// The names under `services:` in a compose file.
-fn services(text: &str) -> Vec<String> {
+pub(crate) fn services(text: &str) -> Vec<String> {
     let mut depth = None;
     text.lines()
         .skip_while(|l| l.trim_end() != "services:")

@@ -5,6 +5,8 @@
 # binary:  podman run --rm -it -v /opt/stacks/harmony:/out:z harmony-deploy init --project harmony ...
 FROM docker.io/library/rust:1.100.1-bookworm AS toolchain
 LABEL org.harmony.build="harmony-deploy"
+# musl-gcc builds the C parts of `ring`.
+RUN apt-get update && apt-get install -y --no-install-recommends musl-tools && rm -rf /var/lib/apt/lists/*
 RUN rustup target add "$(uname -m)-unknown-linux-musl" && rustup component add clippy rustfmt
 ENV CARGO_TARGET_DIR=/target CARGO_HOME=/target/cargo-home
 WORKDIR /src

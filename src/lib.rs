@@ -9,6 +9,7 @@
 pub mod answers;
 pub mod apply;
 pub mod detect;
+pub mod doctor;
 pub mod env_file;
 pub mod local;
 pub mod managed;

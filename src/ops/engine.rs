@@ -20,6 +20,7 @@ use crate::{Error, Result};
 
 /// Something that hangs must not hang forever.
 const LIMIT: Duration = Duration::from_secs(600);
+pub(crate) const TOO_LONG: &str = "did not end in time";
 
 pub(crate) struct Engine<'a> {
     program: String,
@@ -84,18 +85,23 @@ impl<'a> Engine<'a> {
     /// The engine to use. When several are installed, the one that has the stack or its data, or
     /// else the first that answers; [`crate::detect::look`] takes the same one.
     pub fn with_project(cx: &Context<'a>, project: &str) -> Result<Self> {
+        Self::with_project_within(cx, project, LIMIT)
+    }
+
+    /// The same, but each engine has only `limit` to say what it has.
+    pub fn with_project_within(cx: &Context<'a>, project: &str, limit: Duration) -> Result<Self> {
         if let Some(program) = cx.engine {
             return Ok(Self::new(cx, program));
         }
         let installed = Self::all(cx);
         let mut best = 0;
         if installed.len() > 1 {
-            let running: Vec<_> = installed.iter().map(|e| e.containers(project)).collect();
+            let running: Vec<_> = installed.iter().map(|e| e.list(project, limit)).collect();
             best = running
                 .iter()
                 .position(|c| c.as_ref().is_ok_and(|c| !c.is_empty()))
                 .or_else(|| {
-                    let has = |e: &Self| e.has_volumes_of(project).unwrap_or(false);
+                    let has = |e: &Self| e.volumes_of(project, limit).unwrap_or(false);
                     installed.iter().position(has)
                 })
                 .or_else(|| running.iter().position(Result::is_ok))
@@ -174,7 +180,11 @@ impl<'a> Engine<'a> {
     }
 
     pub fn containers(&self, project: &str) -> Result<Vec<Container>> {
-        let list = self.ask(&[
+        self.list(project, LIMIT)
+    }
+
+    fn list(&self, project: &str, limit: Duration) -> Result<Vec<Container>> {
+        let list = self.call(&[
             "ps",
             "-a",
             "--filter",
@@ -182,7 +192,8 @@ impl<'a> Engine<'a> {
             "--format",
             "{{.ID}}|{{.State}}|{{.Label \"com.docker.compose.service\"}}|\
              {{.Label \"com.docker.compose.project.working_dir\"}}",
-        ])?;
+        ]);
+        let list = list.limit(limit).output()?;
         Ok(list
             .lines()
             .filter_map(|line| {
@@ -213,8 +224,12 @@ impl<'a> Engine<'a> {
 
     /// Whether there are volumes that compose made for this stack.
     pub fn has_volumes_of(&self, project: &str) -> Result<bool> {
+        self.volumes_of(project, LIMIT)
+    }
+
+    fn volumes_of(&self, project: &str, limit: Duration) -> Result<bool> {
         let prefix = format!("{project}_");
-        let all = self.ask(&["volume", "ls", "-q"])?;
+        let all = self.call(&["volume", "ls", "-q"]).limit(limit).output()?;
         Ok(all.lines().any(|v| v.starts_with(&prefix)))
     }
 
@@ -506,7 +521,7 @@ impl Call<'_> {
                         "Stopped.".to_owned()
                     } else if self.limit.is_some_and(|l| started.elapsed() > l) {
                         let program = &self.engine.program;
-                        format!("{program} {} did not end in time.", self.what)
+                        format!("{program} {} {TOO_LONG}.", self.what)
                     } else {
                         continue;
                     };

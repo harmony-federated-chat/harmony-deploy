@@ -11,7 +11,7 @@ RUN = $(PODMAN) run --rm --cpus 3 --cpu-shares 16 --memory 4g --security-opt lab
 # The tests write the disk out again and again, which takes long next to other work.
 RUN_TEST = $(subst run --rm,run --rm --tmpfs /ops -e OPS_TEST_DIR=/ops,$(RUN))
 
-.PHONY: check toolchain test lint fmt build config-check smoke smoke-docker smoke-proxy smoke-backup image
+.PHONY: check toolchain test lint fmt build config-check smoke smoke-docker smoke-proxy smoke-backup smoke-doctor image
 check: test lint
 
 toolchain:
@@ -52,6 +52,10 @@ smoke-proxy: build
 # docker: SMOKE_SCRIPT=scripts/smoke-backup.sh SMOKE_IMAGES=<HARMONY_NEW> make smoke-docker
 smoke-backup: build
 	scripts/smoke-backup.sh
+
+# `doctor` on a real stack with deliberate faults; see scripts/smoke-doctor.sh.
+smoke-doctor: build
+	scripts/smoke-doctor.sh
 
 image:
 	$(PODMAN) build -t localhost/harmony-deploy .

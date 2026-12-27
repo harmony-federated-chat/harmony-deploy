@@ -13,6 +13,8 @@ use harmony_deploy::plan::{Allow, plan, saved_answers};
 use harmony_deploy::proxy::{Kind, Proxy, Software};
 use harmony_deploy::{Error, Result, apply::apply, local, net, render, report};
 
+mod doctor_cmd;
+
 /// `println!` that nobody has to read: when the terminal or the pipe is gone, the work goes on.
 macro_rules! say {
     ($($text:tt)*) => {{
@@ -57,6 +59,8 @@ enum Cmd {
     Restore(maintain::Restore),
     Upgrade(maintain::Upgrade),
     Reset(maintain::Reset),
+    /// Finds out why the server does not work, and says what to do. Changes nothing.
+    Doctor(doctor_cmd::Doctor),
     Recover(maintain::Recover),
 }
 
@@ -400,7 +404,18 @@ fn main() -> ExitCode {
     let done = if launch::is_for_wizard(&args) {
         launch::run()
     } else {
-        command(Cli::parse().command)
+        match Cli::parse().command {
+            Cmd::Init(init) => run(*init),
+            Cmd::Backup(args) => maintain::backup(args),
+            Cmd::Restore(args) => maintain::restore(args),
+            Cmd::Upgrade(args) => maintain::upgrade(args),
+            Cmd::Reset(args) => maintain::reset(args),
+            // It has exit codes of its own.
+            Cmd::Doctor(args) => {
+                return doctor_cmd::command(args, default_dir(Path::new("/opt")));
+            }
+            Cmd::Recover(args) => maintain::recover(args),
+        }
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -409,17 +424,6 @@ fn main() -> ExitCode {
             let _ = writeln!(std::io::stderr(), "{e}");
             ExitCode::FAILURE
         }
-    }
-}
-
-fn command(command: Cmd) -> Result<()> {
-    match command {
-        Cmd::Init(init) => run(*init),
-        Cmd::Backup(args) => maintain::backup(args),
-        Cmd::Restore(args) => maintain::restore(args),
-        Cmd::Upgrade(args) => maintain::upgrade(args),
-        Cmd::Reset(args) => maintain::reset(args),
-        Cmd::Recover(args) => maintain::recover(args),
     }
 }
 
