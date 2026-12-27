@@ -8,7 +8,7 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown};
 use std::path::{Path, PathBuf};
 
-use crate::ops::unfinished::Unfinished;
+use crate::ops::unfinished::{self, Unfinished};
 use crate::plan::Plan;
 use crate::{Error, Result, io_error};
 
@@ -150,6 +150,7 @@ pub(crate) fn give(path: &Path, owner: Owner) -> Result<()> {
 
 /// Writes next to the file, then renames, so that a full disk or a crash leaves the old one.
 pub(crate) fn write(path: &Path, text: &str, mode: u32, owner: Owner) -> Result<()> {
+    unfinished::step()?;
     // A link stays a link: the file it points to is the one to replace.
     let real = path.is_symlink().then(|| fs::canonicalize(path));
     let real = real

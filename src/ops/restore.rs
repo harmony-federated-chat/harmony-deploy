@@ -4,7 +4,6 @@
 //! Brings a server back from a backup. Everything is unpacked next to what is there and tried
 //! out first; only then the two change places. What was there is moved aside, never deleted.
 
-use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::net::{IpAddr, UdpSocket};
@@ -206,7 +205,7 @@ fn place(m: &Manifest, dir: &Path, store: &str) -> String {
     }
 }
 
-fn exists(engine: &Engine, place: &str) -> Result<bool> {
+pub(crate) fn exists(engine: &Engine, place: &str) -> Result<bool> {
     if place.starts_with('/') {
         Ok(Path::new(place).symlink_metadata().is_ok())
     } else {
@@ -721,16 +720,13 @@ impl<'a> Job<'a> {
         wait(self.cx, &self.engine, container, question, failed)
     }
 
-    /// Puts the new in the place of the old. From here on Ctrl-C does not count: it ends well,
-    /// or everything goes back.
-    fn swap(
-        &mut self,
-        unfinished: Option<Unfinished>,
+    /// What goes where. Nothing is changed yet.
+    fn exchange_to_make(
+        &self,
+        engine: &Engine,
         start_it: bool,
         was_running: bool,
-    ) -> Result<()> {
-        let engine = self.engine.to_the_end();
-        let cx = self.cx.to_the_end();
+    ) -> Result<Exchange> {
         let dir = &self.p.dir;
         let bind = self.p.manifest.storage == Storage::Bind;
         let mut stores = Vec::new();
@@ -744,7 +740,7 @@ impl<'a> Job<'a> {
                     if bind { "." } else { "-" },
                     self.stamp
                 ),
-                had: exists(&engine, &real)?,
+                had: exists(engine, &real)?,
                 real,
             });
         }
@@ -763,7 +759,7 @@ impl<'a> Job<'a> {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         let files = self.files.file_name().unwrap_or_default();
-        let mut x = Exchange {
+        Ok(Exchange {
             phase: Phase::Saving,
             projects: exchange::projects(&self.p.manifest.project, dir)?,
             volumes: !bind,
@@ -778,12 +774,63 @@ impl<'a> Job<'a> {
             touched: false,
             used: false,
             stores,
-        };
+        })
+    }
+
+    /// Puts the new in the place of the old. From here on Ctrl-C does not count: it ends well,
+    /// or everything goes back.
+    fn swap(
+        &mut self,
+        unfinished: Option<Unfinished>,
+        start_it: bool,
+        was_running: bool,
+    ) -> Result<()> {
+        let engine = self.engine.to_the_end();
+        let cx = self.cx.to_the_end();
+        let dir = &self.p.dir;
         let upgrade = unfinished.as_ref().and_then(|u| u.upgrade.clone());
+        let there = if self.p.present.is_some() {
+            "\nThe server that was here is as it was."
+        } else {
+            "\nNothing was restored."
+        };
+        let place = unfinished.map_or_else(|| engine.place(), |u| u.place);
         let mut u = Unfinished {
             engine: engine.name().to_owned(),
+            place,
             upgrade: upgrade.clone(),
             exchange: None,
+        };
+        let begun = self
+            .exchange_to_make(&engine, start_it, was_running)
+            .and_then(|mut x| {
+                x.begin(dir, &mut u)?;
+                Ok(x)
+            });
+        let mut x = match begun {
+            Ok(x) => x,
+            Err(e) => {
+                // Nothing is touched. The note may be there all the same.
+                let is_noted = fs::read_to_string(dir.join(unfinished::FILE))
+                    .is_ok_and(|t| t.contains("[exchange]"));
+                if is_noted {
+                    let undone = if upgrade.is_some() {
+                        u.exchange = None;
+                        u.save(dir)
+                    } else {
+                        Unfinished::clear(dir)
+                    };
+                    if undone.is_err() {
+                        return Err(e);
+                    }
+                }
+                self.discard();
+                return Err(Error(if upgrade.is_some() {
+                    e.0
+                } else {
+                    format!("{e}{there}")
+                }));
+            }
         };
         let Err(e) = x.forward(&cx, &engine, dir, &mut u) else {
             x.clean_up(&engine, dir);
@@ -805,18 +852,7 @@ impl<'a> Job<'a> {
         }
         x.clean_up(&engine, dir);
         let mut text = e.0;
-        if !x.copies().is_empty() {
-            let commands = x.copies();
-            let commands: Vec<_> = commands
-                .iter()
-                .map(|c| exchange::remove_command(&engine, c))
-                .collect();
-            let _ = write!(
-                text,
-                "\nThese copies are not needed any more. To remove them:\n  {}",
-                commands.join("\n  ")
-            );
-        }
+        text += &x.left_behind(&engine, dir);
         if upgrade.is_some() {
             u.exchange = None;
             u.save(dir)?;
@@ -832,11 +868,7 @@ impl<'a> Job<'a> {
             })?;
         }
         Unfinished::clear(dir)?;
-        Err(Error(if self.p.present.is_some() {
-            format!("{text}\nThe server that was here is as it was.")
-        } else {
-            format!("{text}\nNothing was restored.")
-        }))
+        Err(Error(format!("{text}{there}")))
     }
 
     /// Before the exchange: removes what was unpacked.

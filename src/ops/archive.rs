@@ -554,18 +554,29 @@ fn named(folder: &Path, end: &str) -> Vec<PathBuf> {
     all
 }
 
-/// Removes this server's backups except the newest `keep`. What we cannot read or do not know
-/// stays.
-pub(crate) fn thin_out(folder: &Path, of: &Manifest, keep: usize) -> Result<Vec<PathBuf>> {
-    let mut removed = Vec::new();
-    let ours = named(folder, ".tar").into_iter().filter(|p| {
+/// Removes this server's backups except `new` and the newest before it, `keep` in all. What we
+/// cannot read or do not know stays. The second answer: what has a later date than `new`, because
+/// the clock was wrong once. How old those are nobody knows, so they stay and do not count.
+pub(crate) fn thin_out(
+    new: &Path,
+    of: &Manifest,
+    keep: usize,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let ours = named(new.parent().unwrap_or(new), ".tar");
+    let ours = ours.into_iter().filter(|p| {
         manifest(p).is_ok_and(|m| (&m.domain, &m.project) == (&of.domain, &of.project))
     });
-    for path in ours.skip(keep) {
+    let is_later = |p: &PathBuf| p.file_name() > new.file_name();
+    let (later, ours): (Vec<_>, Vec<_>) = ours.partition(is_later);
+    let before = ours
+        .into_iter()
+        .filter(|p| p.file_name() != new.file_name());
+    let mut removed = Vec::new();
+    for path in before.skip(keep.saturating_sub(1)) {
         fs::remove_file(&path).map_err(|e| io_error("remove", &path, &e))?;
         removed.push(path);
     }
-    Ok(removed)
+    Ok((removed, later))
 }
 
 /// Removes what a backup left that was killed. One that is still being written is locked.

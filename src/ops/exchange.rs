@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::engine::{Container, Engine, mount};
-use super::restore::{down, start, wait_until_ready};
+use super::restore::{down, exists, start, wait_until_ready};
 use super::unfinished::{Unfinished, Way, step, sync};
 use super::{Context, Stack};
 use crate::{Error, Result, apply, io_error, render};
@@ -97,7 +97,6 @@ fn is_refusing(dir: &Path) -> bool {
 
 /// A `compose.yaml` that says what to do instead of starting.
 fn refuse(dir: &Path, owner: apply::Owner) -> Result<()> {
-    step()?;
     let text = format!(
         "{REFUSES}\n# If it was cut off, run:\n#   harmony-deploy recover --dir {}\nservices:\n  \
          unfinished:\n    image: \"${{HARMONY_DEPLOY_WAS_CUT_OFF:?this server is not complete, run \
@@ -112,10 +111,57 @@ impl Exchange {
         !self.old_files.is_empty() || self.stores.iter().any(|s| s.had)
     }
 
+    /// Writes the note, before the first change and before going on after a cut.
+    pub fn begin(&mut self, dir: &Path, u: &mut Unfinished) -> Result<()> {
+        self.set(dir, u, self.phase)
+    }
+
     fn set(&mut self, dir: &Path, u: &mut Unfinished, phase: Phase) -> Result<()> {
-        self.phase = phase;
-        u.exchange = Some(self.clone());
-        u.save(dir)
+        let next = Self {
+            phase,
+            ..self.clone()
+        };
+        self.change_to(next, dir, u)
+    }
+
+    /// Only what the note says counts: when it cannot be written, all stays as it is.
+    fn change_to(&mut self, next: Self, dir: &Path, u: &mut Unfinished) -> Result<()> {
+        let mut note = u.clone();
+        note.exchange = Some(next.clone());
+        note.save(dir)?;
+        *u = note;
+        *self = next;
+        Ok(())
+    }
+
+    /// `compose.yaml` comes last. So when the right one is there, all of it is there, also when
+    /// the note could not say so any more. A server may have been started since.
+    pub fn look(&mut self, dir: &Path) {
+        let is_there = |folder: &str| there(&dir.join(folder).join(render::COMPOSE));
+        if !is_there("") || is_refusing(dir) {
+            return;
+        }
+        let has = |files: &[String]| files.iter().any(|f| f == render::COMPOSE);
+        match self.phase {
+            Phase::Placing if has(&self.new_files) && !is_there(&self.files) => {
+                self.phase = Phase::Placed;
+            }
+            Phase::Returning if has(&self.old_files) && !is_there(&self.old) => {
+                self.phase = Phase::Returned;
+            }
+            _ => {}
+        }
+    }
+
+    /// Nothing is in place yet, so data that is there now is from the old server, which somebody
+    /// started by hand.
+    fn look_for_data(&mut self, engine: &Engine) -> Result<()> {
+        if self.phase == Phase::Saving {
+            for s in &mut self.stores {
+                s.had = s.had || exists(engine, &s.real)?;
+            }
+        }
+        Ok(())
     }
 
     fn containers(&self, engine: &Engine) -> Result<Vec<Container>> {
@@ -130,7 +176,7 @@ impl Exchange {
         format!("harmony-deploy-copy-{}", self.stamp)
     }
 
-    /// From the first step to the last, or from where it was cut off.
+    /// From the first step to the last, or from where it was cut off. After [`Self::begin`].
     pub fn forward(
         &mut self,
         cx: &Context,
@@ -139,7 +185,6 @@ impl Exchange {
         u: &mut Unfinished,
     ) -> Result<()> {
         let owner = apply::owner_of(&fs::metadata(dir).map_err(|e| io_error("open", dir, &e))?);
-        self.set(dir, u, self.phase)?;
         let containers = self.containers(engine)?;
         if !containers.is_empty() {
             cx.step("Stopping the server");
@@ -148,6 +193,7 @@ impl Exchange {
                 engine.ask(&["rm", "-f", &left.id])?;
             }
         }
+        self.look_for_data(engine)?;
         cx.step("Putting the restored data in place");
         let (files, old) = (dir.join(&self.files), dir.join(&self.old));
         let compose = Path::new(render::COMPOSE);
@@ -170,8 +216,12 @@ impl Exchange {
                     self.copy(engine, &s.real, &s.aside)?;
                 }
             }
-            self.touched = true;
-            self.set(dir, u, Phase::Placing)?;
+            let next = Self {
+                phase: Phase::Placing,
+                touched: true,
+                ..self.clone()
+            };
+            self.change_to(next, dir, u)?;
         }
         for name in self.old_files.iter().filter(|f| Path::new(f) != compose) {
             if there(&dir.join(name)) && !there(&old.join(name)) {
@@ -224,35 +274,33 @@ impl Exchange {
         dir: &Path,
         u: &mut Unfinished,
     ) -> Result<()> {
+        self.look(dir);
         if self.phase == Phase::Returned {
             return Ok(());
         }
         let owner = apply::owner_of(&fs::metadata(dir).map_err(|e| io_error("open", dir, &e))?);
         let containers = self.containers(engine)?;
         down(engine, dir, &containers)?;
+        self.look_for_data(engine)?;
         cx.step("Putting everything back");
         if self.phase == Phase::Placed {
             // From here on the names are others: what was restored is kept under them.
-            self.clean_up(engine, dir);
-            self.used = true;
-            self.files = format!("restored-{}", self.stamp);
-            for s in &mut self.stores {
+            let mut next = Self {
+                phase: Phase::Keeping,
+                used: true,
+                files: format!("restored-{}", self.stamp),
+                ..self.clone()
+            };
+            for s in &mut next.stores {
                 s.stage = if self.volumes {
                     format!("{}-restored-{}", s.real, self.stamp)
                 } else {
                     format!("{}.restored-{}", s.real, self.stamp)
                 };
             }
-            self.set(dir, u, Phase::Keeping)?;
-        }
-        if self.phase == Phase::Keeping && self.volumes {
-            for s in &self.stores {
-                make_volume(engine, &s.stage, None)?;
-                self.copy(engine, &s.real, &s.stage)?;
-            }
-        }
-        if self.phase != Phase::Returning {
-            self.set(dir, u, Phase::Returning)?;
+            let mut before = self.clone();
+            self.change_to(next, dir, u)?;
+            before.clean_up(engine, dir);
         }
         let (files, old) = (dir.join(&self.files), dir.join(&self.old));
         let compose = Path::new(render::COMPOSE);
@@ -265,6 +313,16 @@ impl Exchange {
                 rename(&dir.join(compose), &files.join(compose))?;
             }
             refuse(dir, owner)?;
+        }
+        // Only now that nobody can start it any more: the copies have everything.
+        if self.phase == Phase::Keeping && self.volumes {
+            for s in &self.stores {
+                make_volume(engine, &s.stage, None)?;
+                self.copy(engine, &s.real, &s.stage)?;
+            }
+        }
+        if self.phase != Phase::Returning {
+            self.set(dir, u, Phase::Returning)?;
         }
         for name in self.new_files.iter().filter(|f| Path::new(f) != compose) {
             if there(&dir.join(name)) && !there(&files.join(name)) {
@@ -281,7 +339,20 @@ impl Exchange {
                 match (s.had, self.touched) {
                     (true, true) => self.copy(engine, &s.aside, &s.real)?,
                     (true, false) => {}
-                    (false, _) => remove(engine, &self.tools, &s.real),
+                    (false, _) => {
+                        // A copy that was cut off may still be running, and hold it.
+                        let _ = engine.ask(&["rm", "-f", &self.copier()]);
+                        remove(engine, &self.tools, &s.real);
+                        if engine.has_volume(&s.real)? {
+                            return Err(Error(format!(
+                                "The volume {0} has a part of the restored data, and cannot be \
+                                 removed. Look which container uses it:\n  {1} ps -a --filter \
+                                 volume={0}",
+                                s.real,
+                                engine.name()
+                            )));
+                        }
+                    }
                 }
                 continue;
             }
@@ -368,6 +439,37 @@ impl Exchange {
         copied.map(|s| s.aside.clone()).collect()
     }
 
+    /// For people: the copies that a way back leaves.
+    pub fn left_behind(&self, engine: &Engine, dir: &Path) -> String {
+        let commands = |all: &[String]| {
+            let all: Vec<_> = all.iter().map(|k| remove_command(engine, k)).collect();
+            all.join("\n  ")
+        };
+        let mut text = String::new();
+        if self.used {
+            let mut kept = vec![dir.join(&self.files).display().to_string()];
+            let stages = self.stores.iter().map(|s| s.stage.clone());
+            kept.extend(stages.filter(|s| !s.starts_with('/') || there(Path::new(s))));
+            let _ = write!(
+                text,
+                "\n\nWhat was restored, with everything that people wrote since, is in:\n  {}\n\
+                 It is nowhere else. Only if you do not want it any more:\n  {}",
+                kept.join("\n  "),
+                commands(&kept)
+            );
+        }
+        let copies = self.copies();
+        if !copies.is_empty() {
+            let _ = write!(
+                text,
+                "\n\nThese copies are the same as what is in its place, and not needed. To remove \
+                 them:\n  {}",
+                commands(&copies)
+            );
+        }
+        text
+    }
+
     /// Where the old files and data are.
     pub fn aside(&self, dir: &Path) -> Vec<String> {
         if !self.is_over_another() {
@@ -401,14 +503,24 @@ impl Exchange {
         };
         let (to_start, mut text) = match way {
             Way::Finish => {
-                if x.phase == Phase::Returning {
-                    // Only the way back of an upgrade: forward again.
+                // The way back of an upgrade that was itself being undone: forward again.
+                if x.phase == Phase::Keeping {
+                    // The data is still in its place, only compose.yaml may not be.
+                    let compose = dir.join(&x.files).join(render::COMPOSE);
+                    if there(&compose) {
+                        rename(&compose, &dir.join(render::COMPOSE)).map_err(again)?;
+                    }
+                    x.phase = Phase::Placed;
+                    x.used = false;
+                } else if x.phase == Phase::Returning {
                     x.phase = if x.touched {
                         Phase::Placing
                     } else {
                         Phase::Saving
                     };
+                    x.used = false;
                 }
+                x.begin(dir, &mut u).map_err(again)?;
                 if x.phase != Phase::Placed {
                     x.forward(cx, engine, dir, &mut u).map_err(again)?;
                 }
@@ -424,25 +536,14 @@ impl Exchange {
                 (x.start, text)
             }
             Way::Back => {
+                x.begin(dir, &mut u).map_err(again)?;
                 x.backward(cx, engine, dir, &mut u).map_err(again)?;
                 let mut text = if x.is_over_another() {
                     "Everything is as it was before the restore.".to_owned()
                 } else {
                     "The restore is undone.".to_owned()
                 };
-                let mut kept = x.copies();
-                if x.used {
-                    kept.push(dir.join(&x.files).display().to_string());
-                    kept.extend(x.stores.iter().map(|s| s.stage.clone()));
-                }
-                if !kept.is_empty() {
-                    let commands: Vec<_> = kept.iter().map(|k| remove_command(engine, k)).collect();
-                    let _ = write!(
-                        text,
-                        "\nThese copies are not needed for that. To remove them:\n  {}",
-                        commands.join("\n  ")
-                    );
-                }
+                text += &x.left_behind(engine, dir);
                 (x.was_running, text)
             }
         };
@@ -452,7 +553,7 @@ impl Exchange {
             start(engine, dir)
                 .and_then(|()| wait_until_ready(cx, engine, dir))
                 .map_err(|e| Error(format!("{text}\nBut the server did not start.\n{e}")))?;
-            text += "\nThe server is running.";
+            text += "\n\nThe server is running.";
         }
         Unfinished::clear(dir)?;
         Ok(text)
@@ -683,6 +784,7 @@ mod tests {
         };
         let u = Unfinished {
             engine: "true".into(),
+            place: String::new(),
             upgrade: None,
             exchange: None,
         };
@@ -744,12 +846,14 @@ mod tests {
             let mut before = tree(dir);
             before.retain(|k, _| !k.contains("new-1") && !k.contains("restore-1"));
             if used {
+                x.begin(dir, &mut u).unwrap();
                 x.forward(&cx(), &engine, dir, &mut u).unwrap();
             }
             let cut = killed_after(n, || {
                 if used {
                     return x.backward(&cx(), &engine, dir, &mut u);
                 }
+                x.begin(dir, &mut u)?;
                 x.forward(&cx(), &engine, dir, &mut u)
             });
             if !cut {
@@ -789,7 +893,10 @@ mod tests {
                 let dir = tmp.path();
                 let mut before = tree(dir);
                 before.retain(|k, _| !k.contains("new-1") && !k.contains("restore-1"));
-                assert!(killed_after(n, || x.forward(&cx(), &engine, dir, &mut u)));
+                assert!(killed_after(n, || {
+                    x.begin(dir, &mut u)?;
+                    x.forward(&cx(), &engine, dir, &mut u)
+                }));
                 let again = |m| {
                     let mut u = Unfinished::find(dir).unwrap().unwrap();
                     let mut x = u.exchange.clone().unwrap();

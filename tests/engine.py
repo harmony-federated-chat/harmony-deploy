@@ -19,6 +19,9 @@ kill        a number: harmony-deploy is killed (-9) at that call from now
 closed      "yes" while the stack runs with the settings of a trial
 room        "<size> <free>" of the disk with the data
 ends        a new version that is ready, and then ends
+late-stop   the engine goes on with a `stop` whose client is gone
+says        the last words in every log
+info        which engine it is
 volumes/    the volumes
 Scripts in containers really run, with the mounts' paths put in.
 """
@@ -144,7 +147,9 @@ elif args[0] == "run":
             if a == to or a.startswith(to + "/"): return source + a[len(to):]
         return a
     sys.exit(subprocess.run(["sh", "-c", script[0].replace("/tmp/copy", path("copy")), *map(real, script[1:])]).returncode)
+elif args[0] == "info": print(read("info") or "one")
 elif args[0] == "logs":
+    sys.stderr.write(read("says"))
     file = container(args[-1]) + ".logs"
     sys.stderr.write(open(file).read() if os.path.exists(file) else read("harmony-says"))
 elif args[0] == "volume":
@@ -181,6 +186,10 @@ elif args[0] == "rm":
     if any(a in SERVICES for a in args) and os.path.exists(path("stack")): os.remove(path("stack"))
 elif args[0] == "stop":
     stopped = [SERVICES[a] for a in args[1:] if a in SERVICES]
-    if stopped: write("stopped", "\n".join(stopped))
+    if stopped and read("late-stop"):
+        if os.fork() == 0:
+            os.setsid(); os.closerange(0, 3); time.sleep(1); write("stopped", "\n".join(stopped)); os._exit(0)
+        time.sleep(1.5)
+    elif stopped: write("stopped", "\n".join(stopped))
 elif args[0] == "start":
     write("stopped", "")

@@ -312,6 +312,7 @@ pub fn run(cx: &Context, offer: &Offer) -> Result<Upgraded> {
     cx.step("Closing the server");
     let mut u = Unfinished {
         engine: engine.name().to_owned(),
+        place: engine_end.place(),
         upgrade: Some(Upgrade {
             stage: Stage::Closing,
             from: offer.from.image.clone(),
@@ -321,12 +322,13 @@ pub fn run(cx: &Context, offer: &Offer) -> Result<Upgraded> {
         exchange: None,
     };
     let reopen = |e: Error| {
-        let again =
-            open_again(&engine_end, stack, &containers).and_then(|()| Unfinished::clear(dir));
+        let again = open_again(&engine_end, stack, &containers)
+            .and_then(|()| wait_until_ready(&cx.to_the_end(), &engine_end, dir))
+            .and_then(|()| Unfinished::clear(dir));
         Error(match again {
             Ok(()) => format!("{e}\nThe upgrade was not begun. The server runs as before."),
             Err(again) => format!(
-                "{e}\nThe upgrade was not begun, but the server is stopped: {again}\nWhen that is \
+                "{e}\nThe upgrade was not begun, but not everything is as before: {again}\nWhen that is \
                  solved, run:\n  harmony-deploy recover --back --dir {}",
                 apply::quoted(dir)
             ),
@@ -334,7 +336,10 @@ pub fn run(cx: &Context, offer: &Offer) -> Result<Upgraded> {
     };
     u.save(dir)?;
     let open = [&["stop"][..], &closable(stack, &containers, true)].concat();
-    engine.ask(&open).map_err(reopen)?;
+    // Not cut short by Ctrl-C: docker goes on with it when nobody waits for the answer, and would
+    // stop them after we have started them again.
+    engine_end.ask(&open).map_err(reopen)?;
+    cx.check_cancel().map_err(reopen)?;
     let made = backup::make_held(cx, stack, &backup::Options::default()).map_err(reopen)?;
     cx.check_cancel().map_err(reopen)?;
     cx.step(&format!("The backup is in {}", made.path.display()));
@@ -343,7 +348,7 @@ pub fn run(cx: &Context, offer: &Offer) -> Result<Upgraded> {
         up.backup = Some(made.path.clone());
     }
     u.save(dir).map_err(reopen)?;
-    change(cx, &engine, dir, &offer.plan, &offer.names, u)?;
+    change(cx, &engine, dir, &offer.plan, &offer.names, u, true)?;
     Ok(Upgraded {
         backup: Some(made.path),
     })
@@ -367,7 +372,9 @@ fn open_again(engine: &Engine, stack: &Stack, containers: &[Container]) -> Resul
     engine.ask(&[&["start"][..], &ids].concat()).map(drop)
 }
 
-/// From the first change to the open server, or back.
+/// From the first change to the open server, or back. `closed`: since the backup, in this run.
+/// Otherwise somebody may have started the server by hand and written in it, and nothing goes back
+/// by itself.
 fn change(
     cx: &Context,
     engine: &Engine,
@@ -375,6 +382,7 @@ fn change(
     plan: &Plan,
     names: &Names,
     u: Unfinished,
+    closed: bool,
 ) -> Result<()> {
     let tried = (|| {
         apply::write_files(plan)?;
@@ -383,7 +391,17 @@ fn change(
         try_new(cx, engine, dir, names, to)
     })();
     if let Err(e) = tried {
-        return Err(go_back(cx, dir, u, &e));
+        if closed && !unfinished::may_be_used(&engine.to_the_end(), dir).unwrap_or(true) {
+            return Err(go_back(cx, dir, u, &e));
+        }
+        let dir = apply::quoted(dir);
+        return Err(Error(format!(
+            "The new version did not come up.\n{e}\n\n\
+             People may have used the server since the backup, so nothing was put back. When the \
+             problem is solved, try it again:\n  harmony-deploy recover --finish --dir {dir}\n\
+             Or go back to the old version with the data of the backup. Everything written since is \
+             moved aside, and the output says where:\n  harmony-deploy recover --back --dir {dir}"
+        )));
     }
     cx.step("It works. Opening the server");
     open(&cx.to_the_end(), &engine.to_the_end(), dir, u)
@@ -442,7 +460,9 @@ pub(crate) fn recover(
         let back = put_back(cx, dir, u, true)?;
         return Ok(format!(
             "The old version is running again, with the data of the backup.\n\
-             What the new version had is moved aside. When you do not need it, remove it with:\n  {}",
+             What was there until now, with everything that people wrote since the backup, is in:\n  \
+             {}\nIt is nowhere else. Only if you do not want it any more:\n  {}",
+            back.aside.join("\n  "),
             back.remove.join("\n  ")
         ));
     }
@@ -461,10 +481,31 @@ pub(crate) fn recover(
                 apply::quoted(dir)
             )));
         }
+        // Somebody has started the new version already, and people use it.
+        if !plan.files.iter().any(|f| plan.is_written(f)) && runs(engine, dir, &up.to)? {
+            Unfinished::clear(dir)?;
+            return Ok(format!("The new version is running already: {}.", up.to));
+        }
         fetch_all(cx, engine, &plan)?;
-        change(cx, engine, dir, &plan, &Names::of(&answers), u)?;
+        change(cx, engine, dir, &plan, &Names::of(&answers), u, false)?;
     }
     Ok(format!("The new version is running: {}.", up.to))
+}
+
+/// Whether the server is open with this image.
+fn runs(engine: &Engine, dir: &Path, image: &str) -> Result<bool> {
+    if !unfinished::is_open(engine, dir)? {
+        return Ok(false);
+    }
+    let stack = Stack::open(dir)?;
+    let containers = engine.containers(&stack.project)?;
+    let Some(harmony) = stack.container(&containers, Service::Harmony) else {
+        return Ok(false);
+    };
+    let format = "{{.Config.Image}}|{{.Image}}";
+    let said = engine.ask(&["container", "inspect", "-f", format, &harmony.id])?;
+    let id = said.trim().rsplit('|').next().unwrap_or_default();
+    Ok(id.trim_start_matches("sha256:") == version(engine, image)?.id)
 }
 
 /// Harmony and Pocket ID listen only inside their own containers, so no proxy and no published
@@ -537,7 +578,7 @@ fn try_new(cx: &Context, engine: &Engine, dir: &Path, names: &Names, to: &str) -
 }
 
 /// How long the new version has to keep running before it is opened.
-const STEADY: Duration = Duration::from_secs(if cfg!(debug_assertions) { 1 } else { 8 });
+const STEADY: Duration = Duration::from_millis(if cfg!(debug_assertions) { 100 } else { 8000 });
 
 /// The files compose takes by itself: with `-f` it does not look for them.
 fn compose_files(stack: &Stack) -> Vec<String> {

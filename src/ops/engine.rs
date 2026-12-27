@@ -91,6 +91,17 @@ impl<'a> Engine<'a> {
             .is_some_and(|name| name == "podman")
     }
 
+    /// What tells it from the engine of another user or another machine. Empty if it does not say.
+    pub fn place(&self) -> String {
+        let what = if self.is_podman() {
+            "{{.Store.GraphRoot}}"
+        } else {
+            "{{.ID}}"
+        };
+        let said = self.ask(&["info", "--format", what]).unwrap_or_default();
+        said.trim().to_owned()
+    }
+
     pub fn hide(&mut self, secrets: Vec<String>) {
         self.hidden.extend(secrets);
     }

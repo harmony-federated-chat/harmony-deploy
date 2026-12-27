@@ -241,7 +241,17 @@ pub(crate) fn make_held(cx: &Context, stack: &Stack, options: &Options) -> Resul
         )));
     }
     let removed = match options.keep {
-        Some(keep) => archive::thin_out(&folder, &manifest, keep)?,
+        Some(keep) => {
+            let (removed, later) = archive::thin_out(&path, &manifest, keep)?;
+            notes.extend(later.iter().map(|p| {
+                format!(
+                    "{} has a later date than this backup, so --keep does not count or remove it. \
+                     Was the clock wrong?",
+                    p.display()
+                )
+            }));
+            removed
+        }
         None => Vec::new(),
     };
     Ok(Backup {

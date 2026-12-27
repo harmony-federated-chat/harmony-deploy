@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 
 use super::engine::Engine;
 use super::exchange::{Exchange, Phase};
+use super::restore::READY;
 use super::{Context, Service, Stack, upgrade};
-use crate::{Error, Result, apply, io_error};
+use crate::{Error, Result, apply, env_file, io_error, render};
 
 pub(crate) const FILE: &str = ".harmony-deploy-unfinished";
 
@@ -22,6 +23,9 @@ pub(crate) const FILE: &str = ".harmony-deploy-unfinished";
 pub struct Unfinished {
     /// docker, podman or a path.
     pub engine: String,
+    /// Which of them: with sudo, or for another user, it may have other containers.
+    #[serde(default)]
+    pub(crate) place: String,
     pub(crate) upgrade: Option<Upgrade>,
     /// With `upgrade`: that one is being taken back.
     pub(crate) exchange: Option<Exchange>,
@@ -71,6 +75,9 @@ impl Unfinished {
             Err(e) => return Err(io_error("read", &path, &e)),
         };
         let found = toml::from_str::<Self>(&text).map(|mut u| {
+            if let Some(x) = &mut u.exchange {
+                x.look(dir);
+            }
             // A way back that was undone completely: the upgrade is as before it.
             if u.upgrade.is_some() {
                 u.exchange = u.exchange.filter(|x| x.phase != Phase::Returned);
@@ -87,7 +94,6 @@ impl Unfinished {
     }
 
     pub(crate) fn save(&self, dir: &Path) -> Result<()> {
-        step()?;
         // What it says is done has to be on the disk before it.
         sync(dir)?;
         let text = toml::to_string(self).map_err(|e| Error(e.to_string()))?;
@@ -120,6 +126,11 @@ impl Unfinished {
             (None, Some(u)) => u.stage != Stage::Changing,
             (None, None) => true,
         }
+    }
+
+    /// Whether this engine is the one that the cut-off run used.
+    fn is_here(&self, engine: &Engine) -> bool {
+        self.place.is_empty() || self.place == engine.place()
     }
 
     /// The server was started in the meantime, or was not to be.
@@ -201,7 +212,10 @@ impl Unfinished {
                      first time, closed to everybody",
                     u.from, u.to
                 ),
-                finish: text("The new version is tried out again, and opened when it works"),
+                finish: text(
+                    "The new version is tried out again, and opened when it works. When it does \
+                     not, nothing goes back by itself",
+                ),
                 back: text(
                     "The old version comes back with the data of the backup from just before. If \
                      somebody started the server by hand since then, what was written is moved \
@@ -257,9 +271,15 @@ fn settle(cx: &Context, dir: &Path) -> Result<Option<Unfinished>> {
         return Ok(None);
     };
     let engine = Engine::named(cx, &unfinished.engine);
-    if unfinished.is_over(&engine, dir).unwrap_or(false) {
+    if unfinished.is_here(&engine) && unfinished.is_over(&engine, dir).unwrap_or(false) {
         if let Some(x) = &mut unfinished.exchange {
             x.clean_up(&engine, dir);
+            if x.phase == Phase::Returned {
+                let left = x.left_behind(&engine, dir);
+                if !left.is_empty() {
+                    cx.step(&format!("A restore was taken back.{left}\n"));
+                }
+            }
         }
         Unfinished::clear(dir)?;
         return Ok(None);
@@ -295,7 +315,25 @@ pub fn recover(cx: &Context, dir: &Path, way: Way) -> Result<String> {
         engine: Some(&name),
         ..cx.to_the_end()
     };
-    let engine = Engine::named(&cx, &name).to_the_end();
+    let mut engine = Engine::named(&cx, &name).to_the_end();
+    if !unfinished.is_here(&engine) {
+        return Err(Error(format!(
+            "The run that was cut off used another engine, or ran as another user: this {name} does \
+             not have its containers. Nothing was changed.\nRun it as the same user (with sudo only \
+             if you used it then), and with the same --engine."
+        )));
+    }
+    let folders = unfinished.exchange.as_ref().map(|x| [&x.files, &x.old]);
+    for folder in folders
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .chain([""])
+    {
+        if let Ok(Some(env)) = crate::plan::read(&dir.join(folder).join(render::ENV)) {
+            engine.hide(super::secrets_in(&env_file::parse(&env)));
+        }
+    }
     if unfinished.exchange.is_some() {
         return Exchange::recover(&cx, &engine, dir, unfinished, way);
     }
@@ -306,7 +344,8 @@ pub fn recover(cx: &Context, dir: &Path, way: Way) -> Result<String> {
     Ok("The note is removed.".into())
 }
 
-/// Whether Harmony and Pocket ID run, and not closed for a trial.
+/// Whether people can use the server: everything runs, not closed for a trial, and Harmony is
+/// ready.
 pub(crate) fn is_open(engine: &Engine, dir: &Path) -> Result<bool> {
     let Some(stack) = Stack::find(dir)? else {
         return Ok(false);
@@ -320,8 +359,25 @@ pub(crate) fn is_open(engine: &Engine, dir: &Path) -> Result<bool> {
         if engine.variables(&c.id)?.iter().any(closed) {
             return Ok(false);
         }
+        let ready = [&["exec", &c.id], &READY[..]].concat();
+        if what == Service::Harmony && engine.ask(&ready).is_err() {
+            return Ok(false);
+        }
     }
     Ok(true)
+}
+
+/// Whether Harmony runs and is not closed: somebody started it by hand, and people may have used
+/// it, ready or not.
+pub(crate) fn may_be_used(engine: &Engine, dir: &Path) -> Result<bool> {
+    let stack = Stack::open(dir)?;
+    let containers = engine.containers(&stack.project)?;
+    let harmony = stack.container(&containers, Service::Harmony);
+    let Some(harmony) = harmony.filter(|c| c.running) else {
+        return Ok(false);
+    };
+    let variables = engine.variables(&harmony.id)?;
+    Ok(!variables.iter().any(|v| v == upgrade::CLOSED))
 }
 
 /// Everything written so far on the disk with `at` stays there without power.
@@ -331,7 +387,7 @@ pub(crate) fn sync(at: &Path) -> Result<()> {
     rustix::fs::syncfs(&file).map_err(|e| failed(e.into()))
 }
 
-/// In a test, the place where the program is killed.
+/// In a test, the place where the program is killed, or from which on the disk is full.
 #[allow(clippy::unnecessary_wraps)]
 pub(crate) fn step() -> Result<()> {
     #[cfg(test)]
@@ -341,6 +397,22 @@ pub(crate) fn step() -> Result<()> {
         n == 0
     }) {
         return Err(Error("killed".into()));
+    }
+    #[cfg(debug_assertions)]
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static STEPS: AtomicUsize = AtomicUsize::new(1);
+        let n = STEPS.fetch_add(1, Ordering::Relaxed);
+        let at = |key: &str| std::env::var(key).ok()?.parse::<usize>().ok();
+        if at("HARMONY_DEPLOY_TEST_KILL") == Some(n) {
+            let _ = rustix::process::kill_process(
+                rustix::process::getpid(),
+                rustix::process::Signal::KILL,
+            );
+        }
+        if at("HARMONY_DEPLOY_TEST_FULL").is_some_and(|at| n >= at) {
+            return Err(Error("told to fail: the disk is full".into()));
+        }
     }
     Ok(())
 }

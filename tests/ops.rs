@@ -4,6 +4,7 @@
 //! `backup`, `restore` and `upgrade` as an administrator runs them, with `engine.py` instead of
 //! docker. What a real engine does with them is in `scripts/smoke-backup.sh`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -56,8 +57,11 @@ impl Env {
         Self::with(&[])
     }
     fn with(more: &[&str]) -> Self {
+        // The commands write the disk out again and again: the Makefile gives a place in memory.
+        let at = std::env::var_os("OPS_TEST_DIR");
+        let at = at.map_or_else(std::env::temp_dir, PathBuf::from);
         let e = Self {
-            tmp: TempDir::new().unwrap(),
+            tmp: TempDir::new_in(at).unwrap(),
         };
         fs::create_dir(e.fake()).unwrap();
         e.state(
@@ -81,6 +85,9 @@ impl Env {
             .concat(),
         )
         .good();
+        if more.contains(&"volumes") {
+            e.state("storage", "volumes");
+        }
         for (file, text) in DATA {
             let path = e.data(file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -93,7 +100,8 @@ impl Env {
     /// A file of the data, in the folder or in the volume.
     fn data(&self, file: &str) -> PathBuf {
         let (store, file) = file.split_once('/').unwrap();
-        if self.read("compose.yaml").contains("postgres-data:/var") {
+        // The compose.yaml may be on its way.
+        if self.fake().join("storage").exists() {
             let volume = format!("volumes/harmony_{store}-data");
             return self.fake().join(volume).join(file);
         }
@@ -139,7 +147,10 @@ impl Env {
         self.run_in(what, &self.dir(), args)
     }
     fn run_in(&self, what: &str, dir: &Path, args: &[&str]) -> Out {
-        let out = self.command(what, dir, args).output().unwrap();
+        self.shown(self.command(what, dir, args), what)
+    }
+    fn shown(&self, mut command: Command, what: &str) -> Out {
+        let out = command.output().unwrap();
         let text = String::from_utf8_lossy(&out.stdout).into_owned()
             + &String::from_utf8_lossy(&out.stderr);
         for key in [
@@ -316,7 +327,12 @@ fn keep_removes_only_own_backups() {
 /// Runs until the engine is asked for `at`, and then presses Ctrl-C.
 fn interrupted(e: &Env, at: &str, what: &str, args: &[&str]) -> Out {
     e.state("hangs", at);
-    let mut c = e.command(what, &e.dir(), args);
+    let out = pressed(e, at, e.command(what, &e.dir(), args));
+    e.state("hangs", "");
+    out
+}
+
+fn pressed(e: &Env, at: &str, mut c: Command) -> Out {
     let child = c
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -330,7 +346,6 @@ fn interrupted(e: &Env, at: &str, what: &str, args: &[&str]) -> Out {
         .status();
     assert!(kill.unwrap().success());
     let out = child.wait_with_output().unwrap();
-    e.state("hangs", "");
     Out {
         ok: out.status.success(),
         text: String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -448,112 +463,402 @@ fn variables_of_the_shell_do_not_count() {
     }
 }
 
-/// Kills the program at each call of the engine, and then finishes the work or goes back. The
-/// server is there with its data after both, and nothing starts an empty one in between.
-fn killed_everywhere(storage: &str, what: &str, way: &str) {
-    let mut cut_off = 0;
-    let mut call = 1;
-    let mut found = false;
-    loop {
-        // Before the first change a few calls are enough.
-        call += if found { 1 } else { 5 };
-        let e = Env::with(&["--storage", storage]);
-        let file = e.backup();
-        let args: Vec<&str> = if what == "upgrade" {
-            vec!["--yes", "--image", "x/new:2"]
-        } else {
-            fs::write(e.data("postgres/db"), "7 later").unwrap();
-            vec![file.to_str().unwrap(), "--replace", "example.org"]
-        };
-        let (old, new) = if what == "upgrade" {
-            ("7 hello", "9 hello")
-        } else {
-            ("7 later", "7 hello")
-        };
-        e.state("kill", &call.to_string());
-        let out = e.run(what, &args);
-        let at = format!("{storage} {what} {way}, killed at call {call}");
-        if out.ok {
-            assert!(cut_off > 3, "{at}: {cut_off}");
-            return;
+/// Where a run ends: killed at the n-th call of the engine, killed at the n-th step in the folder
+/// (a note, a file, a rename), or with a disk that is full from the n-th step on.
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    Call(usize),
+    Step(usize),
+    Full(usize),
+}
+
+impl Env {
+    fn cut(&self, what: &str, args: &[&str], cut: Cut) -> Out {
+        let mut c = self.command(what, &self.dir(), args);
+        match cut {
+            Cut::Call(n) => self.state("kill", &n.to_string()),
+            Cut::Step(n) => drop(c.env("HARMONY_DEPLOY_TEST_KILL", n.to_string())),
+            Cut::Full(n) => drop(c.env("HARMONY_DEPLOY_TEST_FULL", n.to_string())),
         }
-        e.state("kill", "");
-        let note = e.dir().join(".harmony-deploy-unfinished");
-        if !note.exists() {
-            assert!(e.is(old) && e.runs(), "{at}: not as it was\n{}", out.text);
-            continue;
-        }
-        if !found {
-            found = true;
-            call -= 5;
-            continue;
-        }
-        cut_off += 1;
-        // Somebody starts it by hand, or runs something else.
-        let args = ["compose", "up", "-d"];
+        let out = self.shown(c, what);
+        self.state("kill", "");
+        out
+    }
+    fn note(&self) -> PathBuf {
+        self.dir().join(".harmony-deploy-unfinished")
+    }
+    /// Somebody runs `compose up -d`, and when a server opens, people write in it.
+    fn started_by_hand(&self, word: &str) -> bool {
         let engine = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/engine.py");
         let mut up = Command::new(engine);
-        up.args(args).current_dir(e.dir()).env("FAKE", e.fake());
-        if what == "restore" {
-            let _ = up.output().unwrap();
-            assert!(!e.fake().join("empty-server").exists(), "{at}: empty");
-            assert!(!e.runs() || e.is(old) || e.is(new), "{at}: a mixture runs");
+        up.args(["compose", "up", "-d"]).current_dir(self.dir());
+        let up = up.env("FAKE", self.fake()).output().unwrap();
+        assert!(!self.fake().join("empty-server").exists(), "empty: {up:?}");
+        if up.status.success() {
+            let db = fs::read_to_string(self.data("postgres/db")).unwrap();
+            fs::write(self.data("postgres/db"), db + word).unwrap();
         }
-        let other = e.run("backup", &[]);
-        if other.ok {
-            // It was only the start that was missing.
-            assert!(e.runs() && !note.exists(), "{at}");
+        up.status.success()
+    }
+    /// Every database there is, with the folder or the volume it is in.
+    fn databases(&self) -> Vec<(PathBuf, String)> {
+        let folders = files(&self.dir().join("data")).into_iter();
+        let all = folders.chain(files(&self.fake().join("volumes")));
+        all.filter_map(|p| Some((p.clone(), fs::read_to_string(p.join("db")).ok()?)))
+            .collect()
+    }
+    /// What is there, without what differs from run to run: most calls of the engine change
+    /// nothing, and being killed before or after one is the same.
+    fn looks(&self) -> String {
+        let mut left = vec![self.dir(), self.fake()];
+        let mut all = Vec::new();
+        while let Some(at) = left.pop() {
+            for path in files(&at) {
+                let name = path.strip_prefix(self.tmp.path()).unwrap();
+                let name = name.to_str().unwrap().to_owned();
+                if path.is_dir() {
+                    all.push(name);
+                    left.push(path);
+                } else if name.contains("/backups/") {
+                    all.push(name);
+                } else if !["fake/container-", "fake/log", "fake/kill", "fake/shell"]
+                    .iter()
+                    .any(|n| name.starts_with(n))
+                {
+                    let text = fs::read(&path).unwrap();
+                    // The version of the database counts.
+                    let text = String::from_utf8_lossy(&text).replace("7 ", "old ");
+                    all.push(name + "=" + &text);
+                }
+            }
+        }
+        all.sort();
+        let mut text = String::new();
+        for c in all.join("\n").chars() {
+            if !c.is_ascii_digit() {
+                text.push(c);
+            } else if !text.ends_with('0') {
+                text.push('0');
+            }
+        }
+        text
+    }
+    fn copy(&self, from: &str, to: &str) {
+        let (from, to) = (self.tmp.path().join(from), self.tmp.path().join(to));
+        let _ = fs::remove_dir_all(&to);
+        let done = Command::new("cp").arg("-a").arg(from).arg(to).status();
+        assert!(done.unwrap().success());
+    }
+}
+
+/// Cuts a run off everywhere, and each time finishes it and goes back. In between the server is
+/// started by hand and people write in it. What they wrote is in the server afterwards, or in a
+/// copy that the output names; and a server that opens has its data.
+fn cut_off_everywhere(storage: &str, what: &str) {
+    let e = Env::with(&["--storage", storage]);
+    let file = e.backup();
+    let (args, old, new): (Vec<&str>, _, _) = if what == "upgrade" {
+        (vec!["--yes", "--image", "x/new:2"], "7 hello", "9 hello")
+    } else {
+        fs::write(e.data("postgres/db"), "7 later").unwrap();
+        let args = vec![file.to_str().unwrap(), "--replace", "example.org"];
+        (args, "7 later", "7 hello")
+    };
+    e.state("log", "");
+    for part in ["harmony", "fake"] {
+        e.copy(part, &format!("start-{part}"));
+    }
+    let start = || {
+        for part in ["harmony", "fake"] {
+            e.copy(&format!("start-{part}"), part);
+        }
+    };
+    let mut seen = BTreeSet::new();
+    // Before the first note nothing is changed: a few calls are enough.
+    assert!(!e.cut(what, &args, Cut::Step(1)).ok);
+    let calm = e.log().lines().count();
+    let few = (1..=calm).step_by(9);
+    let mut points: Vec<_> = few.map(Cut::Call).collect();
+    points.push(Cut::Step(1));
+    points.push(Cut::Full(1));
+    for point in points {
+        start();
+        let out = e.cut(what, &args, point);
+        assert!(!out.ok && !e.note().exists(), "{point:?}\n{}", out.text);
+        assert!(e.is(old) && e.runs(), "{point:?}: not as it was");
+        assert!(!e.log().contains("compose down"), "{point:?}: was stopped");
+    }
+    for kind in [
+        (|n| Cut::Call(n)) as fn(usize) -> Cut,
+        |n| Cut::Step(n),
+        |n| Cut::Full(n),
+    ] {
+        let first = if matches!(kind(1), Cut::Call(_)) {
+            calm + 1
+        } else {
+            2
+        };
+        for n in first.. {
+            start();
+            let out = e.cut(what, &args, kind(n));
+            if out.ok {
+                assert!(n > first + 3, "{:?}", kind(n));
+                break;
+            }
+            if !seen.insert(e.looks()) {
+                continue;
+            }
+            for part in ["harmony", "fake"] {
+                e.copy(part, &format!("cut-{part}"));
+            }
+            for way in ["back", "finish", "broken"] {
+                if way == "broken" && what != "upgrade" {
+                    continue;
+                }
+                for part in ["harmony", "fake"] {
+                    e.copy(&format!("cut-{part}"), part);
+                }
+                let at = format!("{storage} {what} {:?}, {way}", kind(n));
+                settled(&e, &at, n, way, (old, new), out.text.clone(), what);
+            }
+        }
+    }
+}
+
+/// `n` only chooses what else happens.
+fn settled(e: &Env, at: &str, n: usize, way: &str, is: (&str, &str), said: String, what: &str) {
+    let mut said = said;
+    let mut words = Vec::new();
+    let mut by_hand = |word: &'static str| {
+        if e.started_by_hand(word) {
+            words.push(word);
+        }
+        let db = fs::read_to_string(e.data("postgres/db")).unwrap_or_default();
+        let known = |s: &str| db.starts_with(s) || db.is_empty();
+        assert!(!e.runs() || known(is.0) || known(is.1), "{at}: {db}");
+    };
+    by_hand(" +one");
+    if way == "broken" {
+        let images = fs::read_to_string(e.fake().join("images")).unwrap();
+        e.state("images", &images.replace(" 9\n", " broken\n"));
+    }
+    if n.is_multiple_of(3) {
+        // Another command, which may see that nothing is left to do.
+        said += &e.run("backup", &[]).text;
+    }
+    let wanted = if way == "broken" { "finish" } else { way };
+    // When only the other way is left, for example because it was on that already.
+    let offered = || {
+        let text = e.run("recover", &[]).text;
+        let other = if wanted == "back" { "finish" } else { "back" };
+        let is_offered = |to: &str| text.contains(&format!("recover --{to}"));
+        let to = if is_offered(other) && !is_offered(wanted) {
+            other
+        } else {
+            wanted
+        };
+        (format!("--{to}"), text)
+    };
+    let (mut to, text) = offered();
+    said += &text;
+    if e.note().exists() {
+        // That is cut off too, and they start it by hand again.
+        let cut = if n.is_multiple_of(2) {
+            Cut::Call(1 + n % 23)
+        } else {
+            Cut::Step(1 + n % 11)
+        };
+        said += &e.cut("recover", &[&to], cut).text;
+        by_hand(" +two");
+        let (next, text) = offered();
+        to = next;
+        said += &text;
+    }
+    for _ in 0..2 {
+        if !e.note().exists() {
+            said += &e.run("recover", &[&to]).bad(&["Nothing was cut off"]).text;
             continue;
         }
-        let other = other.bad(&["cut off", "harmony-deploy recover --"]);
-        let way = if other.text.contains(&format!("recover --{way}")) {
-            way
-        } else if way == "back" {
-            "finish"
+        let out = e.run("recover", &[&to]);
+        said += &out.text;
+        if way == "broken" && !out.ok {
+            out.says(&["recover --back"]);
+            kept(e, at, &words, &said);
+            said += &e.run("recover", &["--back"]).good().text;
         } else {
-            "back"
-        };
-        // This is cut off too, and run again.
-        e.state("kill", "4");
-        e.run("recover", &[&format!("--{way}")]);
-        e.state("kill", "");
-        if note.exists() {
-            e.run("recover", &[&format!("--{way}")]).good();
+            assert!(out.ok, "{at}:\n{said}");
         }
-        assert!(e.runs(), "{at}: does not run");
+        assert!(!e.note().exists(), "{at}");
+    }
+    kept(e, at, &words, &said);
+    let db = fs::read_to_string(e.data("postgres/db")).unwrap();
+    if what == "restore" && !words.contains(&" +one") {
+        let wanted = if to == "--back" { is.0 } else { is.1 };
+        assert!(db.starts_with(wanted), "{at}: {db}\n{said}");
+    }
+    assert!(
+        e.runs() || !words.is_empty() && way == "broken",
+        "{at}: does not run\n{said}"
+    );
+    // The name of a backup is the second.
+    while e.run("backup", &[]).text.contains("there already") {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+fn kept(e: &Env, at: &str, words: &[&str], said: &str) {
+    let all = e.databases();
+    let server = e.data("postgres/db");
+    for word in words {
+        let found = all.iter().any(|(folder, db)| {
+            let name = folder.file_name().unwrap().to_str().unwrap();
+            db.contains(word) && (server.starts_with(folder) || said.contains(name))
+        });
         assert!(
-            e.is(if way == "back" { old } else { new }) || e.is(old),
-            "{at}"
+            found,
+            "{at}: {word} is gone, or nobody says where it is\n{all:?}\n{said}"
         );
-        if way == "finish" && what == "restore" {
-            assert!(e.is(new), "{at}");
+    }
+    // Never called unneeded.
+    for part in said.split("not needed").skip(1) {
+        for (folder, db) in &all {
+            let name = folder.file_name().unwrap().to_str().unwrap();
+            let named = part
+                .split("\n\n")
+                .next()
+                .unwrap()
+                .contains(&format!("{name}\n"));
+            let elsewhere = |w: &&&str| {
+                let mut others = all.iter().filter(|(f, _)| f != folder);
+                others.any(|(_, db)| db.contains(**w))
+            };
+            let only = words
+                .iter()
+                .filter(|w| db.contains(**w))
+                .any(|w| !elsewhere(&w));
+            assert!(!named || !only, "{at}: {name} is called unneeded\n{said}");
         }
-        assert!(!note.exists(), "{at}");
-        assert!(!e.fake().join("empty-server").exists(), "{at}: empty");
-        e.run("backup", &[]).good();
     }
 }
 
 /// With folders, the unit test of the exchange kills it between the renames too.
 #[test]
-fn a_killed_restore_goes_back() {
-    killed_everywhere("bind", "restore", "back");
+fn a_restore_cut_off_anywhere_loses_nothing() {
+    cut_off_everywhere("bind", "restore");
 }
 #[test]
-fn a_killed_restore_into_volumes_goes_back() {
-    killed_everywhere("volumes", "restore", "back");
+fn a_restore_into_volumes_cut_off_anywhere_loses_nothing() {
+    cut_off_everywhere("volumes", "restore");
 }
 #[test]
-fn a_killed_restore_into_volumes_is_finished() {
-    killed_everywhere("volumes", "restore", "finish");
+fn an_upgrade_cut_off_anywhere_loses_nothing() {
+    cut_off_everywhere("bind", "upgrade");
 }
 #[test]
-fn a_killed_upgrade_goes_back() {
-    killed_everywhere("bind", "upgrade", "back");
+fn an_upgrade_with_volumes_cut_off_anywhere_loses_nothing() {
+    cut_off_everywhere("volumes", "upgrade");
 }
+
+/// A server that runs but never gets ready is not one that is open.
 #[test]
-fn a_killed_upgrade_is_finished() {
-    killed_everywhere("volumes", "upgrade", "finish");
+fn a_note_stays_until_the_server_is_ready() {
+    let e = Env::new();
+    e.state("fails-open", "yes");
+    e.run("upgrade", &["--yes", "--image", "x/new:2"])
+        .bad(&["recover --back"]);
+    e.run("backup", &[]).bad(&["cut off", "recover --back"]);
+    e.run("recover", &[]).bad(&["recover --back"]);
+    e.state("fails-open", "");
+    e.run("recover", &["--back"]).good();
+    has_server(&e.dir(), "7 hello");
+}
+
+/// The engine goes on with a `stop` when the program that asked is gone.
+#[test]
+fn ctrl_c_while_the_server_closes_leaves_it_open() {
+    let e = Env::new();
+    e.state("late-stop", "yes");
+    let c = e.command("upgrade", &e.dir(), &["--yes", "--image", "x/new:2"]);
+    pressed(&e, "stop c2", c).bad(&["not begun", "runs as before"]);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert!(e.runs() && !e.note().exists());
+}
+
+#[test]
+fn keep_never_removes_the_new_backup() {
+    let e = Env::new();
+    let first = e.backup();
+    let later = first.with_file_name("harmony-backup-2999-01-01T00-00-00Z.tar");
+    fs::rename(first, &later).unwrap();
+    let old = later.with_file_name("harmony-backup-2020-01-01T00-00-00Z.tar");
+    fs::copy(&later, &old).unwrap();
+    e.run("backup", &["--keep", "1"])
+        .good()
+        .says(&["2999-01-01", "later"]);
+    assert!(later.exists() && !old.exists());
+    assert_eq!(e.backups().len(), 2);
+}
+
+/// With sudo, a rootless engine has other containers: the server would run on while its folders
+/// are moved.
+#[test]
+fn recover_wants_the_same_engine_and_user() {
+    let e = Env::new();
+    let file = e.backup();
+    let args = [file.to_str().unwrap(), "--replace", "example.org"];
+    e.cut("restore", &args, Cut::Step(4));
+    e.state("info", "two");
+    let calls = e.log().matches("compose").count();
+    for way in ["--back", "--finish"] {
+        e.run("recover", &[way])
+            .bad(&["same user", "Nothing was changed"]);
+    }
+    e.run("backup", &[]).bad(&["cut off"]);
+    assert_eq!(e.log().matches("compose").count(), calls);
+    e.state("info", "");
+    e.run("recover", &["--back"]).good();
+    has_server(&e.dir(), "7 hello");
+}
+
+/// What a container says may have a password in it. `run` looks for them.
+#[test]
+fn recover_shows_no_secrets() {
+    let e = Env::new();
+    let env = e.read(".env");
+    let password = env
+        .lines()
+        .find_map(|l| l.strip_prefix("POSTGRES_PASSWORD="));
+    e.state(
+        "says",
+        &format!("cannot log in with {}\n", password.unwrap()),
+    );
+    // The second note is there, and the first new file is not.
+    e.cut("upgrade", &["--yes", "--image", "x/new:2"], Cut::Step(3));
+    assert!(fs::read_to_string(e.note()).unwrap().contains("changing"));
+    e.state("ends", "yes");
+    e.run("recover", &["--finish"])
+        .bad(&["***", "recover --back"]);
+}
+
+/// A half-filled volume must not be taken for a server.
+#[test]
+fn what_cannot_be_removed_is_said() {
+    let e = Env::with(&["--storage", "volumes"]);
+    let file = e.backup();
+    let kept = e.tmp.path().join("kept.tar");
+    fs::copy(&file, &kept).unwrap();
+    fs::remove_dir_all(e.dir()).unwrap();
+    fs::remove_dir_all(e.fake().join("volumes")).unwrap();
+    e.state("stack", "");
+    e.cut("restore", &[kept.to_str().unwrap()], Cut::Step(6));
+    assert!(e.note().exists());
+    fs::create_dir_all(e.fake().join("volumes/harmony_postgres-data")).unwrap();
+    e.state("fails", "volume rm harmony_postgres-data");
+    e.run("recover", &["--back"])
+        .bad(&["harmony_postgres-data", "run the same command again"]);
+    e.state("fails", "");
+    e.run("recover", &["--back"]).good();
+    assert!(!e.fake().join("volumes/harmony_postgres-data").exists());
 }
 
 #[test]

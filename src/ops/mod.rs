@@ -68,6 +68,11 @@ impl Context<'_> {
     }
 }
 
+fn secrets_in(env: &BTreeMap<String, String>) -> Vec<String> {
+    let values = secrets::ALL.iter().filter_map(|k| env.get(k.key));
+    values.filter(|v| !v.is_empty()).cloned().collect()
+}
+
 /// Whether podman is used for this stack, and not docker.
 pub fn is_podman(cx: &Context, project: &str) -> bool {
     Engine::with_project(cx, project).is_ok_and(|e| e.is_podman())
@@ -138,12 +143,7 @@ impl Stack {
 
     /// The values that must never be shown.
     pub(crate) fn hidden(&self) -> Vec<String> {
-        secrets::ALL
-            .iter()
-            .filter_map(|k| self.env.get(k.key))
-            .filter(|v| !v.is_empty())
-            .cloned()
-            .collect()
+        secrets_in(&self.env)
     }
 
     /// The engine that has this stack, and the stack's containers.
