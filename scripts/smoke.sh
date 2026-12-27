@@ -191,7 +191,7 @@ else
     echo "note: no FED_PROBE, so /ice-servers was not called"
 fi
 uclient() {
-    timeout 40 "$ENGINE" run --rm --network host --entrypoint turnutils_uclient "$COTURN_IMAGE" "$@" 127.0.0.1 2>&1 || true
+    timeout 40 "$ENGINE" run --rm --network host --tmpfs /var/lib/coturn --entrypoint turnutils_uclient "$COTURN_IMAGE" "$@" 127.0.0.1 2>&1 || true
 }
 expect() { # description, pattern that must (or with ! must not) be there, uclient arguments...
     local what=$1 want=$2 pattern=$3 out

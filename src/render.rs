@@ -659,6 +659,8 @@ fn certificate_service(a: &Answers, certificate: &Path, key: &Path, config_hash:
     security_opt: [\"no-new-privileges:true\", \"label=disable\"]
     network_mode: none
     read_only: true
+    tmpfs:
+      - /var/lib/coturn
     labels:
 {NOT_FOR_TRAEFIK}      org.harmony.config: \"{config_hash}\"
     volumes:
@@ -919,8 +921,10 @@ fn coturn_service(a: &Answers, config_hash: &str) -> String {
     restart: unless-stopped
     entrypoint: [\"sh\", \"/etc/harmony-coturn/run.sh\"]
 {}    read_only: true
+    # The second is a volume the image declares: without this each new container leaves one behind.
     tmpfs:
       - /tmp
+      - /var/lib/coturn
     ports:
       - \"${{TURN_PORT:?}}:3478/udp\"
       - \"${{TURN_PORT:?}}:3478/tcp\"
