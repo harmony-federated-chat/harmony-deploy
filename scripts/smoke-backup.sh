@@ -100,7 +100,8 @@ mkdir "$work/broken"
 printf 'FROM %s\nUSER root\nRUN rm /usr/local/bin/harmony-server\n' "$OLD" > "$work/broken/Containerfile"
 "$ENGINE" build -q -t "$BROKEN" -f "$work/broken/Containerfile" "$work/broken" >/dev/null
 # It reaches Pocket ID, which refuses it.
-printf 'FROM %s\nENTRYPOINT ["sh", "-c", "HARMONY_POCKET_ID_API_KEY=0123456789abcdef0123456789abcdef exec harmony-server"]\n' "$NEW" > "$work/broken/Containerfile"
+printf '#!/bin/sh\nHARMONY_POCKET_ID_API_KEY=0123456789abcdef0123456789abcdef exec /usr/local/bin/real "$@"\n' > "$work/broken/wrong-key"
+printf 'FROM %s\nUSER root\nRUN mv /usr/local/bin/harmony-server /usr/local/bin/real\nCOPY --chmod=755 wrong-key /usr/local/bin/harmony-server\nUSER harmony\n' "$NEW" > "$work/broken/Containerfile"
 "$ENGINE" build -q -t "$NO_SIGN_IN" -f "$work/broken/Containerfile" "$work/broken" >/dev/null
 ports=(--http-port "$HTTP_PORT" --https-port "$HTTPS_PORT") network=${PROJECT}_web
 if [ "$KIND" = container ]; then
