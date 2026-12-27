@@ -18,6 +18,9 @@ removes-stage  a folder whose new version vanishes when the stack stops
 kill        a number: harmony-deploy is killed (-9) at that call from now
 closed      "yes" while the stack runs with the settings of a trial
 room        "<size> <free>" of the disk with the data
+locked      the data of Pocket ID looks as if another one uses it, the first time
+silent      Harmony does not say that it has set up Pocket ID
+trial       the settings of the last trial
 ends        a new version that is ready, and then ends
 started     how often something was started
 by-hand     before a call that contains this text, somebody starts the server and writes " +hand" in
@@ -99,7 +102,7 @@ if args[0] == "ps":
 elif args[0] == "container":
     if args[-1] in SERVICES:
         if ".Config.Env" in line:
-            if read("closed"): print({"c2": "HARMONY_LISTEN=127.0.0.1:8080", "c3": "HOST=127.0.0.1"}.get(args[-1], ""))
+            if read("closed"): print({"c2": "HARMONY_LISTEN=127.0.0.1:8080", "c3": "PORT=14711"}.get(args[-1], ""))
             print(read("variables-" + args[-1])); sys.exit(0)
         if "StartedAt" in line: print(time.time() if read("ends") and read("closed") else "then " + read("started")); sys.exit(0)
         i = image(read("runs").strip() or env_image()) if args[-1] == "c2" else None
@@ -147,7 +150,11 @@ elif args[0] == "run" and "-d" in args:
         used = next(i for a in args if (i := image(a)))
         why = migrate(data, used)
         if why: state = "exited 1 unhealthy"; open(container(name) + ".logs", "w").write(why)
-    else: data = ""
+    else:
+        data = ""
+        if read("locked"):
+            write("locked", ""); state = "exited 1 unhealthy"
+            open(container(name) + ".logs", "w").write("there's already one instance of Pocket ID running")
     open(container(name), "w").write(data); open(container(name) + ".state", "w").write(state)
 elif args[0] == "run" and "df --output=size,avail" in line and read("room"): print(read("room"))
 elif args[0] == "run":
@@ -190,7 +197,8 @@ elif args[0] == "compose":
         at = data_of(cwd, "postgres")
         if not os.path.exists(f"{at}/db"): write("empty-server", "yes"); open(f"{at}/db", "w").write("0 empty")
         why = migrate(at, image(env_image()))
-        write("harmony-says", why or "")
+        write("harmony-says", why or ("" if read("silent") else "identity provider setup done (configured)"))
+        if "trial" in line: write("trial", open(".harmony-deploy-trial.yaml").read())
         if not why and "trial" not in line and read("fails-open"): why = "x"
         write("health", "bad" if why else "")
         if why: die("dependency failed to start")

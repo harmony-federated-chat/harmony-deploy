@@ -383,12 +383,21 @@ impl<'a> Job<'a> {
         if self.stores.iter().any(|(store, _)| *store == "harmony") {
             self.try_harmony(&harmony, &postgres)?;
         }
-        // A copy of a running Pocket ID says for half a minute that another one is running.
+        // A copy of a running Pocket ID, or of one that was killed, says that another one is
+        // running until its lock expires: half a minute, and 82 seconds with version 3.
         let begin = Instant::now();
+        let mut is_told = false;
         while let Err(e) = self.try_pocket_id(&pocket_id) {
             let lock = e.0.contains("one instance of Pocket ID running");
             if !lock || begin.elapsed() > Duration::from_secs(120) {
                 return Err(e);
+            }
+            if !is_told {
+                self.cx.step(
+                    "Waiting for Pocket ID: the copy of its data is still marked as in use. That \
+                     takes up to two minutes",
+                );
+                is_told = true;
             }
             std::thread::sleep(Duration::from_secs(3));
             self.cx.check_cancel()?;

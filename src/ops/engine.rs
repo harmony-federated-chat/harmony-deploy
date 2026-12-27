@@ -199,8 +199,12 @@ impl<'a> Engine<'a> {
 
     /// The last lines a container wrote.
     pub fn log(&self, container: &str) -> String {
+        self.last_lines(container, "15")
+    }
+
+    pub fn last_lines(&self, container: &str, lines: &str) -> String {
         let mut out = Vec::new();
-        let call = self.call(&["logs", "--tail", "15", container]);
+        let call = self.call(&["logs", "--tail", lines, container]);
         let said = call.run(&mut io::empty(), &mut out).unwrap_or_default();
         let mut text = String::from_utf8_lossy(&out).into_owned() + &said;
         for secret in &self.hidden {

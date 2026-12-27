@@ -223,7 +223,8 @@ harmony-deploy upgrade --image ghcr.io/harmony-federated-chat/harmony-server:v1.
 ```
 
 It fetches the new image, shows from what to what, and asks (`--yes` does not). Then it closes the server, makes a
-[backup](#backup) and starts the new version closed to everybody, while it makes its changes to the database.
+[backup](#backup) and starts the new version closed to everybody, while it makes its changes to the database and
+sets up Pocket ID.
 
 - **It comes up:** the server opens again.
 - **It does not come up:** the old version is put back with the data from before. Nobody could write in between, so

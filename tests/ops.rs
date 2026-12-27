@@ -1142,6 +1142,50 @@ fn a_version_that_ends_after_a_while_is_not_opened() {
     has_server(&e.dir(), "7 hello");
 }
 
+/// Harmony is ready before it has set up Pocket ID, and only says in its log that it cannot.
+#[test]
+fn a_version_that_does_not_fit_pocket_id_is_not_opened() {
+    let e = Env::new();
+    for says in [
+        "identity provider setup failed: Pocket ID answered 404 for /api/admin/users",
+        "Pocket ID not ready (it answered 500); retrying in 8s",
+    ] {
+        e.state("says", says);
+        // Nothing says that it is done.
+        e.state("silent", "yes");
+        e.run("upgrade", &["--yes", "--image", "x/new:2"]).bad(&[
+            "Pocket ID",
+            says,
+            "old version is running again",
+        ]);
+        has_server(&e.dir(), "7 hello");
+    }
+    // Another version may use other words.
+    e.state("says", "");
+    e.run("upgrade", &["--yes", "--image", "x/new:2"]).good();
+    // They reach each other, at a port that no proxy knows and that is not published.
+    let trial = fs::read_to_string(e.fake().join("trial")).unwrap();
+    for line in [
+        "HARMONY_LISTEN: \"127.0.0.1:8080\"",
+        "HARMONY_POCKET_ID_URL: \"http://pocket-id:14711\"",
+        "PORT: \"14711\"",
+    ] {
+        assert!(trial.contains(line), "{trial}");
+    }
+}
+
+/// A copy of the data of a Pocket ID that runs, or was killed.
+#[test]
+fn a_restore_waits_for_the_lock_of_pocket_id() {
+    let e = Env::new();
+    let backup = e.backup();
+    e.state("locked", "yes");
+    restore(&e, &e.dir(), &backup, &["--replace", "example.org"])
+        .good()
+        .says(&["Waiting for Pocket ID", "two minutes"]);
+    has_server(&e.dir(), "7 hello");
+}
+
 #[test]
 fn a_proxy_elsewhere_needs_its_firewall_before_a_restored_server_starts() {
     let remote = |listen: &str| {

@@ -34,6 +34,7 @@ DOMAIN=backup.localhost AUTH=auth.backup.localhost
 # Names of our own: they move, and are removed at the end.
 MADE=localhost/harmony-deploy-backup
 MOVING=localhost/harmony-deploy-backup:moving BROKEN=localhost/harmony-deploy-backup:broken
+NO_SIGN_IN=localhost/harmony-deploy-backup:no-sign-in
 POSTGRES=$(sed -n 's/^pub const POSTGRES: &str = "\(.*\)";/\1/p' src/render.rs)
 tool=$PWD/dist/harmony-deploy
 
@@ -61,7 +62,7 @@ cleanup() {
         "$ENGINE" network rm "$EDGE" >/dev/null 2>&1 || true
     fi
     for v in $(volumes); do "$ENGINE" volume rm "$v" >/dev/null 2>&1 || true; done
-    "$ENGINE" rmi "$MOVING" "$BROKEN" "$MADE":{1,2,3,4,5} >/dev/null 2>&1 || true
+    "$ENGINE" rmi "$MOVING" "$BROKEN" "$NO_SIGN_IN" "$MADE":{1,2,3,4,5} >/dev/null 2>&1 || true
     as_root rm -rf "$work"
     [ "$status" -eq 0 ] || echo "backup smoke test failed" >&2
     exit "$status"
@@ -98,6 +99,9 @@ up() {
 mkdir "$work/broken"
 printf 'FROM %s\nUSER root\nRUN rm /usr/local/bin/harmony-server\n' "$OLD" > "$work/broken/Containerfile"
 "$ENGINE" build -q -t "$BROKEN" -f "$work/broken/Containerfile" "$work/broken" >/dev/null
+# It reaches Pocket ID, which refuses it.
+printf 'FROM %s\nENTRYPOINT ["sh", "-c", "HARMONY_POCKET_ID_API_KEY=0123456789abcdef0123456789abcdef exec harmony-server"]\n' "$NEW" > "$work/broken/Containerfile"
+"$ENGINE" build -q -t "$NO_SIGN_IN" -f "$work/broken/Containerfile" "$work/broken" >/dev/null
 ports=(--http-port "$HTTP_PORT" --https-port "$HTTPS_PORT") network=${PROJECT}_web
 if [ "$KIND" = container ]; then
     ports=(--proxy container --proxy-network "$EDGE" --proxy-software caddy) network=$EDGE
@@ -214,6 +218,16 @@ has_all "after a failed upgrade"
 [ "$(communities)" = "$later" ] || fail "the failed upgrade lost something"
 [ "$(version)" = "$now" ] || fail "another version runs"
 
+# One that starts, but cannot set up Pocket ID.
+if "$tool" upgrade --dir "$stack" --yes --image "$NO_SIGN_IN" --engine "$ENGINE" > "$work/no-sign-in.log" 2>&1; then
+    fail "a version that does not get on with Pocket ID was accepted"
+fi
+grep -q "identity provider setup failed: Pocket ID answered 40" "$work/no-sign-in.log" || fail "it did not reach Pocket ID"
+grep -q "old version is running again" "$work/no-sign-in.log" || fail "the old version is not back"
+up
+has_all "after a version without sign-in"
+[ "$(version)" = "$now" ] || fail "another version runs"
+
 # An older one, which cannot read the database.
 if [ "$OLD" != "$NEW" ]; then
     if "$tool" upgrade --dir "$stack" --yes --image "$OLD" --engine "$ENGINE" > "$work/older.log" 2>&1; then
@@ -270,7 +284,7 @@ if [ "${SMOKE_KILL:-1}" != 0 ]; then
     last=$(sed -n 's/^Backup made: \(.*\) (.*/\1/p' "$work/last.log")
     # Other images with the same version in them, so that there is something to upgrade to.
     n=0
-    for step in "finish|pg_dump|1" "finish|trial.yaml|1" "back|StartedAt|2" "back|compose up|1" "finish|compose up|1"; do
+    for step in "finish|pg_dump|1" "finish|trial.yaml|1" "back|StartedAt}} {{.RestartCount|2" "back|compose up|1" "finish|compose up|1"; do
         IFS='|' read -r way at nth <<< "$step"
         n=$((n + 1))
         printf 'FROM %s\nLABEL n=%s\n' "$NEW" "$n" > "$work/broken/Containerfile"

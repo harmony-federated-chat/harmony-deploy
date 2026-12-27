@@ -8,7 +8,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::backup::{self, exact, image_of, split_tag};
 use super::engine::{Container, Engine};
@@ -23,7 +23,7 @@ use crate::{Error, Result, apply, env_file, io_error, render};
 pub(crate) const TRIAL: &str = ".harmony-deploy-trial.yaml";
 /// What it sets for Harmony and for Pocket ID.
 pub(crate) const CLOSED: &str = "HARMONY_LISTEN=127.0.0.1:8080";
-pub(crate) const CLOSED_POCKET_ID: &str = "HOST=127.0.0.1";
+pub(crate) const CLOSED_POCKET_ID: &str = "PORT=14711";
 
 /// What would be done. Nothing has been changed, only the new image was fetched.
 pub struct Offer {
@@ -560,18 +560,22 @@ fn runs(engine: &Engine, dir: &Path, image: &str) -> Result<bool> {
     Ok(id.trim_start_matches("sha256:") == version(engine, image)?.id)
 }
 
-/// Harmony and Pocket ID listen only inside their own containers, so no proxy and no published
-/// port reaches them. Harmony makes its changes to the database before it listens at all.
+/// Harmony listens only inside its own container, and Pocket ID at another port than the one that
+/// is published and that proxies know: Harmony reaches it, and nobody from outside does. Harmony
+/// makes its changes to the database before it listens at all.
 fn try_new(cx: &Context, engine: &Engine, dir: &Path, names: &Names, to: &str) -> Result<()> {
     let stack = Stack::open(dir)?;
     let trial = dir.join(TRIAL);
     let text = format!(
         "# Made by harmony-deploy for the first start of a new version. It can be removed.\n\
          services:\n  {}:\n    restart: \"no\"\n    environment:\n      \
-         HARMONY_LISTEN: \"127.0.0.1:8080\"\n    logging:\n      driver: {}\n  {}:\n    environment:\n      HOST: \"127.0.0.1\"\n",
+         HARMONY_LISTEN: \"127.0.0.1:8080\"\n      \
+         HARMONY_POCKET_ID_URL: \"http://{pocket_id}:14711\"\n    \
+         logging:\n      driver: {}\n  \
+         {pocket_id}:\n    environment:\n      PORT: \"14711\"\n",
         names.harmony,
         engine.log_driver(),
-        names.pocket_id
+        pocket_id = names.pocket_id
     );
     fs::write(&trial, text).map_err(|e| io_error("write", &trial, &e))?;
     if engine.is_podman() {
@@ -608,6 +612,7 @@ fn try_new(cx: &Context, engine: &Engine, dir: &Path, names: &Names, to: &str) -
             e
         }
     })?;
+    wait_for_sign_in(cx, engine, &harmony.id)?;
     // One that ends after some seconds, again and again, is ready in between.
     let begun = || {
         let format = "{{.State.StartedAt}} {{.RestartCount}}";
@@ -628,6 +633,35 @@ fn try_new(cx: &Context, engine: &Engine, dir: &Path, names: &Names, to: &str) -
         engine.log(&harmony.id)
     )))
 }
+
+/// Harmony sets up Pocket ID when it is ready already, and only its log says how that went.
+fn wait_for_sign_in(cx: &Context, engine: &Engine, harmony: &str) -> Result<()> {
+    let begin = Instant::now();
+    loop {
+        let said = engine.last_lines(harmony, "1000");
+        let says = |text: &str| said.contains(text);
+        if says("identity provider setup done") || says("skipping identity provider setup") {
+            return Ok(());
+        }
+        let is_late = begin.elapsed() > SIGN_IN;
+        if says("identity provider setup failed") || is_late && says("Pocket ID not ready") {
+            return Err(Error(format!(
+                "The new version started, but nobody could sign in: it does not get on with Pocket \
+                 ID. It says:\n{}",
+                engine.log(harmony)
+            )));
+        }
+        // Another version may say it in other words.
+        if is_late {
+            return Ok(());
+        }
+        cx.check_cancel()?;
+        std::thread::sleep(STEADY.min(Duration::from_secs(1)));
+    }
+}
+
+/// How long it may take to set up Pocket ID, which is healthy by then.
+const SIGN_IN: Duration = Duration::from_secs(if cfg!(debug_assertions) { 1 } else { 60 });
 
 /// How long the new version has to keep running before it is opened.
 const STEADY: Duration = Duration::from_millis(if cfg!(debug_assertions) { 100 } else { 8000 });
