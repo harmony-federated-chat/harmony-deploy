@@ -8,7 +8,8 @@
 # The stack and its volumes are always removed again.
 #
 # Environment: HARMONY_IMAGE (a local server image) and HARMONY_NEW (a newer one), SMOKE_STORAGE
-# (bind or volumes), ENGINE, FED_PROBE (needed: the core's `fed_probe` example, a client that can
+# (bind or volumes), SMOKE_KILL=0 (do not kill it at each step), SMOKE_KIND=container (a proxy in a
+# container of its own instead of the bundled Caddy), ENGINE, FED_PROBE (needed: the core's `fed_probe` example, a client that can
 # sign, because only a session with a certificate may write), DEPLOY_KEEP=1 (leave it running).
 
 set -euo pipefail
@@ -23,10 +24,17 @@ STORAGE=${SMOKE_STORAGE:-bind}
 TIMEOUT=${DEPLOY_TIMEOUT:-300}
 FED_PROBE=${FED_PROBE:?build it in the core: cargo build -p harmony-client --example fed_probe}
 PROJECT=harmony-deploy-backup
+KIND=${SMOKE_KIND:-caddy}
+HARMONY=harmony
+[ "$KIND" = caddy ] || HARMONY=$PROJECT-server
+EDGE=$PROJECT-edge
+CADDY=$(sed -n 's/^pub const CADDY: &str = "\(.*\)";/\1/p' src/render.rs)
 HTTP_PORT=19680 HTTPS_PORT=19643
 DOMAIN=backup.localhost AUTH=auth.backup.localhost
 # Names of our own: they move, and are removed at the end.
+MADE=localhost/harmony-deploy-backup
 MOVING=localhost/harmony-deploy-backup:moving BROKEN=localhost/harmony-deploy-backup:broken
+NO_SIGN_IN=localhost/harmony-deploy-backup:no-sign-in
 POSTGRES=$(sed -n 's/^pub const POSTGRES: &str = "\(.*\)";/\1/p' src/render.rs)
 tool=$PWD/dist/harmony-deploy
 
@@ -45,12 +53,16 @@ cleanup() {
     trap - EXIT
     if [ "$status" -ne 0 ]; then
         tail -n 30 "$work"/*.log >&2 || true
-        compose logs --tail 10 harmony 2>&1 | cut -c1-250 >&2 || true
+        compose logs --tail 10 "$HARMONY" 2>&1 | cut -c1-250 >&2 || true
     fi
     if [ -n "${DEPLOY_KEEP:-}" ]; then echo "DEPLOY_KEEP: left in $work" >&2; exit "$status"; fi
     compose down -v --remove-orphans >/dev/null 2>&1 || true
+    if [ "$KIND" = container ]; then
+        "$ENGINE" rm -f "$PROJECT-proxy" >/dev/null 2>&1 || true
+        "$ENGINE" network rm "$EDGE" >/dev/null 2>&1 || true
+    fi
     for v in $(volumes); do "$ENGINE" volume rm "$v" >/dev/null 2>&1 || true; done
-    "$ENGINE" rmi "$MOVING" "$BROKEN" >/dev/null 2>&1 || true
+    "$ENGINE" rmi "$MOVING" "$BROKEN" "$NO_SIGN_IN" "$MADE":{1,2,3,4,5} >/dev/null 2>&1 || true
     as_root rm -rf "$work"
     [ "$status" -eq 0 ] || echo "backup smoke test failed" >&2
     exit "$status"
@@ -74,7 +86,8 @@ wait_until() { # description, command...
         sleep 2
     done
 }
-caddy_ca() { compose exec -T caddy cat /data/caddy/pki/authorities/local/root.crt > "$work/ca.pem" && [ -s "$work/ca.pem" ]; }
+in_caddy() { if [ "$KIND" = caddy ]; then compose exec -T caddy "$@"; else "$ENGINE" exec "$PROJECT-proxy" "$@"; fi; }
+caddy_ca() { in_caddy cat /data/caddy/pki/authorities/local/root.crt > "$work/ca.pem" && [ -s "$work/ca.pem" ]; }
 json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 up() {
     wait_until "Caddy" caddy_ca
@@ -86,10 +99,24 @@ up() {
 mkdir "$work/broken"
 printf 'FROM %s\nUSER root\nRUN rm /usr/local/bin/harmony-server\n' "$OLD" > "$work/broken/Containerfile"
 "$ENGINE" build -q -t "$BROKEN" -f "$work/broken/Containerfile" "$work/broken" >/dev/null
+# It reaches Pocket ID, which refuses it.
+printf '#!/bin/sh\nHARMONY_POCKET_ID_API_KEY=0123456789abcdef0123456789abcdef exec /usr/local/bin/real "$@"\n' > "$work/broken/wrong-key"
+printf 'FROM %s\nUSER root\nRUN mv /usr/local/bin/harmony-server /usr/local/bin/real\nCOPY --chmod=755 wrong-key /usr/local/bin/harmony-server\nUSER harmony\n' "$NEW" > "$work/broken/Containerfile"
+"$ENGINE" build -q -t "$NO_SIGN_IN" -f "$work/broken/Containerfile" "$work/broken" >/dev/null
+ports=(--http-port "$HTTP_PORT" --https-port "$HTTPS_PORT") network=${PROJECT}_web
+if [ "$KIND" = container ]; then
+    ports=(--proxy container --proxy-network "$EDGE" --proxy-software caddy) network=$EDGE
+    "$ENGINE" network create "$EDGE" >/dev/null
+fi
 run init init --dir "$stack" --yes --up --domain "$DOMAIN" --admin-email admin@example.org --image "$MOVING" \
-    --project "$PROJECT" --storage "$STORAGE" --http-port "$HTTP_PORT" --https-port "$HTTPS_PORT" --voice off
+    --project "$PROJECT" --storage "$STORAGE" "${ports[@]}" --voice off
+if [ "$KIND" = container ]; then
+    { printf '{\n\tlocal_certs\n}\n'; cat "$stack/proxy/Caddyfile"; } > "$work/Caddyfile"
+    "$ENGINE" run -d --name "$PROJECT-proxy" --network "$EDGE" --network-alias "$DOMAIN" --network-alias "$AUTH" \
+        --security-opt label=disable -p "127.0.0.1:$HTTPS_PORT:443" -v "$work/Caddyfile":/etc/caddy/Caddyfile:ro "$CADDY" >/dev/null
+fi
 up
-setup_link() { link=$(compose logs harmony 2>&1 | sed -n "s|.*ADMIN SETUP: open \(https://$AUTH/lc/[A-Za-z0-9]*\).*|\1|p" | head -1); [ -n "$link" ]; }
+setup_link() { link=$(compose logs "$HARMONY" 2>&1 | sed -n "s|.*ADMIN SETUP: open \(https://$AUTH/lc/[A-Za-z0-9]*\).*|\1|p" | head -1); [ -n "$link" ]; }
 wait_until "the setup link" setup_link
 
 # The administrator signs in, makes a community and uploads something.
@@ -113,7 +140,7 @@ chat=$base/.p2/harmony-chat/v0
 api() { https -fsS -H "Authorization: Bearer $token" -H 'Content-Type: application/json' "$@"; }
 name=$(api "$base/.p2/harmony-admin/v0/admin/users" | json "[u.get('local_name') or u.get('username') for u in (d.get('users') or d.get('items'))][0]")
 mkdir "$work/probe"
-"$ENGINE" run --rm --network "${PROJECT}_web" --security-opt label=disable -v "$work":/work \
+"$ENGINE" run --rm --network "$network" --security-opt label=disable -v "$work":/work \
     -v "$FED_PROBE":/fed_probe:ro --entrypoint /fed_probe "$POSTGRES" --ca /work/ca.pem \
     enroll --server "$base" --fid "$name@$DOMAIN" --hsat "$token" --dir /work/probe >/dev/null || fail "enrolling the session"
 made=$(api -X POST "$chat/communities" -d '{"name":"Before"}')
@@ -125,7 +152,7 @@ sum=$(python3 -c "import base64,hashlib,sys; print(base64.urlsafe_b64encode(hash
 upload=$(api -X POST "$chat/channels/$channel/attachments" -d "{\"size\":3000000,\"sha256\":\"$sum\"}" | json "d['id']")
 https -fsS -X PUT -H "Authorization: Bearer $token" -H 'Content-Type: application/octet-stream' \
     --data-binary @"$work/upload" "$chat/attachments/$upload/content"
-in_harmony() { compose exec -T harmony sha256sum "$1" | cut -c1-64; }
+in_harmony() { compose exec -T "$HARMONY" sha256sum "$1" | cut -c1-64; }
 server_key() { in_harmony /var/lib/harmony/server-key.pem; }
 version() { in_harmony /usr/local/bin/harmony-server; }
 key=$(server_key)
@@ -192,6 +219,16 @@ has_all "after a failed upgrade"
 [ "$(communities)" = "$later" ] || fail "the failed upgrade lost something"
 [ "$(version)" = "$now" ] || fail "another version runs"
 
+# One that starts, but cannot set up Pocket ID.
+if "$tool" upgrade --dir "$stack" --yes --image "$NO_SIGN_IN" --engine "$ENGINE" > "$work/no-sign-in.log" 2>&1; then
+    fail "a version that does not get on with Pocket ID was accepted"
+fi
+grep -q "identity provider setup failed: Pocket ID answered 40" "$work/no-sign-in.log" || fail "it did not reach Pocket ID"
+grep -q "old version is running again" "$work/no-sign-in.log" || fail "the old version is not back"
+up
+has_all "after a version without sign-in"
+[ "$(version)" = "$now" ] || fail "another version runs"
+
 # An older one, which cannot read the database.
 if [ "$OLD" != "$NEW" ]; then
     if "$tool" upgrade --dir "$stack" --yes --image "$OLD" --engine "$ENGINE" > "$work/older.log" 2>&1; then
@@ -201,6 +238,68 @@ if [ "$OLD" != "$NEW" ]; then
         up
         has_all "after an attempt to go to an older version"
     fi
+fi
+# Killed (-9) at each step, as by a power cut. The engine is asked through a program that kills
+# harmony-deploy before the call whose text has $KILL_AT in it, the n-th time.
+mkdir "$work/bin"
+engine_name=$(basename "$ENGINE")
+real_engine=$(command -v "$ENGINE")
+cat > "$work/bin/$engine_name" <<END
+#!/usr/bin/env bash
+if [ -n "\${KILL_AT:-}" ] && [[ "\$*" == *"\$KILL_AT"* ]]; then
+    echo x >> "$work/seen"
+    if [ "\$(wc -l < "$work/seen")" -eq "\$KILL_NTH" ]; then kill -9 "\$PPID"; exit 1; fi
+fi
+exec "$real_engine" "\$@"
+END
+chmod +x "$work/bin/$engine_name"
+cut_off() { # finish or back, a text in the call, the n-th, arguments...
+    local way=$1 at=$2 nth=$3 what=$4 now
+    shift 3
+    : > "$work/seen"
+    if KILL_AT=$at KILL_NTH=$nth "$tool" "$@" --engine "$work/bin/$engine_name" > "$work/killed.log" 2>&1; then
+        fail "$what was not killed at '$at' $nth"
+    fi
+    [ -e "$stack/.harmony-deploy-unfinished" ] || fail "no note after the kill at '$at' $nth"
+    if [ "$what" = restore ]; then
+        # Somebody starts it by hand: it has all data, or it does not start.
+        if compose up -d > "$work/by-hand.log" 2>&1; then
+            up
+            has_all "after a start by hand, killed at '$at' $nth"
+        fi
+    fi
+    if "$tool" backup --dir "$stack" --engine "$ENGINE" > "$work/other.log" 2>&1 </dev/null; then
+        echo "note: only the start was missing"
+    else
+        grep -q "recover --$way" "$work/other.log" || way=back
+        run recover recover --"$way" --dir "$stack"
+    fi
+    [ ! -e "$stack/.harmony-deploy-unfinished" ] || fail "the note is left"
+    up
+    has_all "after a kill at '$at' $nth of $what, then $way"
+    now=$(communities)
+    if [ "$what" = upgrade ]; then [ "$now" = "$later" ] || fail "something is lost"; fi
+}
+if [ "${SMOKE_KILL:-1}" != 0 ]; then
+    run last backup --dir "$stack" --to "$work"
+    last=$(sed -n 's/^Backup made: \(.*\) (.*/\1/p' "$work/last.log")
+    # Other images with the same version in them, so that there is something to upgrade to.
+    n=0
+    for step in "finish|pg_dump|1" "finish|trial.yaml|1" "back|StartedAt}} {{.RestartCount|2" "back|compose up|1" "finish|compose up|1"; do
+        IFS='|' read -r way at nth <<< "$step"
+        n=$((n + 1))
+        printf 'FROM %s\nLABEL n=%s\n' "$NEW" "$n" > "$work/broken/Containerfile"
+        "$ENGINE" build -q -t "$MADE:$n" -f "$work/broken/Containerfile" "$work/broken" >/dev/null
+        cut_off "$way" "$at" "$nth" upgrade --dir "$stack" --yes --image "$MADE:$n"
+    done
+    steps=("back|compose down|1" "finish|compose up|1" "back|compose up|1")
+    if [ "$STORAGE" = volumes ]; then
+        for nth in 1 2 3 4 5 6; do steps+=("back|harmony-deploy-copy|$((nth * 2))" "finish|harmony-deploy-copy|$((nth * 2))"); done
+    fi
+    for step in "${steps[@]}"; do
+        IFS='|' read -r way at nth <<< "$step"
+        cut_off "$way" "$at" "$nth" restore "$last" --dir "$stack" --replace "$DOMAIN"
+    done
 fi
 if "$ENGINE" ps -a --format '{{.Names}}' | grep '^harmony-deploy-[0-9]*-[0-9]*$'; then fail "containers of ours are left"; fi
 echo "backup smoke test passed ($ENGINE, $STORAGE)"

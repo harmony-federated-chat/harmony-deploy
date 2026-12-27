@@ -17,7 +17,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 [ -f /.dockerenv ] || [ -f /run/.containerenv ] || { echo "run this with: make smoke-proxy" >&2; exit 1; }
-CHOICE=${SMOKE_PROXY:-container:nginx-proxy-manager container:traefik container:caddy container:nginx host:nginx host:traefik host:caddy remote:haproxy all:haproxy container:nginx tunnel:cloudflared}
+CHOICE=${SMOKE_PROXY:-container:nginx-proxy-manager container:traefik container:caddy container:nginx host:nginx host:traefik host:caddy remote:haproxy remote:nginx-proxy-manager all:haproxy container:nginx tunnel:cloudflared}
 NPM_IMAGE=docker.io/jc21/nginx-proxy-manager:latest
 TRAEFIK_IMAGE=docker.io/library/traefik:v3.6
 HAPROXY_IMAGE=docker.io/library/haproxy:3.2-alpine
@@ -82,7 +82,7 @@ npm_api() { # method, path, curl arguments...
     curl -fsS --max-time 60 -X "$1" "http://$at:81/api/$2" ${npm_token:+-H "Authorization: Bearer $npm_token"} "${@:3}"
 }
 start_npm() {
-    docker run -d --name proxy --network edge -p 80:80 -p 443:443 -p 81:81 -v /data -v /etc/letsencrypt \
+    "${run[@]}" -p 81:81 -v /data -v /etc/letsencrypt \
         -e INITIAL_ADMIN_EMAIL=a@example.org -e INITIAL_ADMIN_PASSWORD=smoke-proxy-1 "$NPM_IMAGE" >/dev/null
     npm_token=
     wait_until "the web page of Nginx Proxy Manager" npm_api POST tokens --json '{"identity":"a@example.org","secret":"smoke-proxy-1"}'
@@ -90,8 +90,11 @@ start_npm() {
     cert=$(npm_api POST nginx/certificates --json '{"provider":"other","nice_name":"smoke"}' | json "d['id']")
     npm_api POST "nginx/certificates/$cert/upload" -F "certificate=@$work/cert.pem" -F "certificate_key=@$work/key.pem" >/dev/null
     # Exactly what the printed steps say.
-    npm_host "$WEB" "$PROJECT-server" 8080 npm-chat.conf
-    npm_host "$AUTH" "$PROJECT-pocket-id" 1411 npm-auth.conf
+    # From another machine it is the address of --listen, not the containers' names.
+    local chat=$PROJECT-server auth=$PROJECT-pocket-id
+    case $kind in remote | all) chat=172.17.0.1 auth=172.17.0.1 ;; esac
+    npm_host "$WEB" "$chat" 8080 npm-chat.conf
+    npm_host "$AUTH" "$auth" 1411 npm-auth.conf
     python3 - "$DOMAIN" "$WEB" "$cert" "$stack/proxy/npm-domain.conf" > "$work/host.json" <<'PY'
 import json, sys
 name, web, cert, file = sys.argv[1:]

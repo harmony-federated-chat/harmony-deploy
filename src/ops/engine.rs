@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use rustix::process::{Pid, Signal, kill_process_group};
 
 use super::Context;
-use crate::{Error, Result, render, secrets};
+use crate::{Error, Result};
 
 /// Something that hangs must not hang forever.
 const LIMIT: Duration = Duration::from_secs(600);
@@ -43,6 +43,10 @@ impl Container {
 }
 
 impl<'a> Engine<'a> {
+    pub fn named(cx: &Context<'a>, program: &str) -> Self {
+        Self::new(cx, cx.engine.unwrap_or(program))
+    }
+
     fn new(cx: &Context<'a>, program: &str) -> Self {
         Self {
             program: program.to_owned(),
@@ -101,6 +105,24 @@ impl<'a> Engine<'a> {
             .is_some_and(|name| name == "podman")
     }
 
+    /// What tells it from the engine of another user or another machine.
+    pub fn place(&self) -> Result<String> {
+        let what = if self.is_podman() {
+            "{{.Store.GraphRoot}}"
+        } else {
+            "{{.ID}}"
+        };
+        let said = self.ask(&["info", "--format", what])?;
+        // Docker's client also answers when it does not reach the engine.
+        if said.trim().is_empty() {
+            return Err(Error(format!(
+                "{} info does not say which engine this is.",
+                self.name()
+            )));
+        }
+        Ok(said.trim().to_owned())
+    }
+
     pub fn hide(&mut self, secrets: Vec<String>) {
         self.hidden.extend(secrets);
     }
@@ -117,13 +139,7 @@ impl<'a> Engine<'a> {
     pub fn call(&self, args: &[&str]) -> Call<'_> {
         let mut command = Command::new(&self.program);
         command.args(args).env("NO_COLOR", "1");
-        // For compose, a variable of the shell wins over .env: only the file counts.
-        for key in render::SETTINGS
-            .into_iter()
-            .chain(secrets::ALL.iter().map(|k| k.key))
-        {
-            command.env_remove(key);
-        }
+        super::only_the_files_count(&mut command);
         Call {
             engine: self,
             what: args.iter().take(2).copied().collect::<Vec<_>>().join(" "),
@@ -166,6 +182,13 @@ impl<'a> Engine<'a> {
             .collect())
     }
 
+    /// The environment of a container, as `KEY=value`.
+    pub fn variables(&self, container: &str) -> Result<Vec<String>> {
+        let format = "{{range .Config.Env}}{{println .}}{{end}}";
+        let text = self.ask(&["container", "inspect", "-f", format, container])?;
+        Ok(text.lines().map(str::to_owned).collect())
+    }
+
     pub fn has_volume(&self, name: &str) -> Result<bool> {
         Ok(self
             .ask(&["volume", "ls", "-q"])?
@@ -197,8 +220,12 @@ impl<'a> Engine<'a> {
 
     /// The last lines a container wrote.
     pub fn log(&self, container: &str) -> String {
+        self.last_lines(container, "15")
+    }
+
+    pub fn last_lines(&self, container: &str, lines: &str) -> String {
         let mut out = Vec::new();
-        let call = self.call(&["logs", "--tail", "15", container]);
+        let call = self.call(&["logs", "--tail", lines, container]);
         let said = call.run(&mut io::empty(), &mut out).unwrap_or_default();
         let mut text = String::from_utf8_lossy(&out).into_owned() + &said;
         for secret in &self.hidden {
@@ -235,18 +262,37 @@ impl<'a> Engine<'a> {
 
     /// Starts to remove what it holds when it goes out of scope.
     pub fn temporary(&self) -> Temporary {
-        static NUMBER: AtomicU32 = AtomicU32::new(0);
-        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
         Temporary {
             engine: self.to_the_end(),
-            name: format!("harmony-deploy-{}-{number}", std::process::id()),
+            name: Self::temporary_name(),
         }
+    }
+
+    fn temporary_name() -> String {
+        static NUMBER: AtomicU32 = AtomicU32::new(0);
+        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+        format!("harmony-deploy-{}-{number}", std::process::id())
     }
 
     /// Runs a shell script as root in a container of its own, without a network. It gets `args`
     /// as `$1`, `$2`, ...
     pub fn script(&self, image: &str, mounts: &[String], script: &str, args: &[&str]) -> Script {
-        let temporary = self.temporary();
+        let name = Self::temporary_name();
+        self.script_called(&name, image, mounts, script, args)
+    }
+
+    pub fn script_called(
+        &self,
+        name: &str,
+        image: &str,
+        mounts: &[String],
+        script: &str,
+        args: &[&str],
+    ) -> Script {
+        let temporary = Temporary {
+            engine: self.to_the_end(),
+            name: name.to_owned(),
+        };
         let mut all: Vec<String> = [
             "run",
             "--rm",
@@ -434,7 +480,7 @@ impl Call<'_> {
     fn watch(&self, child: &Mutex<Child>, ended: &AtomicBool, started: Instant) -> Option<String> {
         let mut why: Option<(String, Instant)> = None;
         while !ended.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(10));
             match &why {
                 Some((_, since)) if since.elapsed() > Duration::from_secs(10) => {
                     signal(child, Signal::KILL);

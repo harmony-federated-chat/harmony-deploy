@@ -8,6 +8,7 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown};
 use std::path::{Path, PathBuf};
 
+use crate::ops::unfinished::{self, Unfinished};
 use crate::plan::Plan;
 use crate::{Error, Result, io_error};
 
@@ -32,6 +33,9 @@ pub fn apply(plan: &Plan) -> Result<()> {
         })?;
     }
     let _lock = lock_folder(&plan.dir)?;
+    if let Some(u) = Unfinished::find(&plan.dir)?.filter(|u| !u.only_start()) {
+        return Err(u.error(&plan.dir));
+    }
     write_files(plan)
 }
 
@@ -98,6 +102,21 @@ fn check_unchanged(plan: &Plan) -> Result<()> {
     Ok(())
 }
 
+/// Run with sudo, what is made still belongs to the person who owns the folder.
+pub(crate) fn owner_of(folder: &fs::Metadata) -> Owner {
+    is_root().then(|| (folder.uid(), folder.gid()))
+}
+
+/// For a command line.
+pub(crate) fn quoted(path: &Path) -> String {
+    let text = path.display().to_string();
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-:@+,".contains(c);
+    if !text.is_empty() && text.chars().all(plain) {
+        return text;
+    }
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
 /// Whether this process is root.
 pub fn is_root() -> bool {
     fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0)
@@ -139,7 +158,8 @@ pub(crate) fn write_note(dir: &Path, name: &str, text: &str) -> Result<PathBuf> 
 }
 
 /// Writes next to the file, then renames, so that a full disk or a crash leaves the old one.
-fn write(path: &Path, text: &str, mode: u32, owner: Owner) -> Result<()> {
+pub(crate) fn write(path: &Path, text: &str, mode: u32, owner: Owner) -> Result<()> {
+    unfinished::step()?;
     // A link stays a link: the file it points to is the one to replace.
     let real = path.is_symlink().then(|| fs::canonicalize(path));
     let real = real

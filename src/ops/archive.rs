@@ -62,6 +62,9 @@ pub struct Part {
     pub name: String,
     pub size: u64,
     pub sha256: String,
+    /// The rights of a file of the stack's folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
 }
 
 impl Manifest {
@@ -107,8 +110,9 @@ impl<'a, T> Meter<'a, T> {
         }
         Ok(())
     }
-    fn part(self, name: &str) -> Part {
+    fn part(self, name: &str, mode: Option<u32>) -> Part {
         Part {
+            mode,
             name: name.to_owned(),
             size: self.size,
             sha256: self
@@ -220,21 +224,23 @@ impl Writer {
             about,
             cx,
         };
-        self.parts.push(meter.part(name));
+        self.parts.push(meter.part(name, None));
         Ok(())
     }
 
-    pub fn file(&mut self, cx: &Context, name: &str, text: &[u8]) -> Result<()> {
+    pub fn file(&mut self, cx: &Context, name: &str, text: &[u8], mode: u32) -> Result<()> {
+        let mut header = Self::header(text.len() as u64);
+        header.set_mode(mode);
         let mut meter = Meter::new(text, 0, cx);
         self.tar
-            .append_data(&mut Self::header(text.len() as u64), name, &mut meter)
+            .append_data(&mut header, name, &mut meter)
             .map_err(|e| write_error(&self.path, &e))?;
-        self.parts.push(meter.part(name));
+        self.parts.push(meter.part(name, Some(mode)));
         Ok(())
     }
 
     /// Writes the manifest, reads everything back, and only then gives the file its name.
-    pub fn finish(mut self, cx: &Context, mut manifest: Manifest) -> Result<(PathBuf, Manifest)> {
+    pub fn finish(mut self, cx: &Context, mut manifest: Manifest) -> Result<Finished> {
         manifest.parts = std::mem::take(&mut self.parts);
         let text = toml::to_string(&manifest).map_err(|e| Error(e.to_string()))?;
         let failed = |e: &io::Error| write_error(&self.path, e);
@@ -248,15 +254,19 @@ impl Writer {
             .and_then(|()| self.tar.get_ref().sync_all())
             .map_err(|e| failed(&e))?;
         check(cx, &self.unfinished)?;
-        apply::give(&self.unfinished, self.owner)?;
+        // A disk without owners, or of another machine, keeps it as it is: it is complete.
+        let given = apply::give(&self.unfinished, self.owner);
         fs::rename(&self.unfinished, &self.path).map_err(|e| failed(&e))?;
         self.done = true;
         if let Some(folder) = self.path.parent() {
             let _ = File::open(folder).and_then(|f| f.sync_all());
         }
-        Ok((self.path.clone(), manifest))
+        Ok((self.path.clone(), manifest, given.err()))
     }
 }
+
+/// The path, the manifest, and why the file could not be given to its owner.
+pub(crate) type Finished = (PathBuf, Manifest, Option<Error>);
 
 impl Drop for Writer {
     fn drop(&mut self) {
@@ -317,9 +327,13 @@ pub fn check(cx: &Context, path: &Path) -> Result<Manifest> {
             manifest = Some(parse(path, entry)?);
             continue;
         }
+        let mode = match name.starts_with(FILES) {
+            true => Some(entry.header().mode().map_err(|e| bad(&e))?),
+            false => None,
+        };
         let mut meter = Meter::new(&mut entry, about, cx);
         io::copy(&mut meter, &mut io::sink()).map_err(|e| bad(&e))?;
-        parts.push(meter.part(&name));
+        parts.push(meter.part(&name, mode));
     }
     let manifest = manifest.ok_or_else(|| broken(path, "its end is missing"))?;
     if let Some(p) = parts
@@ -335,7 +349,75 @@ pub fn check(cx: &Context, path: &Path) -> Result<Manifest> {
     {
         return Err(broken(path, "a part is missing"));
     }
+    for (part, file, what) in NEEDED {
+        if !holds(path, part, file)? {
+            return Err(broken(path, &format!("{what} ({file}) is not in it")));
+        }
+    }
     Ok(manifest)
+}
+
+/// Without these a server would start, but as another one: Harmony makes a new key when there is
+/// none, and Pocket ID an empty database.
+const NEEDED: [(&str, &str, &str); 2] = [
+    (HARMONY, "server-key.pem", "the server's key"),
+    (POCKET_ID, "pocket-id.db", "Pocket ID's database"),
+];
+
+/// Whether the tar `part` in the backup has `file`, with something in it.
+fn holds(path: &Path, part: &str, file: &str) -> Result<bool> {
+    let bad = |e: io::Error| broken(path, &e.to_string());
+    let mut archive = open(path)?;
+    for entry in archive.entries_with_seek().map_err(bad)? {
+        let entry = entry.map_err(bad)?;
+        if entry.path().is_ok_and(|p| p == Path::new(part)) {
+            let start = entry.raw_file_position();
+            let window = Window {
+                file: File::open(path).map_err(bad)?,
+                start,
+                at: 0,
+                size: entry.size(),
+            };
+            for inner in Archive::new(window).entries_with_seek().map_err(bad)? {
+                let inner = inner.map_err(bad)?;
+                let name = inner.path().map_err(bad)?;
+                if name.strip_prefix(".").unwrap_or(&name) == Path::new(file) && inner.size() > 0 {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// A part of a file as if it were one of its own.
+struct Window {
+    file: File,
+    start: u64,
+    at: u64,
+    size: u64,
+}
+
+impl Read for Window {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        io::Seek::seek(&mut self.file, io::SeekFrom::Start(self.start + self.at))?;
+        let left = self.size.saturating_sub(self.at);
+        let n = (&mut self.file).take(left).read(buffer)?;
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+impl io::Seek for Window {
+    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+        let to = match to {
+            io::SeekFrom::Start(n) => Some(n),
+            io::SeekFrom::Current(n) => self.at.checked_add_signed(n),
+            io::SeekFrom::End(n) => self.size.checked_add_signed(n),
+        };
+        self.at = to.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        Ok(self.at)
+    }
 }
 
 /// Whether we write such a name, and it stays inside the folder.
@@ -413,6 +495,21 @@ pub(crate) fn read_part(
     Err(broken(path, &format!("{name} is missing")))
 }
 
+/// One of the files of the stack's folder, if it is in the backup.
+pub(crate) fn text(cx: &Context, path: &Path, file: &str) -> Result<Option<String>> {
+    let name = format!("{FILES}{file}");
+    if manifest(path)?.part(&name) == 0 {
+        return Ok(None);
+    }
+    let mut text = String::new();
+    read_part(cx, path, &name, |from| {
+        from.read_to_string(&mut text)
+            .map(drop)
+            .map_err(|e| Error(e.to_string()))
+    })?;
+    Ok(Some(text))
+}
+
 struct Telling<'a> {
     inner: io::Take<File>,
     done: u64,
@@ -457,18 +554,29 @@ fn named(folder: &Path, end: &str) -> Vec<PathBuf> {
     all
 }
 
-/// Removes this server's backups except the newest `keep`. What we cannot read or do not know
-/// stays.
-pub(crate) fn thin_out(folder: &Path, of: &Manifest, keep: usize) -> Result<Vec<PathBuf>> {
-    let mut removed = Vec::new();
-    let ours = named(folder, ".tar").into_iter().filter(|p| {
+/// Removes this server's backups except `new` and the newest before it, `keep` in all. What we
+/// cannot read or do not know stays. The second answer: what has a later date than `new`, because
+/// the clock was wrong once. How old those are nobody knows, so they stay and do not count.
+pub(crate) fn thin_out(
+    new: &Path,
+    of: &Manifest,
+    keep: usize,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let ours = named(new.parent().unwrap_or(new), ".tar");
+    let ours = ours.into_iter().filter(|p| {
         manifest(p).is_ok_and(|m| (&m.domain, &m.project) == (&of.domain, &of.project))
     });
-    for path in ours.skip(keep) {
+    let is_later = |p: &PathBuf| p.file_name() > new.file_name();
+    let (later, ours): (Vec<_>, Vec<_>) = ours.partition(is_later);
+    let before = ours
+        .into_iter()
+        .filter(|p| p.file_name() != new.file_name());
+    let mut removed = Vec::new();
+    for path in before.skip(keep.saturating_sub(1)) {
         fs::remove_file(&path).map_err(|e| io_error("remove", &path, &e))?;
         removed.push(path);
     }
-    Ok(removed)
+    Ok((removed, later))
 }
 
 /// Removes what a backup left that was killed. One that is still being written is locked.
