@@ -347,7 +347,7 @@ impl Api {
 
 /// What others wrote, as it may be shown: on one line, without anything that moves the cursor or
 /// turns the text around, and not longer than `most` characters.
-fn clean(text: &str, most: usize) -> String {
+pub(crate) fn clean(text: &str, most: usize) -> String {
     let mut all = text.chars().filter_map(|c| match c {
         '\n' | '\t' => Some(' '),
         '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' => None,

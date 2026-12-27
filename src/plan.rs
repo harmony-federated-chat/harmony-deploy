@@ -588,7 +588,7 @@ fn ports(a: &Answers) -> Vec<Port> {
     all
 }
 
-fn dns(a: &Answers) -> Vec<DnsRecord> {
+pub(crate) fn dns(a: &Answers) -> Vec<DnsRecord> {
     let here = "<public address of this machine>".to_owned();
     let machine = a
         .voice

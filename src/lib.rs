@@ -9,7 +9,9 @@
 pub mod administrator;
 pub mod answers;
 pub mod apply;
+pub mod cloudflare;
 pub mod detect;
+pub mod dns;
 pub mod doctor;
 pub mod env_file;
 pub mod local;

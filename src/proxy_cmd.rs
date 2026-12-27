@@ -207,21 +207,21 @@ pub fn proxy(args: Proxy) -> Result<()> {
 }
 
 /// The terminal may be gone.
-fn say(text: &str) {
+pub(crate) fn say(text: &str) {
     let _ = writeln!(std::io::stdout(), "{text}");
 }
 
-fn ask(question: &str) -> Result<String> {
+pub(crate) fn ask(question: &str) -> Result<String> {
     Ok(maintain::read_answer(question)?.trim().to_owned())
 }
 
-fn yes(question: &str) -> Result<bool> {
+pub(crate) fn yes(question: &str) -> Result<bool> {
     Ok(matches!(&*ask(question)?.to_lowercase(), "y" | "yes"))
 }
 
 /// A line that is not shown while it is typed.
-fn hidden(question: &str) -> Result<String> {
-    let failed = |e: rustix::io::Errno| Error(format!("Could not hide the password: {e}"));
+pub(crate) fn hidden(question: &str) -> Result<String> {
+    let failed = |e: rustix::io::Errno| Error(format!("Could not hide what you type: {e}"));
     let stdin = std::io::stdin();
     let before = tcgetattr(&stdin).map_err(failed)?;
     let mut quiet = before.clone();

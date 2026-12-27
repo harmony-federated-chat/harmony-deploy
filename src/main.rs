@@ -14,6 +14,7 @@ use harmony_deploy::plan::{Allow, plan, saved_answers};
 use harmony_deploy::proxy::{Kind, Proxy, Software};
 use harmony_deploy::{Error, Result, apply::apply, local, net, render, report};
 
+mod dns_cmd;
 mod doctor_cmd;
 
 /// `println!` that nobody has to read: when the terminal or the pipe is gone, the work goes on.
@@ -65,6 +66,7 @@ enum Cmd {
     Doctor(doctor_cmd::Doctor),
     Recover(maintain::Recover),
     Proxy(Box<proxy_cmd::Proxy>),
+    Dns(dns_cmd::Dns),
 }
 
 #[derive(Args)]
@@ -427,6 +429,7 @@ fn main() -> ExitCode {
             }
             Cmd::Recover(args) => maintain::recover(args),
             Cmd::Proxy(args) => proxy_cmd::proxy(*args),
+            Cmd::Dns(args) => dns_cmd::dns(args),
         }
     };
     match done {
