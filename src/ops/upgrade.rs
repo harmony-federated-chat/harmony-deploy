@@ -353,6 +353,8 @@ pub fn run(cx: &Context, offer: &Offer) -> Result<Upgraded> {
     }
     u.save(dir).map_err(reopen)?;
     change(cx, &engine, dir, &offer.plan, &offer.names, u, Some(&shut))?;
+    // The server runs: that is no reason to fail.
+    let _ = super::mark_started(dir);
     Ok(Upgraded {
         backup: Some(made.path),
     })

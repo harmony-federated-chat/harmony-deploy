@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use super::engine::Engine;
 use super::exchange::{Exchange, Phase};
 use super::restore::READY;
-use super::{Context, Service, Stack, upgrade};
+use super::{Context, Service, Stack, reset, upgrade};
 use crate::{Error, Result, apply, env_file, io_error, render};
 
 pub(crate) const FILE: &str = ".harmony-deploy-unfinished";
@@ -258,6 +258,7 @@ impl Unfinished {
 
 /// What has to be settled first. A run that turns out to be complete is noted as that.
 pub fn find(cx: &Context, dir: &Path) -> Result<Option<Unfinished>> {
+    after_reset(dir)?;
     if Unfinished::find(dir)?.is_none() {
         return Ok(None);
     }
@@ -266,8 +267,14 @@ pub fn find(cx: &Context, dir: &Path) -> Result<Option<Unfinished>> {
     settle(cx, dir)
 }
 
+/// A reset that was cut off comes first: a part of the server is somewhere else.
+fn after_reset(dir: &Path) -> Result<()> {
+    reset::interrupted(dir).map_or(Ok(()), |why| Err(Error(why)))
+}
+
 /// For whoever holds the folder's lock.
-fn settle(cx: &Context, dir: &Path) -> Result<Option<Unfinished>> {
+pub(crate) fn settle(cx: &Context, dir: &Path) -> Result<Option<Unfinished>> {
+    after_reset(dir)?;
     let Some(mut unfinished) = Unfinished::find(dir)? else {
         return Ok(None);
     };
@@ -295,6 +302,7 @@ pub(crate) fn refuse(cx: &Context, dir: &Path) -> Result<()> {
 /// itself, and then run again.
 pub fn recover(cx: &Context, dir: &Path, way: Way) -> Result<String> {
     let _lock = apply::lock_folder(dir)?;
+    after_reset(dir)?;
     let Some(unfinished) = Unfinished::find(dir)? else {
         return Err(Error(format!(
             "Nothing was cut off in {}. Nothing was changed.",

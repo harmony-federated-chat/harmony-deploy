@@ -1775,3 +1775,98 @@ fn the_way_back_keeps_both_servers() {
         "7 new"
     );
 }
+
+#[test]
+fn a_reset_waits_for_an_unfinished_upgrade() {
+    let e = Env::new();
+    e.state("fails-open", "yes");
+    e.run("upgrade", &["--yes", "--image", "x/new:2"])
+        .bad(&["recover --finish"]);
+    for more in [&[] as &[&str], &["--no-backup"]] {
+        let args = [&["--confirm", "example.org"], more].concat();
+        e.run("reset", &args)
+            .bad(&["recover --finish", "recover --back"]);
+    }
+    assert!(e.note().exists());
+    assert_eq!(e.read("data/postgres/db"), "9 hello");
+}
+
+#[test]
+fn nothing_else_is_done_while_a_reset_is_unfinished() {
+    let e = Env::new();
+    let file = e.backup();
+    e.write("reset-not-finished.txt", "A full reset was interrupted.\n");
+    let file = file.to_str().unwrap();
+    for (what, args) in [
+        ("backup", &[] as &[&str]),
+        ("upgrade", &["--yes", "--image", "x/new:2"]),
+        ("restore", &[file, "--replace", "example.org"]),
+        ("recover", &[]),
+        ("recover", &["--finish"]),
+        ("reset", &["--confirm", "example.org", "--no-backup"]),
+        ("init", &["--yes"]),
+    ] {
+        e.run(what, args).bad(&["A full reset was interrupted."]);
+    }
+    assert_eq!(e.read("data/postgres/db"), "7 hello");
+    assert_eq!(e.backups().len(), 1);
+}
+
+#[test]
+fn a_full_reset_never_deletes_a_backup() {
+    let e = Env::new();
+    let old = e.backup();
+    let was = fs::read(&old).unwrap();
+    e.run("reset", &["--confirm", "example.org"]).good();
+    assert_eq!(e.backups().len(), 2);
+    assert_eq!(fs::read(&old).unwrap(), was);
+
+    let e = Env::new();
+    let old = e.backup();
+    e.run("reset", &["--confirm", "example.org", "--no-backup"])
+        .good();
+    assert_eq!(e.backups(), [old]);
+}
+
+/// The wizard's start, after its screen has been open for a while.
+fn try_start(e: &Env) -> Result<start::Started, String> {
+    let engine = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/engine.py");
+    let bin = e.tmp.path().join("bin");
+    let script = format!("FAKE={} exec {engine} \"$@\"", e.fake().display());
+    program(&bin, "podman", &script);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let podman = bin.join("podman");
+    let cx = Context {
+        engine: podman.to_str(),
+        cancel: &cancel,
+        progress: &|_| {},
+        patience: std::time::Duration::from_secs(5),
+    };
+    let answers = saved_answers(&e.dir()).unwrap().unwrap();
+    let plan = plan(&e.dir(), &answers, Allow::default()).unwrap();
+    start::up(&cx, &plan).map_err(|e| e.0)
+}
+
+#[test]
+fn the_wizard_does_not_start_a_server_that_another_run_works_on() {
+    let e = Env::new();
+    let other = fs::File::open(e.dir()).unwrap();
+    other.try_lock().unwrap();
+    e.state("log", "");
+    let said = try_start(&e).err().unwrap();
+    assert!(said.contains("Another harmony-deploy"), "{said}");
+    assert!(!e.log().contains("compose up"), "{}", e.log());
+}
+
+#[test]
+fn a_restored_or_upgraded_server_with_volumes_is_marked_as_started() {
+    let e = Env::with(&["--storage", "volumes"]);
+    let file = e.backup();
+    let mark = e.dir().join("started.txt");
+    let _ = fs::remove_file(&mark);
+    e.run("upgrade", &["--yes", "--image", "x/new:2"]).good();
+    assert!(mark.exists());
+    fs::remove_file(&mark).unwrap();
+    restore(&e, &e.dir(), &file, &["--replace", "example.org"]).good();
+    assert!(mark.exists());
+}

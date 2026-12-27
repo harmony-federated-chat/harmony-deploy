@@ -938,6 +938,10 @@ impl<'a> Job<'a> {
             restored.started = true;
         }
         Unfinished::clear(dir)?;
+        if restored.started {
+            // The server runs: that is no reason to fail.
+            let _ = super::mark_started(dir);
+        }
         Ok(restored)
     }
 }

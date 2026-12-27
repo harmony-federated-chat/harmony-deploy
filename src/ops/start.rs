@@ -9,9 +9,9 @@ use std::{fs, io};
 
 use super::engine::{Container, Engine};
 use super::restore::{down, fetch, start, wait_until_ready};
-use super::{Context, Service, Stack};
+use super::{Context, Service, Stack, unfinished};
 use crate::plan::Plan;
-use crate::{Error, Result, render};
+use crate::{Error, Result, apply, render};
 
 pub struct Started {
     /// The link that makes whoever opens it the administrator. `None`: there is none in the log.
@@ -101,8 +101,13 @@ fn is_older_than_files(engine: &Engine, containers: &[Container], dir: &Path) ->
 
 /// Starts it and waits until it answers.
 pub fn up(cx: &Context, plan: &Plan) -> Result<Started> {
-    check(cx, plan)?;
     let dir = &plan.dir;
+    let _lock = apply::lock_folder(dir)?;
+    // As `init --up`: when only the start is missing, this is it.
+    if let Some(u) = unfinished::settle(cx, dir)?.filter(|u| !u.only_start()) {
+        return Err(u.error(dir));
+    }
+    check(cx, plan)?;
     let stack = Stack::open(dir)?;
     let (engine, containers) = stack.engine(cx)?;
     cx.step("Checking the files");
@@ -145,6 +150,8 @@ pub fn up(cx: &Context, plan: &Plan) -> Result<Started> {
     super::mark_started(dir)?;
     cx.step("Waiting until it answers");
     wait_until_ready(cx, &engine, dir)?;
+    // It was the last step of what was cut off, if something was. The server runs either way.
+    let _ = unfinished::settle(cx, dir);
     // It sets up the sign-in service first, which takes a moment. A server that has an
     // administrator never writes the link again.
     let patience = Duration::from_secs(if containers.is_empty() { 60 } else { 5 });

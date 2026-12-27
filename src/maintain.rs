@@ -449,6 +449,7 @@ fn ask(question: &str, without: &str) -> Result<String> {
 
 pub fn reset(args: Reset) -> Result<()> {
     with(&args.common, Duration::ZERO, |cx, dir| {
+        settle(cx, dir, false)?;
         let stack = Stack::open(dir)?;
         say!("{}\n", reset::losses(&stack));
         say!(

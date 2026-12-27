@@ -7,7 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::{Context, Stack, backup, stamp};
+use super::{Context, Stack, backup, stamp, unfinished};
 use crate::answers::{Answers, Storage};
 use crate::ops::engine::Engine;
 use crate::{Error, Result, apply, io_error, memory, net, plan, render};
@@ -58,6 +58,9 @@ pub(crate) fn interrupted(dir: &Path) -> Option<String> {
 
 /// `typed` must be the server's domain.
 pub fn run(cx: &Context, dir: &Path, typed: &str, with_backup: bool) -> Result<Reset> {
+    if let Some(u) = unfinished::find(cx, dir)? {
+        return Err(u.error(dir));
+    }
     let stack = Stack::open(dir)?;
     if typed.trim() != stack.domain {
         return Err(Error(format!(
@@ -92,6 +95,8 @@ pub fn run(cx: &Context, dir: &Path, typed: &str, with_backup: bool) -> Result<R
     };
 
     let _lock = apply::lock_folder(dir)?;
+    // One may have begun since.
+    unfinished::refuse(cx, dir)?;
     if !volumes.is_empty() {
         answers.project = free_project(&engine, &stack.project)?;
     } else if stack.storage == Storage::Bind {
