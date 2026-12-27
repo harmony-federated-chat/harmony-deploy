@@ -180,8 +180,9 @@ only_the_proxy() {
 }
 # As the steps say: the rules first, then the start.
 start_behind_firewall() {
-    # Another address on a running stack: its old rules would still be there, so it goes first.
-    [ "$kind" != all ] || (cd "$stack" && docker compose down) >/dev/null 2>&1
+    # A stack that runs has its rules already: with the same ones it is not held back, and with
+    # another address the old ones would still be there. So it goes first.
+    (cd "$stack" && docker compose down) >/dev/null 2>&1
     iptables -F DOCKER-USER
     if init --up "$@" > "$work/init.log" 2>&1; then fail "it started without the firewall"; fi
     grep -- "--firewall-ready" "$work/init.log" >/dev/null || { tail "$work/init.log" >&2; fail "init"; }
