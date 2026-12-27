@@ -17,7 +17,7 @@ use super::exchange::{self, Exchange, Phase};
 use super::unfinished::{self, Unfinished};
 use super::{Context, STACK_DIRS, Service, Stack, backup, images, size, stack_files};
 use crate::answers::{self, Answers, Storage};
-use crate::plan::{Firewall, OVERRIDES, saved_answers};
+use crate::plan::{Firewall, OVERRIDES, project_of, read, saved_answers};
 use crate::proxy::Kind;
 use crate::{Error, Result, apply, env_file, io_error, managed, net, render};
 
@@ -157,6 +157,25 @@ fn same_rules(dir: &Path, new: &Firewall) -> bool {
 }
 
 impl Prepared {
+    /// The folder of a full reset that left the volumes which this restore writes into. Its way
+    /// back counts on what is in them.
+    pub fn reset_of_its_volumes(&self) -> Option<PathBuf> {
+        if self.manifest.storage != Storage::Volumes {
+            return None;
+        }
+        let entries = fs::read_dir(&self.dir).ok()?.flatten().map(|e| e.path());
+        let mut resets: Vec<_> = entries
+            .filter(|path| {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let compose = read(&path.join(render::COMPOSE)).ok().flatten();
+                name.starts_with(&format!("{}reset-", super::reset::ASIDE))
+                    && compose.as_deref().and_then(project_of) == Some(&self.manifest.project)
+            })
+            .collect();
+        resets.sort();
+        resets.pop()
+    }
+
     /// Why the server cannot be started here now. Nothing has been changed yet.
     fn check_start(&self, options: &Options, engine_flag: &str) -> Result<()> {
         if !options.up && !self.present.as_ref().is_some_and(|p| p.running) {

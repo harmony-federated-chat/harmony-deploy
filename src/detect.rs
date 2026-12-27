@@ -116,8 +116,9 @@ pub fn look(m: &dyn Machine, engine: Option<&str>, address: bool) -> Look {
     let candidates = engine.map_or(vec!["docker", "podman"], |e| vec![e]);
     let format = "{{.Names}}|{{.Image}}|{{.Ports}}|{{.Networks}}";
     let mut found = Look::default();
-    // The first that answers is the one that starts the server. A proxy in another one cannot
-    // join its networks.
+    // The first that answers, as for a new folder. A server that is there may be run by the other
+    // one, and a slow one is left out here sooner than by the start (see `ops::engine`). A proxy
+    // cannot join the networks of the other engine's containers.
     for engine in candidates {
         if let Some(list) = m.run(engine, &["ps", "--format", format]) {
             found.engine = Some(engine.to_owned());

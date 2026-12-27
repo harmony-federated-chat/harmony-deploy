@@ -193,7 +193,7 @@ impl Stack {
     pub(crate) fn how_to_start(&self, engine: &Engine) -> String {
         format!(
             "  cd {}\n  {} compose up -d",
-            self.dir.display(),
+            apply::quoted(&self.dir),
             engine.name()
         )
     }

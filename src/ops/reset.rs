@@ -124,9 +124,11 @@ pub fn run(cx: &Context, dir: &Path, typed: &str, with_backup: bool) -> Result<R
     cx.step("Moving everything aside");
     let aside = dir.join(format!("{ASIDE}reset-{}", stamp()));
     let text = half_moved(&stack, &aside, &how_to_start);
-    let begun = apply::write_note(dir, UNFINISHED, &text)
-        .and_then(|_| fs::create_dir(&aside).map_err(|e| io_error("make", &aside, &e)))
-        .and_then(|()| move_all(dir, &aside));
+    // The folder first: the note says to remove it.
+    let begun = fs::create_dir(&aside)
+        .map_err(|e| io_error("make", &aside, &e))
+        .and_then(|()| apply::write_note(dir, UNFINISHED, &text))
+        .and_then(|_| move_all(dir, &aside));
     if let Err(e) = begun {
         // Back to where it was. If that fails, the text says what is left to do.
         let mut back = Ok(());
@@ -145,7 +147,14 @@ pub fn run(cx: &Context, dir: &Path, typed: &str, with_backup: bool) -> Result<R
     }
     let how_to_go_back = aside.join("HOW-TO-GO-BACK.txt");
     let text = go_back(&stack, &engine, &aside, &volumes);
-    fs::write(&how_to_go_back, text).map_err(|e| io_error("write", &how_to_go_back, &e))?;
+    fs::write(&how_to_go_back, &text).map_err(|e| {
+        let e = io_error("write", &how_to_go_back, &e);
+        Error(format!(
+            "{e}\nThe server is stopped and everything of it is in {}. This is what that file \
+             was to say:\n\n{text}",
+            aside.display()
+        ))
+    })?;
     let owner = fs::metadata(dir).map_err(|e| io_error("open", dir, &e))?;
     if apply::is_root() {
         use std::os::unix::fs::MetadataExt;
@@ -211,19 +220,23 @@ fn half_moved(stack: &Stack, aside: &Path, how_to_start: &str) -> String {
          stopped. Nothing is lost: a part is still in {dir},\n\
          and the rest is in {aside}.\n\
          Move that back, and the server is as before:\n  \
-           cd {dir}\n  \
-           mv -n {aside}/.[!.]* {aside}/* .\n  \
-           rmdir {aside} && rm {UNFINISHED}\n\
+           cd {at}\n  \
+           mv -n {from}/.[!.]* {from}/* .\n  \
+           [ ! -d {from} ] || rmdir {from} && rm {UNFINISHED}\n\
          (a message that .[!.]* is not there is fine)\n\
          Then start it, or do the reset again:\n{how_to_start}\n",
         domain = stack.domain,
         dir = stack.dir.display(),
         aside = aside.display(),
+        at = apply::quoted(&stack.dir),
+        from = apply::quoted(aside),
     )
 }
 
 fn go_back(stack: &Stack, engine: &Engine, aside: &Path, volumes: &[String]) -> String {
-    let (dir, e) = (stack.dir.display(), engine.name());
+    let dir = apply::quoted(&stack.dir);
+    let e = apply::quoted(Path::new(engine.name()));
+    let from = apply::quoted(aside);
     format!(
         "The server {domain} as it was before the full reset. Whoever has these files has its\n\
          secrets.\n\n\
@@ -232,16 +245,16 @@ fn go_back(stack: &Stack, engine: &Engine, aside: &Path, volumes: &[String]) -> 
             folder named before-return next to this one:\n   \
             cd {dir} && {e} compose down\n   \
             new=before-return-$(date +%Y-%m-%dT%H-%M-%S)\n   \
-            mkdir $new && mv .env *.yaml *.yml *.toml *.txt config proxy data $new/\n   \
+            mkdir $new && mv .env *.yaml *.yml *.toml *.txt config proxy data \\\n     \
+            .harmony-deploy-unfinished .harmony-deploy-trial.yaml $new/\n   \
             (what is not there gives a message; that is fine)\n\
          2. Move the old files back and start. This replaces nothing that is still there:\n   \
-            mv -n {aside}/.[!.]* {aside}/* {dir}/\n   \
-            ls -A {aside}\n   \
+            mv -n {from}/.[!.]* {from}/* {dir}/\n   \
+            ls -A {from}\n   \
             (it must be empty now. If it is not, step 1 left something: move that away first)\n   \
             cd {dir} && {e} compose up -d\n\n\
          When you are sure that you do not need it any more, delete this folder{volumes}.\n",
         domain = stack.domain,
-        aside = aside.display(),
         volumes = if volumes.is_empty() {
             String::new()
         } else {
@@ -255,19 +268,40 @@ mod tests {
     use super::*;
     use std::process::Command;
 
-    /// As after a power cut between two moves.
-    #[test]
-    fn a_reset_that_was_cut_off_says_where_everything_is() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let dir = tmp.path().join("harmony");
+    fn a_server(dir: &Path) -> impl Fn() -> Result<plan::Plan> {
         let mut a = Answers {
             domain: "chat.example.org".into(),
             admin_email: "a@example.org".into(),
             ..Answers::default()
         };
         a.voice.public_ips = vec!["203.0.113.10".into()];
-        let make = || plan::plan(&dir, &a, plan::Allow::default());
+        let dir = dir.to_owned();
+        let make = move || plan::plan(&dir, &a, plan::Allow::default());
         apply::apply(&make().unwrap()).unwrap();
+        make
+    }
+
+    /// The lines that are set in are what somebody types.
+    fn follow(at: &Path, text: &str) -> bool {
+        let commands = text.lines().filter_map(|l| {
+            let l = l.strip_prefix("  ")?.trim_start();
+            (l != "START" && !l.starts_with('(')).then_some(l)
+        });
+        let commands: Vec<_> = commands.collect();
+        let done = Command::new("sh")
+            .args(["-c", &commands.join("\n")])
+            // Whatever goes wrong in them stays in here.
+            .current_dir(at)
+            .status();
+        done.unwrap().success()
+    }
+
+    /// As after a power cut between two moves. The folder's name has a space.
+    #[test]
+    fn a_reset_that_was_cut_off_says_where_everything_is() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("my harmony");
+        let make = a_server(&dir);
         let aside = dir.join("before-reset-1");
         let text = half_moved(&Stack::open(&dir).unwrap(), &aside, "  START");
         apply::write_note(&dir, UNFINISHED, &text).unwrap();
@@ -280,13 +314,33 @@ mod tests {
             let said = e.unwrap().0;
             assert!(said.contains(&*aside.to_string_lossy()), "{said}");
         }
-        let commands = text.lines().filter_map(|l| l.strip_prefix("  "));
-        let commands: Vec<_> = commands.filter(|l| *l != "START").collect();
-        let done = Command::new("sh")
-            .args(["-c", &commands.join("\n")])
-            .status();
-        assert!(done.unwrap().success(), "{commands:?}");
+        assert!(follow(tmp.path(), &text), "{text}");
         assert!(Stack::open(&dir).is_ok() && !aside.exists());
         assert!(!make().unwrap().has_changes());
+        // Cut off before anything was moved, the folder for it need not be there.
+        apply::write_note(&dir, UNFINISHED, &text).unwrap();
+        assert!(follow(tmp.path(), &text), "{text}");
+        assert!(!dir.join(UNFINISHED).exists());
+    }
+
+    #[test]
+    fn the_way_back_works_in_a_folder_with_a_space() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("my harmony");
+        a_server(&dir);
+        let stack = Stack::open(&dir).unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let cx = Context {
+            engine: Some("true"),
+            cancel: &cancel,
+            progress: &|_| {},
+            patience: std::time::Duration::ZERO,
+        };
+        let aside = dir.join("before-reset-1");
+        let text = go_back(&stack, &Engine::named(&cx, "true"), &aside, &[]);
+        fs::create_dir(&aside).unwrap();
+        move_all(&dir, &aside).unwrap();
+        assert!(follow(tmp.path(), &text), "{text}");
+        assert!(Stack::open(&dir).is_ok());
     }
 }

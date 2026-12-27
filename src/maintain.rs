@@ -358,6 +358,14 @@ pub fn restore(args: Restore) -> Result<()> {
             prepared.manifest.domain,
             prepared.manifest.made
         );
+        if let Some(reset) = prepared.reset_of_its_volumes() {
+            say!(
+                "\nThe volumes that the backup goes into are the ones a full reset left. After this, \
+                 the way back that {0}/HOW-TO-GO-BACK.txt describes brings the restored data, not \
+                 what was there before the reset. That stays in the copies this restore names.",
+                reset.display()
+            );
+        }
         if let Some(there) = &prepared.present {
             say!(
                 "\nIn {} is already a server: {}. The backup takes its place. What is there now, \

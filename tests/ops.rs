@@ -1770,6 +1770,10 @@ fn the_way_back_keeps_both_servers() {
         .good();
     e.run("init", &NEW).good();
     e.write("data/postgres/db", "7 new");
+    // A run on the new server that was cut off.
+    let note = ".harmony-deploy-unfinished";
+    e.write(note, "of the new server");
+    e.write(".harmony-deploy-trial.yaml", "of the new server");
     let new = e.read(".env");
     let text = fs::read_to_string(aside(&e).join("HOW-TO-GO-BACK.txt")).unwrap();
     run_commands(&e, &text);
@@ -1778,6 +1782,9 @@ fn the_way_back_keeps_both_servers() {
         (old, "7 hello".into())
     );
     assert_eq!(e.read(".mine"), "a hidden file");
+    for left in [note, ".harmony-deploy-trial.yaml"] {
+        assert!(!e.dir().join(left).exists(), "{left}");
+    }
     assert_eq!(files_and_folders(&aside(&e)), Vec::<PathBuf>::new());
     let mut all = files_and_folders(&e.dir()).into_iter();
     let kept = all
@@ -2226,4 +2233,27 @@ fn a_reset_names_its_own_volumes_and_no_other_stacks() {
         }
     }
     assert!(!how.contains("begin with"), "{how}");
+}
+
+/// Its volumes are the ones a reset left, so its way back will not bring what was there.
+#[test]
+fn a_restore_into_the_volumes_of_a_reset_says_so() {
+    let e = Env::with(&["--storage", "volumes"]);
+    let file = e.backup();
+    e.run("reset", &["--confirm", "example.org", "--no-backup"])
+        .good();
+    let folder = aside(&e);
+    let name = folder.file_name().unwrap().to_str().unwrap();
+    restore(&e, &e.dir(), &file, &["--replace", "example.org"])
+        .good()
+        .says(&["a full reset left", name]);
+}
+
+#[test]
+fn a_reset_that_cannot_write_the_way_back_says_what_happened() {
+    let e = Env::new();
+    // It is moved along, and is in the way of the text.
+    fs::create_dir(e.dir().join("HOW-TO-GO-BACK.txt")).unwrap();
+    e.run("reset", &["--confirm", "example.org", "--no-backup"])
+        .bad(&["Could not write", "stopped", "before-reset-", "mv -n"]);
 }

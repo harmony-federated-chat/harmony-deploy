@@ -10,7 +10,8 @@ Sets up a Harmony server on your own machine: the server with its web client, si
 into a folder that you own. It needs no Docker socket, and you can stop using it at any time.
 Part of [harmony-federated-chat](https://github.com/harmony-federated-chat).
 
-> **Early.** Setting up works. A check of your DNS and firewall is not built yet.
+> **Early.** Setting up works. `harmony-deploy doctor` checks your DNS and, as far as this machine can see it, your
+> firewall.
 
 ## Set up a server
 
