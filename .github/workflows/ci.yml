@@ -15,8 +15,7 @@ jobs:
       - uses: fsfe/reuse-action@v5
   check:
     runs-on: ubuntu-latest
-    env:
-      PODMAN: docker
+    # The Makefile's containers run in podman, which the runner has.
     steps:
       - uses: actions/checkout@v4
       - name: Tests

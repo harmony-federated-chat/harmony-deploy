@@ -7,6 +7,7 @@ path = [
     ".github/**",
     ".gitignore",
     "Cargo.lock",
+    "tests/tls/*.pem",
 ]
 SPDX-FileCopyrightText = "2026 Harmony contributors"
 SPDX-License-Identifier = "Apache-2.0 OR MIT"
