@@ -305,7 +305,7 @@ Try it once before you need it, on another machine or in a virtual one.
 
 ```sh
 harmony-deploy upgrade                       # the newest of the tag in use
-harmony-deploy upgrade --image ghcr.io/harmony-federated-chat/harmony-server:v1.2.0
+harmony-deploy upgrade --image ghcr.io/harmony-federated-chat/harmony-server:1.2.0
 ```
 
 It fetches the new image, shows from what to what, and asks (`--yes` does not). Then it closes the server, makes a
@@ -447,8 +447,8 @@ when it points to this machine, docker gives all visitors over IPv6 one address 
 - Harmony and its database do not start when a folder in `data/` is missing, for example because a disk is not mounted.
 - **Rootless podman** may not use ports below 1024: `sudo sysctl net.ipv4.ip_unprivileged_port_start=80`, and put it in
   `/etc/sysctl.d/` to keep it. The files in `data/` belong to the containers' users; `podman unshare` lets you reach them.
-- The server image is `ghcr.io/harmony-federated-chat/harmony-server:main` until there are releases. While it is private,
-  log in first: `docker login ghcr.io`. See [Upgrade](#upgrade) for newer versions.
+- The server image is `ghcr.io/harmony-federated-chat/harmony-server:main` until there are releases.
+  See [Upgrade](#upgrade) for newer versions.
 - Sign-in codes by email need a mail server: sign in on `https://auth.example.org` as the administrator and fill in
   Application Configuration, Email.
 - As a container: `podman run --rm -it -v /opt/harmony:/out:z <image> init --project harmony ...` with an image
