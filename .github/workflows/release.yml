@@ -1,0 +1,54 @@
+# SPDX-FileCopyrightText: 2026 Harmony contributors
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+# A tag such as v0.1.0 becomes a release with the static program for each kind of processor.
+name: release
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-latest, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      NAME: harmony-deploy-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          docker build --target build -t harmony-deploy-build .
+          id=$(docker create harmony-deploy-build)
+          docker cp "$id":/harmony-deploy "$NAME"
+      - name: It runs, and is the version of the tag
+        run: test "v$(./"$NAME" --version | cut -d' ' -f2)" = "$GITHUB_REF_NAME"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: ${{ env.NAME }}
+          if-no-files-found: error
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          sha256sum harmony-deploy-* > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes harmony-deploy-* SHA256SUMS
