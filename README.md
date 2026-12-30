@@ -26,8 +26,11 @@ Follow https://raw.githubusercontent.com/harmony-federated-chat/harmony-deploy/m
 **By hand:**
 
 You need a Linux machine with `docker compose` or `podman compose`, a domain, and the [ports](#ports) below.
+Download the program (or [build it](#development): `make build`), and start it:
 
 ```sh
+curl -fL -o harmony-deploy "https://github.com/harmony-federated-chat/harmony-deploy/releases/latest/download/harmony-deploy-$(uname -m)"
+chmod +x harmony-deploy && sudo mv harmony-deploy /usr/local/bin/
 harmony-deploy
 ```
 

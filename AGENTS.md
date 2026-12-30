@@ -71,7 +71,19 @@ have seen that the rules are in place.
 
 ## 3. Get harmony-deploy
 
-There is no ready-made download yet. Build it in a container, with `docker` or `podman`; nothing else is installed:
+One static program for Linux. Download it and compare the checksum:
+
+```sh
+arch=$(uname -m)       # x86_64 or aarch64
+base=https://github.com/harmony-federated-chat/harmony-deploy/releases/latest/download
+curl -fLO "$base/harmony-deploy-$arch" && curl -fLO "$base/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS
+chmod +x "harmony-deploy-$arch" && "./harmony-deploy-$arch" --version
+```
+
+Put it in `/usr/local/bin/harmony-deploy` if the user agrees; upgrades and backups need it later.
+
+If there is no download for this kind of processor, build it in a container, with `docker` or `podman`:
 
 ```sh
 git clone https://github.com/harmony-federated-chat/harmony-deploy.git
@@ -80,11 +92,7 @@ docker build --target build -t harmony-deploy-build .
 id=$(docker create harmony-deploy-build)
 docker cp "$id":/harmony-deploy ./harmony-deploy-bin
 docker rm "$id"
-./harmony-deploy-bin --version
 ```
-
-On a small server, build it on another machine with the same processor type and copy the file: it is one static program.
-Put it in `/usr/local/bin/harmony-deploy` if the user agrees; upgrades and backups need it later.
 
 ## 4. Show the plan
 
