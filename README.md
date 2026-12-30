@@ -15,6 +15,16 @@ Part of [harmony-federated-chat](https://github.com/harmony-federated-chat).
 
 ## Set up a server
 
+**With an AI agent** (Claude Code, Codex, opencode and the like): ask it to follow [`AGENTS.md`](AGENTS.md). It looks at the
+machine, asks you a few questions, shows its plan and installs after your yes. For example:
+
+```text
+Install Harmony on my server (ssh kim@203.0.113.10) with the domain chat.example.org.
+Follow https://raw.githubusercontent.com/harmony-federated-chat/harmony-deploy/main/AGENTS.md
+```
+
+**By hand:**
+
 You need a Linux machine with `docker compose` or `podman compose`, a domain, and the [ports](#ports) below.
 
 ```sh
